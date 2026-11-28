@@ -602,6 +602,15 @@ async fn latest_manager_release() -> AppResult<(GithubRelease, GithubAsset)> {
     Ok((release, installer))
 }
 
+fn manager_installer_digest(installer: &GithubAsset) -> AppResult<&str> {
+    installer
+        .digest
+        .as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("The GitHub release installer has no valid SHA-256 digest.".into())
+}
+
 async fn latest_inventory_release() -> AppResult<(GithubRelease, GithubAsset)> {
     let release = releases()
         .await?
@@ -1141,6 +1150,7 @@ pub async fn integrated_install_update(app: AppHandle, version: String) -> AppRe
     if installer.size == 0 || installer.size > 1024 * 1024 * 1024 {
         return Err("The installer size reported by GitHub is invalid.".into());
     }
+    let expected_digest = manager_installer_digest(&installer)?;
     let bytes = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -1158,12 +1168,9 @@ pub async fn integrated_install_update(app: AppHandle, version: String) -> AppRe
     if bytes.len() as u64 != installer.size {
         return Err("The downloaded installer size does not match GitHub metadata.".into());
     }
-    if let Some(digest) = installer.digest.as_deref() {
-        let expected = digest.strip_prefix("sha256:").unwrap_or(digest);
-        let actual = hex::encode(sha2::Sha256::digest(&bytes));
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err("The downloaded installer failed its SHA-256 check.".into());
-        }
+    let actual = hex::encode(sha2::Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(expected_digest) {
+        return Err("The downloaded installer failed its SHA-256 check.".into());
     }
     let temp_dir = std::env::temp_dir().join("SUGRID-Server-Manager");
     fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
@@ -1278,6 +1285,35 @@ mod tests {
         assert!(!update_available("v0.0.1"));
         assert!(!update_available("not-a-version"));
         assert!(update_available("999.0.0"));
+    }
+
+    #[test]
+    fn manager_installer_requires_well_formed_github_sha256_digest() {
+        let valid = "a".repeat(64);
+        let installer = GithubAsset {
+            name: "SUGRID-Server-Manager-Setup.exe".into(),
+            browser_download_url: String::new(),
+            size: 1024,
+            digest: Some(format!("sha256:{valid}")),
+        };
+        assert_eq!(manager_installer_digest(&installer).unwrap(), valid);
+
+        for digest in [
+            None,
+            Some(valid.clone()),
+            Some("sha256:bad".into()),
+            Some(format!("sha256:{}g", "a".repeat(63))),
+            Some(format!("sha256:{valid} ")),
+            Some(format!("SHA256:{valid}")),
+        ] {
+            assert!(
+                manager_installer_digest(&GithubAsset {
+                    digest,
+                    ..installer.clone()
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
