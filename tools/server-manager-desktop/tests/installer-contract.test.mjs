@@ -9,6 +9,10 @@ import { prepareTauriResourceDirectories } from '../scripts/prepare-tauri-resour
 const page = readFileSync(new URL('../src-tauri/installer-safe-upgrade.nsi', import.meta.url), 'utf8');
 const hooks = readFileSync(new URL('../src-tauri/installer-hooks.nsh', import.meta.url), 'utf8');
 
+function functionBody(source, name) {
+  return source.split(new RegExp(`Function ${name}\\r?\\n`))[1]?.split('FunctionEnd')[0];
+}
+
 test('a clean checkout prepares both Tauri resource folders without changing staged binaries', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'sugrid-tauri-resources-'));
   try {
@@ -29,7 +33,7 @@ test('a clean checkout prepares both Tauri resource folders without changing sta
 });
 
 test('NSIS upgrades and same-version repairs skip the old uninstaller', () => {
-  const reinstall = page.split('Function PageReinstall\n')[1]?.split('FunctionEnd')[0];
+  const reinstall = functionBody(page, 'PageReinstall');
   assert.ok(reinstall, 'Missing PageReinstall');
   const nsisBranch = reinstall.indexOf('$' + '{If} $WixMode = 0');
   const inplace = reinstall.indexOf('StrCpy $UpdateMode 1', nsisBranch);
@@ -52,8 +56,8 @@ test('updater registration failure exposes its diagnostic and fails installation
 });
 
 test('first-install account page rejects an unqualified Windows name', () => {
-  const pageBody = page.split('Function PageOperator\n')[1]?.split('FunctionEnd')[0];
-  const validation = page.split('Function PageLeaveOperator\n')[1]?.split('FunctionEnd')[0];
+  const pageBody = functionBody(page, 'PageOperator');
+  const validation = functionBody(page, 'PageLeaveOperator');
   assert.ok(pageBody, 'Missing operator page');
   assert.ok(validation, 'Missing operator page validation');
   assert.match(pageBody, /ExpandEnvStrings \$OperatorAccount "%USERDOMAIN%\\%USERNAME%"/);
@@ -61,4 +65,20 @@ test('first-install account page rejects an unqualified Windows name', () => {
   assert.match(validation, /\$\{StrLoc\} \$0 \$OperatorAccount '@' ">"/);
   assert.match(validation, /Enter a qualified account/);
   assert.match(validation, /Abort/);
+});
+
+test('NSIS function bodies can be read from a CRLF checkout', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sugrid-nsis-crlf-'));
+  try {
+    const fixture = path.join(root, 'installer-safe-upgrade.nsi');
+    await writeFile(fixture, page.replace(/\r?\n/g, '\r\n'));
+    const windowsPage = await readFile(fixture, 'utf8');
+    for (const name of ['PageReinstall', 'PageOperator', 'PageLeaveOperator']) {
+      assert.ok(functionBody(windowsPage, name), `Missing ${name} in CRLF checkout`);
+    }
+  } finally {
+    assert.equal(path.dirname(path.resolve(root)), path.resolve(tmpdir()));
+    assert.match(path.basename(root), /^sugrid-nsis-crlf-/);
+    await rm(root, { recursive: true, force: true });
+  }
 });
