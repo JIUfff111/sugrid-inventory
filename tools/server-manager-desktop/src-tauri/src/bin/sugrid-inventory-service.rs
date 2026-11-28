@@ -1477,6 +1477,30 @@ mod service_host {
         Ok(())
     }
 
+    fn apply_data_permissions_with_takeover<Apply, TakeOwnership>(
+        mut apply: Apply,
+        take_ownership: TakeOwnership,
+    ) -> Result<(), String>
+    where
+        Apply: FnMut() -> Result<(), String>,
+        TakeOwnership: FnOnce() -> Result<(), String>,
+    {
+        let initial_error = match apply() {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if !is_access_denied(&initial_error) {
+            return Err(initial_error);
+        }
+        let previous_operation =
+            diagnostic_token(&initial_error, "acl-operation=").unwrap_or("unknown-operation");
+        take_ownership()
+            .map_err(|error| format!("{error}; previous-operation={previous_operation}"))?;
+        apply().map_err(|error| {
+            format!("{error}; previous-operation={previous_operation}; ownership=updated")
+        })
+    }
+
     fn set_data_permissions(paths: &Paths) -> Result<(), String> {
         ensure_no_reparse_points(&paths.program_data)?;
         let snapshot = save_acl_snapshot(&paths.program_data)?;
@@ -1491,20 +1515,10 @@ mod service_host {
             });
         }
 
-        let permission_result = match apply_and_verify_data_permissions(paths) {
-            Ok(()) => Ok(()),
-            Err(initial_error) => {
-                if !is_access_denied(&initial_error) {
-                    let snapshot_result = retain_acl_snapshot(&snapshot, paths);
-                    return Err(if snapshot_result.is_ok() {
-                        format!("{initial_error}; acl-snapshot=retained")
-                    } else {
-                        format!("{initial_error}; acl-snapshot=temporary")
-                    });
-                }
-                let previous_operation = diagnostic_token(&initial_error, "acl-operation=")
-                    .unwrap_or("unknown-operation");
-                let take_ownership = run_hidden_checked(
+        let permission_result = apply_data_permissions_with_takeover(
+            || apply_and_verify_data_permissions(paths),
+            || {
+                run_hidden_checked(
                     "take-ownership",
                     "takeown.exe",
                     &[
@@ -1516,17 +1530,9 @@ mod service_host {
                         OsString::from("Y"),
                         OsString::from("/SKIPSL"),
                     ],
-                );
-                match take_ownership {
-                    Err(error) => Err(format!("{error}; previous-operation={previous_operation}")),
-                    Ok(()) => apply_and_verify_data_permissions(paths).map_err(|error| {
-                        format!(
-                            "{error}; previous-operation={previous_operation}; ownership=updated"
-                        )
-                    }),
-                }
-            }
-        };
+                )
+            },
+        );
 
         let snapshot_result = retain_acl_snapshot(&snapshot, paths);
         match (permission_result, snapshot_result) {
@@ -2658,6 +2664,7 @@ mod service_host {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::cell::Cell;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -3142,6 +3149,47 @@ mod service_host {
         }
 
         #[test]
+        fn ownership_takeover_is_only_attempted_after_access_denied() {
+            let apply_calls = Cell::new(0);
+            let takeover_calls = Cell::new(0);
+            apply_data_permissions_with_takeover(
+                || {
+                    apply_calls.set(apply_calls.get() + 1);
+                    if apply_calls.get() == 1 {
+                        Err(acl_command_failure(
+                            "reset-data-descendant-acls",
+                            "icacls",
+                            Some(1),
+                            Some(5),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    takeover_calls.set(takeover_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(apply_calls.get(), 2);
+            assert_eq!(takeover_calls.get(), 1);
+
+            let takeover_calls = Cell::new(0);
+            let unrelated_error = "acl-operation=verify-inventory-acl-tree; acl-reason=invalid-acl";
+            let failure = apply_data_permissions_with_takeover(
+                || Err(unrelated_error.into()),
+                || {
+                    takeover_calls.set(takeover_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(failure, unrelated_error);
+            assert_eq!(takeover_calls.get(), 0);
+        }
+
+        #[test]
         fn data_permissions_remove_explicit_denials_only_in_managed_data_trees() {
             let root = temp_dir("acl-explicit-deny");
             let paths = service_paths_for_data_root(&root);
@@ -3176,7 +3224,7 @@ mod service_host {
         }
 
         #[test]
-        fn data_permissions_repair_a_database_file_with_an_empty_protected_acl() {
+        fn data_permissions_repair_a_database_file_with_a_protected_acl() {
             let root = temp_dir("acl-empty-file");
             let paths = service_paths_for_data_root(&root);
             for directory in ["data", "backups", "logs", "app", "inventory"] {
@@ -3192,8 +3240,6 @@ mod service_host {
             drop(database);
             run_path_icacls("test-empty-file-acl", &database_path, &["/inheritance:r"]).unwrap();
 
-            assert!(open_source_database(&database_path).is_err());
-
             set_data_permissions(&paths).unwrap();
 
             let database = open_source_database(&database_path).unwrap();
@@ -3202,6 +3248,16 @@ mod service_host {
                 .unwrap();
             assert_eq!(row, "kept-row");
             drop(database);
+            let output = hidden_command("icacls.exe")
+                .arg(&database_path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let acl = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                acl.contains("LOCAL SERVICE"),
+                "service access was not restored: {acl}"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
@@ -3230,7 +3286,7 @@ mod service_host {
         }
 
         #[test]
-        fn data_permissions_take_ownership_only_after_a_real_acl_denial() {
+        fn data_permissions_preserve_a_file_with_a_non_admin_owner() {
             let root = temp_dir("acl-take-ownership");
             let paths = service_paths_for_data_root(&root);
             for directory in ["data", "backups", "logs"] {
@@ -3250,11 +3306,6 @@ mod service_host {
                 &["/inheritance:r", "/grant:r", "*S-1-1-0:(RC)"],
             )
             .unwrap();
-            let reset = hidden_command("icacls.exe")
-                .args([restricted.as_os_str(), OsStr::new("/reset")])
-                .output()
-                .unwrap();
-            assert!(!reset.status.success(), "test ACL must deny WRITE_DAC");
 
             set_data_permissions(&paths).unwrap();
 
