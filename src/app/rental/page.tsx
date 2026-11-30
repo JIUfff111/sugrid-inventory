@@ -23,6 +23,7 @@ type RentalTerms = { rentalUnitPrice: string; rentalTotalPrice: string; deposit:
 type RentalAppendTarget = { orderId: string; orderKey: string; rentalNo: string; customerName: string; rentalType: Billing };
 type OrderSummary = { key: string; rentalNo: string; customerName: string; totalCount: number; matchedCount: number; activeCount: number; returnedCount: number; boughtOutCount: number; nearestDueDate: string | null; latestReturnDate: string | null; totalPrice: number };
 type OrderDetail = { order: OrderSummary; items: Rental[] };
+type OrderReturn = { orderId: string; items: Rental[] };
 type ListView = 'orders' | 'machines';
 type DueFilter = 'all' | 'overdue' | 'today' | 'soon';
 type Summary = Record<Exclude<DueFilter, 'all'>, number>;
@@ -51,6 +52,7 @@ const BLANK_TERMS: RentalTerms = { rentalUnitPrice: '', rentalTotalPrice: '', de
 const EMPTY_SUMMARY: Summary = { overdue: 0, today: 0, soon: 0 };
 const PAGE_SIZE_OPTIONS = [10, 20, 50].map(size => ({ value: String(size), label: String(size) }));
 const RENEWAL_UNIT_OPTIONS = [{ value: 'day', label: '天' }, { value: 'month', label: '月' }];
+const RETURN_OPTIONS = ['正常归还', '维修归还', '其他'].map(value => ({ value, label: value }));
 
 function money(value: number) { return '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 function configText(item: Pick<InventoryItem, 'cpu' | 'ram' | 'storage'>) { return [formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ') || '配置待补充'; }
@@ -146,6 +148,9 @@ export default function RentalPage() {
   const [appendTarget, setAppendTarget] = useState<RentalAppendTarget | null>(null);
   const [selectedRental, setSelectedRental] = useState<Rental | null>(null);
   const [returnOpen, setReturnOpen] = useState(false);
+  const [orderReturn, setOrderReturn] = useState<OrderReturn | null>(null);
+  const [orderReturnError, setOrderReturnError] = useState('');
+  const [orderReturnStale, setOrderReturnStale] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [returning, setReturning] = useState(false);
@@ -166,10 +171,10 @@ export default function RentalPage() {
   const formHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
   useEffect(() => {
-    if (!rentalAction && !returnOpen && !createOpen) return;
+    if (!rentalAction && !returnOpen && !orderReturn && !createOpen) return;
     const frame = requestAnimationFrame(() => formHeading.current?.focus());
     return () => cancelAnimationFrame(frame);
-  }, [rentalAction, returnOpen, createOpen, createStep]);
+  }, [rentalAction, returnOpen, orderReturn, createOpen, createStep]);
   const loadData = useCallback(async () => {
     loadController.current?.abort();
     const controller = new AbortController();
@@ -252,12 +257,13 @@ export default function RentalPage() {
     billingOf(item.rentalType) !== billingOf(selectedRentalOrder.items[0].rentalType)));
   const selectedOrderCanEditTerms = Boolean(selectedRentalOrder?.items.length && !selectedOrderHasMixedTerms && selectedRentalOrder.items.every(item => item.status === 'renting' && !(item.renewals?.length)));
   const orderActiveItems = openedOrder?.items.filter(item => item.status === 'renting') ?? [];
+  const returnOrderId = orderActiveItems[0]?.rentalOrderId;
   const canAppend = Boolean(orderActiveItems[0]?.rentalOrderId && new Set(orderActiveItems.map(item => billingOf(item.rentalType))).size === 1);
   const orderRenewalTargets = orderActiveItems.filter(item => selectedRenewalIds.has(item.id));
   const renewingFixed = renewalTargets.some(item => billingOf(item.rentalType) === 'fixed');
   const returnedTo = selectedRental && rentalReturnWarehouse(selectedRental);
   const validity = useMachineEligibility(selectedMachines.map(({ id, sn }) => ({ id, sn })), 'rental');
-  useWorkspaceDirty(Boolean((createOpen && (selectedIds.length || customerName || customerPhone || customerAddress || salespersonName || sourceType || platformName || platformOrderNo || remark || rentalType !== 'day')) || returnOpen || rentalAction));
+  useWorkspaceDirty(Boolean((createOpen && (selectedIds.length || customerName || customerPhone || customerAddress || salespersonName || sourceType || platformName || platformOrderNo || remark || rentalType !== 'day')) || returnOpen || orderReturn || rentalAction));
   const duration = calculateRentalDuration(startDate, endDate, rentalType === 'month' ? 'month' : 'day');
   const currentRentField = rentalType === 'fixed' ? 'rentalTotalPrice' : 'rentalUnitPrice';
   const totalPrice = sumMoney(selectedIds.map(id => (Number(rentalTerms[id]?.[currentRentField]) || 0) * (rentalType === 'fixed' ? 1 : duration)));
@@ -385,6 +391,78 @@ export default function RentalPage() {
     } catch (submitError) { notify(submitError instanceof Error ? submitError.message : '创建租赁记录失败', 'error'); } finally { setSubmitting(false); }
   };
 
+  const resetReturnFields = () => {
+    setReturnDate(dateInput());
+    setReturnType('正常归还');
+    setReturnWarehouseId('');
+  };
+
+  const beginOrderReturn = () => {
+    if (!returnOrderId || !orderActiveItems.length) return;
+    resetReturnFields();
+    setOrderReturnError('');
+    setOrderReturnStale(false);
+    setOrderReturn({ orderId: returnOrderId, items: orderActiveItems });
+  };
+
+  const closeOrderReturn = () => {
+    if (!returning) setOrderReturn(null);
+  };
+
+  const reloadOrderForReturn = async () => {
+    if (!openedOrder || returning) return;
+    setReturning(true);
+    try {
+      const updatedOrder = await fetchOrder(openedOrder.order.key);
+      setOpenedOrder(updatedOrder);
+      setSelectedRenewalIds(new Set());
+      setOrderReturn(null);
+      void loadData();
+    } catch (error) {
+      setOrderReturnError(error instanceof Error ? error.message : '刷新订单失败，请重试');
+    } finally {
+      setReturning(false);
+    }
+  };
+
+  const completeOrderReturn = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!openedOrder || !orderReturn || !returnWarehouseId || returning || orderReturnStale) return;
+    const { key, rentalNo } = openedOrder.order;
+    setReturning(true);
+    setOrderReturnError('');
+    try {
+      const response = await fetch('/api/rentals', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'return_order',
+          rentalOrderId: orderReturn.orderId,
+          expectedRentalRecordIds: orderReturn.items.map(item => item.id),
+          returnDate, returnType, returnWarehouseId,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) {
+        if (response.status === 409) setOrderReturnStale(true);
+        throw new Error(payload.error?.message || '整单归还失败，请重试');
+      }
+      setSelectedRenewalIds(new Set());
+      notify(`租赁单 ${rentalNo} 已归还 ${payload.data.count} 台`);
+      await Promise.all([loadData(), fetchOrder(key).then(updated => {
+        setOpenedOrder(current => current?.order.key === key ? updated : current);
+      }).catch(() => {
+        setOpenedOrder(current => current?.order.key === key ? null : current);
+        notify('归还已保存，订单详情刷新失败，请重新打开订单', 'error');
+      })]);
+      setOrderReturn(null);
+    } catch (error) {
+      setOrderReturnError(error instanceof Error ? error.message : '整单归还失败，请重试');
+    } finally {
+      setReturning(false);
+    }
+  };
+
   const completeReturn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!selectedRental) return;
@@ -397,7 +475,7 @@ export default function RentalPage() {
       const updated = { ...selectedRental, status: 'returned', returnDate, returnType, warehouseId: returnWarehouseId };
       setSelectedRental(updated);
       setReturnOpen(false);
-      notify('租赁单 ' + selectedRental.rentalNo + ' 已归还');
+      notify(`机器 ${selectedRental.sn} 已归还`);
       await refreshDetails(updated);
     } catch (returnError) { notify(returnError instanceof Error ? returnError.message : '归还失败', 'error'); } finally { setReturning(false); }
   };
@@ -600,9 +678,6 @@ export default function RentalPage() {
     ...(user ? [{ value: user.id, label: `${user.realName || user.username}（当前账号）` }] : []),
     ...handlerUsers.filter(entry => entry.id !== user?.id).map(entry => ({ value: entry.id, label: `${entry.realName || entry.username}（${entry.username}）` })),
   ];
-  const returnOptions: SelectOption[] = [
-    { value: '正常归还', label: '正常归还' }, { value: '维修归还', label: '维修归还' }, { value: '其他', label: '其他' },
-  ];
   const rows = view === 'orders' ? orders : rentals;
   const filtered = Boolean(search.trim() || status !== 'all' || due !== 'all');
   const orderEdit = () => {
@@ -680,12 +755,44 @@ export default function RentalPage() {
       </div>
     </section>
 
-    {openedOrder && !selectedRental && !createOpen && <ModalShell wide title={openedOrder.order.customerName || '租赁订单'} subtitle={`租赁单 ${openedOrder.order.rentalNo}`} onClose={() => { setOpenedOrder(null); setSelectedRenewalIds(new Set()); }} footer={<><button type="button" onClick={() => setOpenedOrder(null)} className="btn-ghost">关闭</button>{selectedOrderCanEditTerms && <button type="button" onClick={orderEdit} className="btn-secondary">更正条款</button>}{orderRenewalTargets.length > 0 && <button type="button" className="btn-secondary" onClick={() => { listActionRef.current = 'order'; setBackToOrder(true); beginRenewal(orderRenewalTargets); }}>续租所选 {orderRenewalTargets.length} 台</button>}{canAppend && <button type="button" onClick={() => openAppendMachines(openedOrder)} className="btn-primary">追加机器</button>}</>}>
-      <div className="space-y-4"><section className="grid gap-3 rounded-xl border border-line bg-white p-4 sm:grid-cols-3"><DetailValue label="整单进度" value={`共 ${openedOrder.order.totalCount} 台 · ${orderProgress(openedOrder.order)}`} /><div><p className="mb-1 text-xs text-ink-soft">关键日期</p><DueDate dueDate={openedOrder.order.nearestDueDate} returnDate={openedOrder.order.latestReturnDate} active={openedOrder.order.activeCount > 0} label="结单" /></div><DetailValue label="整单累计约定租金" value={money(openedOrder.order.totalPrice)} /></section>
+    {openedOrder && !selectedRental && !createOpen && <ModalShell wide
+      title={orderReturn ? '全部归还' : openedOrder.order.customerName || '租赁订单'}
+      subtitle={`租赁单 ${openedOrder.order.rentalNo}${orderReturn && openedOrder.order.customerName ? ` · ${openedOrder.order.customerName}` : ''}`}
+      onClose={orderReturn ? closeOrderReturn : () => { setOpenedOrder(null); setSelectedRenewalIds(new Set()); }}
+      footer={orderReturn ? <>
+        <button type="button" disabled={returning} onClick={closeOrderReturn} className="btn-ghost">返回订单</button>
+        {orderReturnStale
+          ? <button type="button" disabled={returning} onClick={() => void reloadOrderForReturn()} className="btn-primary">刷新订单</button>
+          : <button type="submit" form="rental-order-return-form" disabled={returning || !returnWarehouseId} className="btn-primary">{returning ? '处理中…' : `确认归还 ${orderReturn.items.length} 台`}</button>}
+      </> : <>
+        <button type="button" onClick={() => setOpenedOrder(null)} className="btn-ghost">关闭</button>
+        {selectedOrderCanEditTerms && <button type="button" onClick={orderEdit} className="btn-secondary">更正条款</button>}
+        {orderRenewalTargets.length > 0 && <button type="button" className="btn-secondary" onClick={() => { listActionRef.current = 'order'; setBackToOrder(true); beginRenewal(orderRenewalTargets); }}>续租所选 {orderRenewalTargets.length} 台</button>}
+        {canAppend && <button type="button" onClick={() => openAppendMachines(openedOrder)} className="btn-secondary">追加机器</button>}
+        {returnOrderId && <button type="button" onClick={beginOrderReturn} className="btn-primary inline-flex items-center gap-1"><RotateCcw aria-hidden className="h-4 w-4" />全部归还</button>}
+      </>}>
+      {orderReturn ? <form id="rental-order-return-form" onSubmit={completeOrderReturn} className="space-y-4 motion-safe:animate-fade-in">
+        <section className="rounded-xl border border-line bg-white p-4">
+          <h3 ref={formHeading} tabIndex={-1} className="text-sm font-semibold outline-none">本次归还 {orderReturn.items.length} 台在租机器</h3>
+          <p className="mt-1 text-xs text-ink-soft">请核对实际收回的机器。确认后，这些机器会统一入库到所选仓库。</p>
+          <ul className="mt-3 max-h-56 divide-y divide-line overflow-y-auto rounded-md border border-line">
+            {orderReturn.items.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2 text-xs">
+              <span className="font-medium">{productName(item)}</span>
+              <span className="break-all font-mono text-ink-soft">{item.sn}</span>
+            </li>)}
+          </ul>
+        </section>
+        <section className="rounded-xl border border-line bg-white p-4">
+          <RentalReturnFields date={returnDate} type={returnType} warehouseId={returnWarehouseId}
+            onDate={setReturnDate} onType={setReturnType} onWarehouse={setReturnWarehouseId}
+            warehouses={warehouses} warehouseError={warehouseLoadError} disabled={returning || orderReturnStale} />
+        </section>
+        {orderReturnError && <p role="alert" className="rounded-lg border border-danger/20 bg-danger/5 p-3 text-sm text-danger">{orderReturnError}</p>}
+      </form> : <div className="space-y-4"><section className="grid gap-3 rounded-xl border border-line bg-white p-4 sm:grid-cols-3"><DetailValue label="整单进度" value={`共 ${openedOrder.order.totalCount} 台 · ${orderProgress(openedOrder.order)}`} /><div><p className="mb-1 text-xs text-ink-soft">关键日期</p><DueDate dueDate={openedOrder.order.nearestDueDate} returnDate={openedOrder.order.latestReturnDate} active={openedOrder.order.activeCount > 0} label="结单" /></div><DetailValue label="整单累计约定租金" value={money(openedOrder.order.totalPrice)} /></section>
       {openedOrder.items[0] && <details className="rounded-lg border border-line bg-white p-3"><summary className="cursor-pointer text-sm font-semibold">客户与经办信息</summary><CustomerInfo item={openedOrder.items[0]} /></details>}
       <section><div className="mb-2 flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">本单机器</h3>{orderActiveItems.length > 0 && <label className="inline-flex items-center gap-2 text-xs text-ink-soft"><input type="checkbox" checked={orderRenewalTargets.length === orderActiveItems.length} onChange={event => setSelectedRenewalIds(event.target.checked ? new Set(orderActiveItems.map(item => item.id)) : new Set())} className="accent-primary" />全选在租机器（用于续租）</label>}</div>
         <ul className="divide-y divide-line rounded-lg border border-line bg-white">{openedOrder.items.map(item => <li key={item.id} className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 py-2.5 ${machineMatches(item, search, due) && (search.trim() || due !== 'all') ? 'bg-blue-50/70' : ''}`}><div className="w-4">{item.status === 'renting' && <input type="checkbox" checked={selectedRenewalIds.has(item.id)} onChange={() => toggleRenewalSelection(item.id)} aria-label={`选择 ${item.sn} 续租`} className="accent-primary" />}</div><div className="min-w-0"><p className="truncate text-sm font-medium">{productName(item)}</p><SNButton value={item.sn} onCopy={copySN} /><p className="text-xs text-ink-soft">{dueLabel(item) || rentalStatusLabel(item.status)} · {money(item.cumulativeRentalAmount ?? item.rentalTotalPrice)}</p></div><button type="button" onClick={() => void openRentalDetail(item, true)} aria-label={`查看机器 ${item.sn}`} className="rounded-md px-2 py-2 text-xs font-medium text-primary hover:bg-blue-50">详情 <ChevronRight className="inline h-3.5 w-3.5" /></button></li>)}</ul>
-      </section></div>
+      </section></div>}
     </ModalShell>}
 
     {createOpen && <ModalShell wide title={appendTarget ? '追加机器' : '新建租赁'} subtitle={appendTarget ? `${appendTarget.rentalNo} · ${appendTarget.customerName}` : undefined} onClose={closeCreate} footer={<>
@@ -739,7 +846,7 @@ export default function RentalPage() {
     {selectedRental && <ModalShell wide title={returnOpen ? '登记归还' : rentalAction ? actionTitle(rentalAction) : productName(selectedRental)} subtitle={`${selectedRental.displayRentalNo || selectedRental.rentalNo} · ${renewalTargets.length > 1 ? `${renewalTargets.length} 台机器` : selectedRental.sn}`} onClose={closeMachine} footer={
       returnOpen ? <><button type="button" disabled={returning} onClick={exitAction} className="btn-ghost">返回详情</button><button form="rental-return-form" type="submit" disabled={returning || !returnWarehouseId} className="btn-primary">{returning ? '处理中…' : '确认归还'}</button></> :
       rentalAction ? <><button type="button" disabled={savingAction} onClick={exitAction} className="btn-ghost">取消</button><button form="rental-action-form" type="submit" disabled={savingAction} className="btn-primary">{savingAction ? '处理中…' : rentalAction === 'renew' ? `确认续租 ${renewalTargets.length} 台` : rentalAction === 'edit_terms' ? '保存租赁更正' : rentalAction === 'buyout' ? '确认买断出库' : rentalAction === 'cancel_buyout' ? '确认撤销买断' : '保存跟进'}</button></> :
-      <><button type="button" onClick={closeMachine} className="btn-ghost">{backToOrder ? '返回订单' : '关闭'}</button>{selectedRental.status === 'renting' && <><button type="button" onClick={() => openRentalAction('renew')} className="btn-secondary inline-flex items-center gap-1"><CalendarPlus className="h-4 w-4" />续租</button><button type="button" onClick={() => { setRentalAction(null); setReturnDate(dateInput()); setReturnWarehouseId(''); setReturnOpen(true); }} className="btn-primary inline-flex items-center gap-1"><RotateCcw className="h-4 w-4" />归还</button></>}</>
+      <><button type="button" onClick={closeMachine} className="btn-ghost">{backToOrder ? '返回订单' : '关闭'}</button>{selectedRental.status === 'renting' && <><button type="button" onClick={() => openRentalAction('renew')} className="btn-secondary inline-flex items-center gap-1"><CalendarPlus className="h-4 w-4" />续租</button><button type="button" onClick={() => { setRentalAction(null); resetReturnFields(); setReturnOpen(true); }} className="btn-primary inline-flex items-center gap-1"><RotateCcw className="h-4 w-4" />归还</button></>}</>
     }>
       <div className="space-y-4">
         {!rentalAction && !returnOpen && <>
@@ -810,12 +917,52 @@ export default function RentalPage() {
         </form>}
         {rentalAction === 'cancel_buyout' && <form id="rental-action-form" onSubmit={submitRentalAction} className="rounded-xl border border-danger/20 bg-danger/5 p-4"><h3 className="text-sm font-semibold text-ink-deep">撤销租赁买断</h3><p className="mt-1 text-xs text-ink-soft">只有机器尚无后续业务、销售凭证也未产生售后或退货时才能撤销。撤销会关闭买断销售记录，并将机器恢复为租赁中。</p><p className="mt-2 rounded-md bg-warning/10 p-2 text-xs text-warning">系统只恢复业务状态和销售记录；若已发生退款、收款或押金抵扣，不会自动冲正资金，请核对后另行处理。</p><label className="mt-4 block text-xs text-ink-soft">撤销原因<textarea value={buyoutCancelReason} onChange={event => setBuyoutCancelReason(event.target.value)} className="field mt-1.5 min-h-20 resize-y" maxLength={500} required /></label></form>}
         {rentalAction === 'exception' && <form id="rental-action-form" onSubmit={submitRentalAction} className="rounded-xl border border-primary/20 bg-primary/5 p-4"><h3 className="text-sm font-semibold text-ink-deep">异常跟进</h3><p className="mt-1 text-xs text-ink-soft">记录沟通、逾期说明或机器状态跟进，不会自动改变库存状态。</p><label className="mt-4 block text-xs text-ink-soft">跟进内容<textarea value={exceptionNote} onChange={event => setExceptionNote(event.target.value)} className="field mt-1.5 min-h-24 resize-y" maxLength={1000} placeholder="记录已确认的信息和下一步安排" required /></label><p className="mt-1 text-right text-[11px] text-ink-soft">{exceptionNote.length}/1000</p></form>}
-        {returnOpen && <form id="rental-return-form" onSubmit={completeReturn} className="rounded-xl border border-primary/20 bg-primary/5 p-4"><h3 className="text-sm font-semibold text-ink-deep">确认机器归还</h3><p className="mt-1 text-xs text-ink-soft">确认后机器会转为在库，并出现在所选接收仓库。</p><div className="mt-4 grid gap-3 sm:grid-cols-2"><label className="text-xs text-ink-soft">归还日期<input type="date" value={returnDate} onChange={(event) => setReturnDate(event.target.value)} className="field mt-1.5" required /></label><label className="text-xs text-ink-soft">归还方式<div className="mt-1.5"><CustomSelect value={returnType} onChange={setReturnType} options={returnOptions} /></div></label><div className="text-xs text-ink-soft sm:col-span-2"><span>实际接收仓库 <span className="text-danger">*</span></span><div className="mt-1.5"><CustomSelect value={returnWarehouseId} onChange={setReturnWarehouseId} options={warehouses.map(item => ({ value: item.id, label: item.name }))} placeholder="请选择机器实际收回的仓库" /></div>{warehouseLoadError && <p role="alert" className="mt-1 text-danger">{warehouseLoadError}</p>}<p className="mt-1 text-[11px]">原归属仓库：{warehouses.find(item => item.id === selectedRental.warehouseId)?.name || selectedRental.warehouseId || '未记录'}</p></div></div></form>}
+        {returnOpen && <form id="rental-return-form" onSubmit={completeReturn} className="rounded-xl border border-primary/20 bg-primary/5 p-4">
+          <h3 className="text-sm font-semibold text-ink-deep">确认机器归还</h3>
+          <p className="mt-1 text-xs text-ink-soft">确认后机器会转为在库，并出现在所选接收仓库。</p>
+          <div className="mt-4"><RentalReturnFields date={returnDate} type={returnType} warehouseId={returnWarehouseId}
+            onDate={setReturnDate} onType={setReturnType} onWarehouse={setReturnWarehouseId}
+            warehouses={warehouses} warehouseError={warehouseLoadError} disabled={returning}
+            originId={selectedRental.warehouseId} /></div>
+        </form>}
         {!rentalAction && !returnOpen && <section className="rounded-xl border border-line/70 bg-white/35 p-4"><div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold text-ink-deep">租赁跟进记录</h3><span className="text-[11px] text-ink-soft">{selectedRental.events?.length || 0} 条</span></div>{selectedRental.events?.length ? <ol className="mt-3 space-y-3">{selectedRental.events.map((event, index) => <li key={event.id || `${event.createdAt || ''}-${index}`} className="relative border-l border-primary/20 pb-1 pl-4 last:border-0"><span className="absolute -left-[4px] top-1 h-2 w-2 rounded-full bg-primary/70" /><p className="text-xs font-medium text-ink-deep">{rentalEventLabel(event.eventType)}</p>{event.note && <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-ink-soft">{event.note}</p>}<p className="mt-1 text-[10px] text-ink-soft">{formatDisplayDateTime(event.createdAt, '时间未记录')}{(event.actorName || event.actorId) ? ` · ${event.actorName || event.actorId}` : ''}</p></li>)}</ol> : <p className="mt-3 text-xs text-ink-soft">暂无租赁跟进记录</p>}</section>}
       </div>
     </ModalShell>}
 
     {toast && <div role="status" aria-live="polite" className={'fixed bottom-5 right-5 z-[120] flex max-w-[calc(100vw-2.5rem)] items-center gap-3 rounded-xl border px-4 py-3 text-sm shadow-lg backdrop-blur-xl ' + (toast.tone === 'error' ? 'border-danger/20 bg-white/95 text-danger' : 'border-success/20 bg-white/95 text-success')}><span>{toast.text}</span><button type="button" onClick={() => setToast(null)} aria-label="关闭提示"><X className="h-4 w-4" /></button></div>}
+  </div>;
+}
+
+function RentalReturnFields({ date, type, warehouseId, onDate, onType, onWarehouse, warehouses, warehouseError, disabled, originId }: {
+  date: string;
+  type: string;
+  warehouseId: string;
+  onDate: (date: string) => void;
+  onType: (type: string) => void;
+  onWarehouse: (warehouseId: string) => void;
+  warehouses: Warehouse[];
+  warehouseError: string;
+  disabled: boolean;
+  originId?: string | null;
+}) {
+  return <div className="grid gap-3 sm:grid-cols-2">
+    <label className="text-xs text-ink-soft">
+      归还日期
+      <input type="date" value={date} onChange={event => onDate(event.target.value)} disabled={disabled} className="field mt-1.5" required />
+    </label>
+    <div className="text-xs text-ink-soft">
+      <span>归还方式</span>
+      <div className="mt-1.5"><CustomSelect aria-label="归还方式" value={type} onChange={onType} options={RETURN_OPTIONS} disabled={disabled} /></div>
+    </div>
+    <div className="text-xs text-ink-soft sm:col-span-2">
+      <span>实际接收仓库 <span className="text-danger">*</span></span>
+      <div className="mt-1.5">
+        <CustomSelect aria-label="实际接收仓库" required value={warehouseId} onChange={onWarehouse} disabled={disabled}
+          options={warehouses.map(item => ({ value: item.id, label: item.name }))} placeholder="请选择机器实际收回的仓库" />
+      </div>
+      {warehouseError && <p role="alert" className="mt-1 text-danger">{warehouseError}</p>}
+      {originId !== undefined && <p className="mt-1 text-[11px]">原归属仓库：{warehouses.find(item => item.id === originId)?.name || originId || '未记录'}</p>}
+    </div>
   </div>;
 }
 

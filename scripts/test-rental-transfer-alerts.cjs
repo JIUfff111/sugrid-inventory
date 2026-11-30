@@ -104,6 +104,85 @@ async function testRentalWorkspace(call, fixtures) {
   assert.equal(partial.summary.today, 33);
 }
 
+async function testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse }) {
+  const rentalOrderId = groupedAlertOrder.rentalOrderId;
+  const detail = () => call('rentals', 'GET', undefined, 200, `?${new URLSearchParams({
+    resource: 'order-detail', orderKey: `order:${rentalOrderId}`,
+  })}`);
+  const before = await detail();
+  const previouslyReturned = before.items.find(item => item.status === 'returned');
+  assert(previouslyReturned, 'fixture must contain a machine that was returned separately');
+  const sold = before.items.filter(item => item.status === 'renting').at(-1);
+  await call('rentals', 'PATCH', {
+    id: sold.id, action: 'buyout', saleDate: chinaToday, sellingPrice: 1300, buyoutSource: '本次测试买断',
+  });
+  const active = (await detail()).items.filter(item => item.status === 'renting');
+  assert.equal(active.length, 31);
+  const expectedRentalRecordIds = active.map(item => item.id).reverse();
+  const targetForm = {
+    action: 'return_order', rentalOrderId, expectedRentalRecordIds,
+    returnDate: chinaToday, returnType: '正常归还', returnWarehouseId: targetWarehouse.id,
+  };
+  const submit = (fields = {}, status = 200) => call('rentals', 'PATCH', { ...targetForm, ...fields }, status);
+  const verifyNoChange = async () => {
+    const unchanged = await detail();
+    assert.deepEqual(
+      [unchanged.order.activeCount, unchanged.order.returnedCount, unchanged.order.boughtOutCount],
+      [31, 1, 1],
+    );
+    assert(active.every(({ sn }) => inventory(sn).status === 'renting'));
+    assert(unchanged.items.filter(item => item.status === 'renting').every(item =>
+      !item.movements.some(({ movementType }) => movementType === 'rental_return') &&
+      !item.events.some(({ eventType }) => eventType === 'returned')));
+  };
+  await submit({ expectedRentalRecordIds: expectedRentalRecordIds.slice(1) }, 409);
+  await submit({ expectedRentalRecordIds: [...expectedRentalRecordIds.slice(1), sold.id] }, 409);
+  await submit({ expectedRentalRecordIds: [expectedRentalRecordIds[0], expectedRentalRecordIds[0]] }, 400);
+  await submit({ returnWarehouseId: '' }, 400);
+  await submit({ returnWarehouseId: 'missing-warehouse' }, 400);
+  await submit({ returnDate: '2000-01-01' }, 400);
+  await verifyNoChange();
+
+  // Fail the last movement, after the transaction has already processed other machines.
+  const { id: lastInventoryId } = [...active].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).at(-1) ?? {};
+  assert(lastInventoryId);
+  const createFailure = `CREATE TRIGGER flow_fail_last_batch_return BEFORE INSERT ON inventory_movements
+    WHEN NEW.movementType='rental_return' AND NEW.referenceId=${db.prepare('SELECT quote(?) AS value').get(lastInventoryId).value}
+    BEGIN SELECT RAISE(ABORT, 'forced last return movement failure'); END`;
+  db.exec(createFailure);
+  try {
+    await submit({}, 500);
+    await verifyNoChange();
+  } finally {
+    db.exec('DROP TRIGGER flow_fail_last_batch_return');
+  }
+
+  const result = await submit();
+  assert.deepEqual(
+    [result.rentalOrderId, result.count, result.status, result.returnDate, result.warehouseId],
+    [rentalOrderId, 31, 'returned', chinaToday, targetWarehouse.id],
+  );
+  assert.deepEqual([...result.ids].sort(), [...expectedRentalRecordIds].sort());
+  await submit({}, 409);
+  const complete = await detail();
+  assert.deepEqual([complete.order.activeCount, complete.order.returnedCount, complete.order.boughtOutCount], [0, 32, 1]);
+  assert.equal(inventory(previouslyReturned.sn).warehouseId, mainWarehouse);
+  assert.equal(inventory(sold.sn).status, 'sold');
+  for (const { id, sn, status, returnDate, movements, events } of complete.items) {
+    if (!expectedRentalRecordIds.includes(id)) continue;
+    const machine = inventory(sn);
+    assert.deepEqual([status, returnDate, machine.status, machine.warehouseId, machine.rentalRecordId],
+      ['returned', chinaToday, 'in_stock', targetWarehouse.id, null]);
+    assert.deepEqual(
+      movements.filter(({ movementType }) => movementType === 'rental_return').map(({ fromWarehouseId, toWarehouseId }) => [fromWarehouseId, toWarehouseId]),
+      [[mainWarehouse, targetWarehouse.id]],
+    );
+    assert.equal(events.filter(({ eventType }) => eventType === 'returned').length, 1);
+  }
+  const refreshedAlerts = await call('alerts', 'GET', undefined);
+  assert(!refreshedAlerts.items.some(item => item.id === `rental:${rentalOrderId}`));
+}
+
 async function testFixedRentals(call, db, inventory, timedRental, timedNewEndDate) {
   const sns = ['RTN-FIXED-BASE', 'RTN-FIXED-SECOND', 'RTN-FIXED-APPEND'];
   const [baseAsset, secondAsset, appendedAsset] = sns.map(inventory);
@@ -680,11 +759,13 @@ async function main() {
 
     await testRentalWorkspace(call, { groupedAlertOrder, groupedAlertSns, batchRental, batchItems, originalSn, editedSn, chinaToday });
     await testFixedRentals(call, db, inventory, dueThree, shiftDate(4));
+    await testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse });
 
     token = auth.createSession('flow-manager');
     await call('rentals', 'GET', undefined, 403, '?resource=workspace&view=machines');
     await call('rentals', 'GET', undefined, 403, `?${new URLSearchParams({ resource: 'order-detail', orderKey: `order:${batchRental.rentalOrderId}` })}`);
     await call('rentals', 'GET', undefined, 403, `?${new URLSearchParams({ resource: 'machine-detail', id: batchItems[0].id })}`);
+    await call('rentals', 'PATCH', { action: 'return_order', rentalOrderId: dueThree.rentalOrderId, expectedRentalRecordIds: [dueThree.id], returnWarehouseId: targetWarehouse.id }, 403);
     const ownTransfer = await call('transfers', 'POST', {
       sourceWarehouseId: mainWarehouse, targetWarehouseId: targetWarehouse.id, inventoryIds: [inventory('TRF-MACHINE').id],
     }, 201);

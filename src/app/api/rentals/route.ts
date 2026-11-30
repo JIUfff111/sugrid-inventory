@@ -135,6 +135,64 @@ function validDate(value: string) {
   return !Number.isNaN(date.getTime()) && date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
+type RentalToReturn = {
+  id: string;
+  rentalOrderId: string | null;
+  inventoryId: string;
+  status: string;
+  rentalStartDate: string;
+  warehouseId: string | null;
+  inventoryStatus: string | null;
+  rentalRecordId: string | null;
+};
+
+function readRentalReturnInput(body: Record<string, unknown>, defaultDate: string) {
+  const returnDate = typeof body.returnDate === 'string' && body.returnDate.trim() ? body.returnDate.trim() : defaultDate;
+  const returnType = String(body.returnType || '正常归还').trim();
+  const returnWarehouseId = String(body.returnWarehouseId || '').trim();
+  return { returnDate, returnType, returnWarehouseId };
+}
+
+function applyRentalReturns(
+  rentals: RentalToReturn[],
+  { returnDate, returnType, returnWarehouseId }: ReturnType<typeof readRentalReturnInput>,
+  actorId: string,
+  now: string,
+) {
+  if (!validDate(returnDate) || rentals.some(item => returnDate < item.rentalStartDate)) {
+    throw new Error('归还日期不能早于租赁开始日期');
+  }
+  if (!returnWarehouseId) throw new Error('请选择实际接收仓库');
+  if (!db.prepare("SELECT id FROM warehouses WHERE id = ? AND status = 'active'").get(returnWarehouseId)) {
+    throw new Error('接收仓库不存在或已停用');
+  }
+  if (rentals.some(item => item.inventoryStatus !== 'renting' || item.rentalRecordId !== item.id)) {
+    throw new Error('库存机器的租赁关联已变化，请刷新后重试');
+  }
+
+  const updateInventory = db.prepare(`UPDATE inventory SET status = 'in_stock', warehouseId = ?, rentalRecordId = NULL, updatedAt = ?
+    WHERE id = ? AND status = 'renting' AND rentalRecordId = ? AND deleted = 0`);
+  const updateRental = db.prepare(`UPDATE rental_records SET status = 'returned', returnDate = ?, returnType = ?, updatedAt = ?
+    WHERE id = ? AND status = 'renting' AND deleted = 0`);
+  const addMovement = db.prepare(`INSERT INTO inventory_movements
+    (id, inventoryId, warehouseId, fromWarehouseId, toWarehouseId, movementType, quantity, referenceType, referenceId, actorId, note, statusFrom, statusTo, createdAt)
+    VALUES (?, ?, ?, ?, ?, 'rental_return', 1, 'rental', ?, ?, ?, 'renting', 'in_stock', ?)`);
+  for (const rental of rentals) {
+    if (updateInventory.run(returnWarehouseId, now, rental.inventoryId, rental.id).changes !== 1) {
+      throw new Error('库存状态已发生变化，请刷新后重试');
+    }
+    if (updateRental.run(returnDate, returnType, now, rental.id).changes !== 1) {
+      throw new Error('租赁记录状态已发生变化，请刷新后重试');
+    }
+    addMovement.run(generateId('movement'), rental.inventoryId, returnWarehouseId, rental.warehouseId, returnWarehouseId, rental.id, actorId, '租赁归还入库', now);
+    addRentalEvent({
+      rentalRecordId: rental.id, rentalOrderId: rental.rentalOrderId, eventType: 'returned', note: returnType,
+      beforeData: { status: rental.status, warehouseId: rental.warehouseId },
+      afterData: { status: 'returned', returnDate, returnType, warehouseId: returnWarehouseId }, actorId, createdAt: now,
+    });
+  }
+}
+
 function roundMoney(value: number) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -542,6 +600,31 @@ export async function PATCH(request: NextRequest) {
       const result = performRenewals(user.id, inputs);
       return NextResponse.json(successResponse(action === 'renew' ? result.items[0] : result));
     }
+    if (action === 'return_order') {
+      const rentalOrderId = typeof body.rentalOrderId === 'string' ? body.rentalOrderId.trim() : '';
+      const requestedIds = Array.isArray(body.expectedRentalRecordIds) ? body.expectedRentalRecordIds : [];
+      const expectedIds = new Set(requestedIds.map(value => typeof value === 'string' ? value.trim() : ''));
+      if (!rentalOrderId || !expectedIds.size || expectedIds.has('') || expectedIds.size !== requestedIds.length) {
+        return jsonError(ErrorCode.VALIDATION_ERROR, '归还机器清单无效，请重新打开租赁单');
+      }
+      const options = readRentalReturnInput(body, now.slice(0, 10));
+      const result = db.transaction(() => {
+        if (!db.prepare('SELECT 1 FROM rental_orders WHERE id = ?').get(rentalOrderId)) return null;
+        const rentals = db.prepare(`SELECT r.id, r.rentalOrderId, r.inventoryId, r.status, r.rentalStartDate,
+          i.warehouseId, i.status AS inventoryStatus, i.rentalRecordId
+          FROM rental_records r LEFT JOIN inventory i ON i.id = r.inventoryId AND i.deleted = 0
+          WHERE r.rentalOrderId = ? AND r.status = 'renting' AND r.deleted = 0 ORDER BY r.id`)
+          .all(rentalOrderId) as RentalToReturn[];
+        if (rentals.length !== expectedIds.size || rentals.some(item => !expectedIds.has(item.id))) return [];
+        applyRentalReturns(rentals, options, user.id, now);
+        return rentals.map(item => item.id);
+      }).immediate();
+      if (result === null) return jsonError(ErrorCode.NOT_FOUND, '租赁订单不存在', 404);
+      if (!result.length) return jsonError(ErrorCode.VALIDATION_ERROR, '租赁单待归还机器已变化，请刷新订单详情后重试', 409);
+      return NextResponse.json(successResponse({
+        rentalOrderId, count: result.length, ids: result, status: 'returned', returnDate: options.returnDate, warehouseId: options.returnWarehouseId,
+      }));
+    }
     const id = String(body.id || body.rentalId || '').trim();
     if (!id) return jsonError(ErrorCode.VALIDATION_ERROR, '租赁记录 ID 不能为空');
     const rental = db.prepare(`SELECT r.id, r.rentalOrderId, r.rentalNo, r.inventoryId, r.sn, r.status,
@@ -792,25 +875,9 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (action !== 'return') return jsonError(ErrorCode.VALIDATION_ERROR, '不支持的租赁操作');
-    const returnDate = typeof body.returnDate === 'string' && body.returnDate.trim() ? body.returnDate.trim() : now.slice(0, 10);
-    const returnType = String(body.returnType || '正常归还').trim();
-    if (!validDate(returnDate) || returnDate < rental.rentalStartDate) return jsonError(ErrorCode.VALIDATION_ERROR, '归还日期不能早于租赁开始日期');
-    const returnWarehouseId = String(body.returnWarehouseId || '').trim();
-    if (!returnWarehouseId) return jsonError(ErrorCode.VALIDATION_ERROR, '请选择实际接收仓库');
-    const returnWarehouse = db.prepare("SELECT id FROM warehouses WHERE id = ? AND status = 'active'").get(returnWarehouseId);
-    if (!returnWarehouse) return jsonError(ErrorCode.VALIDATION_ERROR, '接收仓库不存在或已停用');
-    db.transaction(() => {
-      const updateInventory = db.prepare("UPDATE inventory SET status = 'in_stock', warehouseId = ?, rentalRecordId = NULL, updatedAt = ? WHERE id = ? AND status = 'renting' AND rentalRecordId = ? AND deleted = 0");
-      if (updateInventory.run(returnWarehouseId, now, rental.inventoryId, id).changes !== 1) throw new Error('库存状态已发生变化，请刷新后重试');
-      const updateRental = db.prepare("UPDATE rental_records SET status = 'returned', returnDate = ?, returnType = ?, updatedAt = ? WHERE id = ? AND status = 'renting' AND deleted = 0");
-      if (updateRental.run(returnDate, returnType, now, id).changes !== 1) throw new Error('租赁记录状态已发生变化，请刷新后重试');
-      db.prepare(`INSERT INTO inventory_movements
-        (id, inventoryId, warehouseId, fromWarehouseId, toWarehouseId, movementType, quantity, referenceType, referenceId, actorId, note, statusFrom, statusTo, createdAt)
-        VALUES (?, ?, ?, ?, ?, 'rental_return', 1, 'rental', ?, ?, ?, 'renting', 'in_stock', ?)`)
-        .run(generateId('movement'), rental.inventoryId, returnWarehouseId, rental.warehouseId, returnWarehouseId, id, user.id, '租赁归还入库', now);
-      addRentalEvent({ rentalRecordId: id, rentalOrderId: rental.rentalOrderId, eventType: 'returned', note: returnType, beforeData: { status: rental.status, warehouseId: rental.warehouseId }, afterData: { status: 'returned', returnDate, returnType, warehouseId: returnWarehouseId }, actorId: user.id, createdAt: now });
-    })();
-    return NextResponse.json(successResponse({ id, sn: rental.sn, status: 'returned', returnDate, warehouseId: returnWarehouseId }));
+    const options = readRentalReturnInput(body, now.slice(0, 10));
+    db.transaction(() => applyRentalReturns([rental], options, user.id, now)).immediate();
+    return NextResponse.json(successResponse({ id, sn: rental.sn, status: 'returned', returnDate: options.returnDate, warehouseId: options.returnWarehouseId }));
   } catch (error) {
     const response = authError(error); if (response) return response;
     const message = messageOf(error, '处理租赁操作失败');
