@@ -85,7 +85,9 @@ type OrderRow = {
   supplierName: string;
   purchaseDate: string;
   warehouseId: string;
+  warehouseName: string | null;
   purchasedBy: string;
+  purchasedByName: string | null;
   totalAmount: number;
   totalQuantity: number;
   isInbounded: number;
@@ -355,10 +357,17 @@ function checkItemNumberConflicts(items: NormalizedItem[], allowedItemIds = new 
 
 function orderRow(id: string) {
   return db.prepare(`
-    SELECT id, purchaseNo, supplierOrderNo, supplierId, supplierName,
-      purchaseDate, warehouseId, purchasedBy, totalAmount, totalQuantity, isInbounded,
-      remark, createdAt, updatedAt
-    FROM purchase_orders WHERE id = ? AND deleted = 0
+    SELECT po.id, po.purchaseNo, po.supplierOrderNo, po.supplierId, po.supplierName,
+      po.purchaseDate, po.warehouseId,
+      COALESCE(NULLIF(w.name, ''), NULLIF(w.warehouseName, ''), w.code) AS warehouseName,
+      po.purchasedBy,
+      COALESCE(NULLIF(p.realName, ''), NULLIF(p.username, ''), po.purchasedBy) AS purchasedByName,
+      po.totalAmount, po.totalQuantity, po.isInbounded,
+      po.remark, po.createdAt, po.updatedAt
+    FROM purchase_orders po
+    LEFT JOIN warehouses w ON w.id = po.warehouseId
+    LEFT JOIN users p ON p.id = po.purchasedBy
+    WHERE po.id = ? AND po.deleted = 0
   `).get(id) as OrderRow | undefined;
 }
 

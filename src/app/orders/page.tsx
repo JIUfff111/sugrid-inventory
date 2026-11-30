@@ -5,7 +5,7 @@
 'use client';
 
 import { useCallback, useRef, useState, useEffect } from 'react';
-import { Plus, Search, Package, FileText, ArrowLeft, Pencil, Trash2, RefreshCw, CheckCircle2, Check, X, Shuffle, AlertTriangle } from 'lucide-react';
+import { Plus, Search, Package, FileText, ArrowLeft, Pencil, Trash2, RefreshCw, CheckCircle2, Check, X, Shuffle, AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react';
 import SKUSelector, { SelectedConfig } from '@/components/SKUSelector';
 import CustomSelect from '@/components/CustomSelect';
 import BatchInput from '@/components/BatchInput';
@@ -26,11 +26,38 @@ interface PurchaseOrder {
   supplierName: string;
   purchaseDate: string;
   purchasedBy: string;
+  purchasedByName?: string | null;
+  warehouseId?: string | null;
+  warehouseName?: string | null;
+  remark?: string | null;
   totalAmount: number;
   totalQuantity: number;
   isInbounded: number;
   createdAt: string;
   itemCount?: number;
+}
+
+interface PurchaseOrderMachineDetail {
+  id: string;
+  productType: string;
+  brand: string;
+  model: string;
+  year?: number | null;
+  cpu: string;
+  ram: string;
+  gpu: string | null;
+  storage: string;
+  screen: string;
+  touchScreen?: boolean;
+  sn: string;
+  itemNumber: string;
+  purchasePrice: number;
+  remark: string | null;
+  skuRemark: string | null;
+}
+
+interface PurchaseOrderDetail extends PurchaseOrder {
+  items: PurchaseOrderMachineDetail[];
 }
 
 interface MachineItem {
@@ -79,6 +106,29 @@ function localDateInput() {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function PurchaseInfoField({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
+  return (
+    <div className="min-w-0 rounded-lg bg-paper/65 px-3 py-2.5">
+      <dt className="text-[11px] text-ink-soft">{label}</dt>
+      <dd className={`mt-1 break-words text-[13px] font-medium text-ink-deep ${mono ? 'font-mono' : ''}`}>{value || '未记录'}</dd>
+    </div>
+  );
+}
+
+function purchaseConfigSummary(item: PurchaseOrderMachineDetail) {
+  if (!requiresComputerSpecs(item.productType)) {
+    return item.gpu ? `显卡 ${formatGPUDisplay(item.gpu)}` : '显卡配置未记录';
+  }
+  return [
+    formatCPUDisplay(item.cpu) && `CPU ${formatCPUDisplay(item.cpu)}`,
+    item.ram && `内存 ${item.ram}`,
+    item.storage && `硬盘 ${item.storage}`,
+    formatGPUDisplay(item.gpu) && `显卡 ${formatGPUDisplay(item.gpu)}`,
+    formatScreenDisplay(item.screen) && `屏幕 ${formatScreenDisplay(item.screen)}`,
+    item.touchScreen === undefined ? '' : item.touchScreen ? '触屏' : '非触屏',
+  ].filter(Boolean).join(' · ') || '配置未记录';
+}
+
 export default function OrdersPage() {
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
@@ -95,11 +145,47 @@ export default function OrdersPage() {
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [deleteOrderId, setDeleteOrderId] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [viewingOrderId, setViewingOrderId] = useState<string | null>(null);
+  const [viewingOrder, setViewingOrder] = useState<PurchaseOrderDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
+  const [expandedPurchaseItemIds, setExpandedPurchaseItemIds] = useState<Set<string>>(() => new Set());
+  const detailRequestId = useRef(0);
   const [orderToast, setOrderToast] = useState<{ show: boolean; type: 'success' | 'error'; message: string }>({ show: false, type: 'success', message: '' });
   const [pendingPrintIds, setPendingPrintIds] = useState<string[]>([]);
   const [printPromptOpen, setPrintPromptOpen] = useState(false);
   const [printError, setPrintError] = useState('');
   const { printLabels, printing, printPortal } = useInventoryLabelPrinter();
+
+  const openOrderDetail = async (id: string) => {
+    const requestId = ++detailRequestId.current;
+    setViewingOrderId(id);
+    setViewingOrder(null);
+    setExpandedPurchaseItemIds(new Set());
+    setDetailLoading(true);
+    setDetailError('');
+    try {
+      const response = await fetch(`/api/purchase-orders?id=${encodeURIComponent(id)}`);
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error?.message || '加载采购单详情失败');
+      if (detailRequestId.current === requestId) setViewingOrder(result.data as PurchaseOrderDetail);
+    } catch (error) {
+      if (detailRequestId.current === requestId) {
+        setDetailError(error instanceof Error ? error.message : '加载采购单详情失败，请重试');
+      }
+    } finally {
+      if (detailRequestId.current === requestId) setDetailLoading(false);
+    }
+  };
+
+  const closeOrderDetail = () => {
+    detailRequestId.current += 1;
+    setViewingOrderId(null);
+    setViewingOrder(null);
+    setExpandedPurchaseItemIds(new Set());
+    setDetailLoading(false);
+    setDetailError('');
+  };
 
   const printInboundLabels = async () => {
     setPrintPromptOpen(false);
@@ -273,6 +359,169 @@ export default function OrdersPage() {
         danger
       />
       <Toast isOpen={orderToast.show} type={orderToast.type} message={orderToast.message} onClose={() => setOrderToast({ show: false, type: 'success', message: '' })} />
+      {viewingOrderId && (
+        <BusinessDialog
+          title={viewingOrder ? `采购单详情 · ${viewingOrder.purchaseNo}` : '采购单详情'}
+          description={viewingOrder ? `${viewingOrder.supplierName || '未记录供应商'} · ${viewingOrder.purchaseDate || '未记录采购日期'}` : '查看采购单信息和逐台机器明细'}
+          onClose={closeOrderDetail}
+          size="wide"
+          placement="side"
+          footer={
+            <>
+              {viewingOrder && !viewingOrder.isInbounded && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const orderId = viewingOrder.id;
+                    closeOrderDetail();
+                    handleEditOrder(orderId);
+                  }}
+                  className="btn-primary"
+                >
+                  <Pencil className="mr-1.5 inline h-4 w-4" />继续编辑草稿
+                </button>
+              )}
+              <button type="button" onClick={closeOrderDetail} className="btn-secondary">关闭</button>
+            </>
+          }
+        >
+          {detailLoading ? (
+            <div role="status" className="flex min-h-48 items-center justify-center gap-2 text-[13px] text-ink-soft">
+              <RefreshCw aria-hidden className="h-4 w-4 animate-spin" />正在加载采购明细…
+            </div>
+          ) : detailError ? (
+            <div role="alert" className="rounded-xl border border-danger/20 bg-danger/5 p-4 text-[13px] text-danger">
+              <p>{detailError}</p>
+              <button type="button" onClick={() => { void openOrderDetail(viewingOrderId); }} className="mt-3 rounded-lg border border-danger/20 bg-white px-3 py-1.5 font-medium transition hover:bg-danger/5">
+                重试加载
+              </button>
+            </div>
+          ) : viewingOrder ? (
+            <div className="space-y-5 motion-safe:animate-fade-in">
+              <section aria-label="采购单汇总" className="grid grid-cols-3 gap-2 sm:gap-3">
+                <div className="rounded-xl border border-line/70 bg-white/75 p-3">
+                  <p className="text-[11px] text-ink-soft">入库状态</p>
+                  <p className={`mt-1.5 inline-flex rounded-full px-2 py-1 text-[11px] font-medium ${viewingOrder.isInbounded ? 'bg-success/10 text-success' : 'bg-warning/10 text-warning'}`}>
+                    {viewingOrder.isInbounded ? '已入库' : '草稿，未入库'}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-line/70 bg-white/75 p-3">
+                  <p className="text-[11px] text-ink-soft">机器数量</p>
+                  <p className="mt-1.5 text-lg font-semibold text-ink-deep">{viewingOrder.totalQuantity || viewingOrder.items.length}<span className="ml-1 text-xs font-normal text-ink-soft">台</span></p>
+                </div>
+                <div className="rounded-xl border border-primary/15 bg-primary/5 p-3">
+                  <p className="text-[11px] text-ink-soft">采购总额</p>
+                  <p className="mt-1.5 truncate font-mono text-[15px] font-semibold text-ink-deep">¥{Number(viewingOrder.totalAmount || 0).toFixed(2)}</p>
+                </div>
+              </section>
+
+              <section className="rounded-xl border border-line/70 bg-white/55 p-3 sm:p-4">
+                <div className="mb-3 flex items-center gap-2">
+                  <FileText aria-hidden className="h-4 w-4 text-primary" />
+                  <h3 className="text-[13px] font-semibold text-ink-deep">采购单信息</h3>
+                </div>
+                <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <PurchaseInfoField label="采购单号" value={viewingOrder.purchaseNo} mono />
+                  <PurchaseInfoField label="供应商" value={viewingOrder.supplierName} />
+                  <PurchaseInfoField label="供应商采购单号" value={viewingOrder.supplierOrderNo || ''} mono />
+                  <PurchaseInfoField label="采购日期" value={viewingOrder.purchaseDate || ''} />
+                  <PurchaseInfoField label="采购经手人" value={viewingOrder.purchasedByName || viewingOrder.purchasedBy || ''} />
+                  <PurchaseInfoField label="入库仓库" value={viewingOrder.warehouseName || viewingOrder.warehouseId || ''} />
+                </dl>
+                <div className="mt-2 rounded-lg border border-line/60 bg-paper/45 px-3 py-2.5">
+                  <p className="text-[11px] text-ink-soft">采购单备注</p>
+                  <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-5 text-ink-deep">{viewingOrder.remark || '无采购单备注'}</p>
+                </div>
+              </section>
+
+              <section>
+                <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+                  <div>
+                    <h3 className="text-[13px] font-semibold text-ink-deep">机器采购明细</h3>
+                    <p className="mt-0.5 text-[11px] text-ink-soft">逐台核对序列号、配置、采购价和备注</p>
+                  </div>
+                  <span className="rounded-full bg-paper px-2.5 py-1 text-[11px] text-ink-soft">{viewingOrder.items.length} 台</span>
+                </div>
+                {viewingOrder.items.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-line bg-white/45 px-4 py-8 text-center text-[13px] text-ink-soft">这张采购单没有可显示的机器明细</div>
+                ) : (
+                  <ol className="space-y-3">
+                    {viewingOrder.items.map((item, index) => {
+                      const expanded = expandedPurchaseItemIds.has(item.id);
+                      const computerFields = [
+                        ['CPU', formatCPUDisplay(item.cpu) || '未填写'],
+                        ['内存', item.ram || '未填写'],
+                        ['硬盘', item.storage || '未填写'],
+                        ['显卡', formatGPUDisplay(item.gpu) || '未填写'],
+                        ['屏幕', formatScreenDisplay(item.screen) || '未填写'],
+                        ['触屏', item.touchScreen === undefined ? '未记录' : item.touchScreen ? '是' : '否'],
+                      ];
+                      return (
+                        <li key={item.id} className="rounded-xl border border-line/70 bg-white/65 p-3 sm:p-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="mb-1 flex flex-wrap items-center gap-2">
+                                <span className="text-[11px] text-ink-soft">第 {index + 1} 台</span>
+                                <span className="rounded-md bg-primary/8 px-2 py-0.5 text-[10px] font-medium text-primary">{item.productType || '未记录类型'}</span>
+                              </div>
+                              <h4 className="break-words text-[14px] font-semibold text-ink-deep">{formatProductName(item)}</h4>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-3">
+                              <div className="text-right">
+                                <p className="text-[10px] text-ink-soft">单台采购价</p>
+                                <p className="mt-0.5 font-mono text-[15px] font-semibold text-ink-deep">¥{Number(item.purchasePrice || 0).toFixed(2)}</p>
+                              </div>
+                              <button
+                                type="button"
+                                aria-expanded={expanded}
+                                aria-controls={expanded ? `purchase-item-detail-${item.id}` : undefined}
+                                onClick={() => setExpandedPurchaseItemIds(current => {
+                                  const next = new Set(current);
+                                  if (next.has(item.id)) next.delete(item.id);
+                                  else next.add(item.id);
+                                  return next;
+                                })}
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium text-primary transition hover:bg-primary/8"
+                              >
+                                {expanded ? <ChevronUp aria-hidden className="h-3.5 w-3.5" /> : <ChevronDown aria-hidden className="h-3.5 w-3.5" />}
+                                {expanded ? '收起详情' : '完整信息'}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <span className="max-w-full break-all rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-ink-deep">SN {item.sn || '未记录'}</span>
+                            {item.itemNumber && <span className="max-w-full break-all rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-ink-deep">编号 {item.itemNumber}</span>}
+                          </div>
+                          <p className="mt-2 break-words text-[11px] leading-5 text-ink-soft">{purchaseConfigSummary(item)}</p>
+                          {expanded && (
+                            <div id={`purchase-item-detail-${item.id}`} className="mt-3 border-t border-line/60 pt-3 motion-safe:animate-fade-in">
+                              <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                                {requiresComputerSpecs(item.productType)
+                                  ? computerFields.map(([label, value]) => <PurchaseInfoField key={label} label={label} value={value} />)
+                                  : item.gpu && <PurchaseInfoField label="显卡型号" value={formatGPUDisplay(item.gpu)} />}
+                              </dl>
+                              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                                <div className="rounded-lg border border-line/60 bg-paper/45 px-3 py-2.5">
+                                  <p className="text-[11px] text-ink-soft">机器备注</p>
+                                  <p className="mt-1 whitespace-pre-wrap break-words text-[12px] leading-5 text-ink-deep">{item.remark || '无单台备注'}</p>
+                                </div>
+                                <div className="rounded-lg border border-line/60 bg-paper/45 px-3 py-2.5">
+                                  <p className="text-[11px] text-ink-soft">SKU 补充信息</p>
+                                  <p className="mt-1 whitespace-pre-wrap break-words text-[12px] leading-5 text-ink-deep">{item.skuRemark || '无补充信息'}</p>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+              </section>
+            </div>
+          ) : null}
+        </BusinessDialog>
+      )}
       {(printing || printError || pendingPrintIds.length > 0) && !printPromptOpen && (
         <div role="status" className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-[13px] ${printError ? 'border-danger/20 bg-danger/5 text-danger' : 'border-primary/20 bg-primary/5 text-ink-soft'}`}>
           <span>{printing ? '正在准备标签并打开打印窗口…' : printError || `入库成功，可打印本次 ${pendingPrintIds.length} 张标签`}</span>
@@ -443,7 +692,17 @@ export default function OrdersPage() {
               <tbody className="divide-y divide-line/60">
                 {orders.map((order) => (
                   <tr key={order.id} className="text-[13px] text-ink hover:bg-white/50">
-                    <td className="px-4 py-3 font-medium text-ink-deep">{order.purchaseNo}</td>
+                    <td className="px-4 py-3 font-medium text-ink-deep">
+                      <button
+                        type="button"
+                        onClick={() => { void openOrderDetail(order.id); }}
+                        aria-label={`查看采购单 ${order.purchaseNo} 详情`}
+                        title="查看采购单机器明细"
+                        className="rounded-sm text-left font-mono text-[12px] text-primary transition hover:text-primary-deep hover:underline hover:underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                      >
+                        {order.purchaseNo}
+                      </button>
+                    </td>
                     <td className="px-4 py-3">{order.supplierName}</td>
                     <td className="px-4 py-3 text-ink-soft">{order.purchaseDate}</td>
                     <td className="px-4 py-3">{order.totalQuantity} 台</td>
@@ -456,6 +715,9 @@ export default function OrdersPage() {
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-1">
+                        <button type="button" onClick={() => { void openOrderDetail(order.id); }} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-[12px] text-primary transition hover:bg-primary/10" title={`查看采购单 ${order.purchaseNo} 详情`} aria-label={`查看采购单 ${order.purchaseNo} 详情`}>
+                          <FileText aria-hidden className="h-3.5 w-3.5" />查看详情
+                        </button>
                         {!order.isInbounded && (
                           <>
                             <button type="button" onClick={() => handleEditOrder(order.id)} className="inline-flex items-center gap-1 px-2 py-1.5 text-[12px] text-primary hover:bg-primary/10 rounded-md" title="继续编辑">

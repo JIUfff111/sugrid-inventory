@@ -54,6 +54,7 @@ async function main() {
     };
     const inventoryStatus = load('src/lib/inventory-status.ts', deps);
     const routeDeps = { ...deps, '@/lib/inventory-status': inventoryStatus };
+    routeDeps['@/lib/inventory-query'] = load('src/lib/inventory-query.ts', routeDeps);
     const routes = {
       purchaseOrders: load('src/app/api/purchase-orders/route.ts', routeDeps),
       inventory: load('src/app/api/inventory/route.ts', routeDeps),
@@ -90,6 +91,9 @@ async function main() {
     }, 201)).data;
     let warehouseDraftDetail = (await call(routes.purchaseOrders.GET, `/api/purchase-orders?id=${warehouseDraft.id}`)).data;
     assert.equal(warehouseDraftDetail.warehouseId, 'warehouse-secondary', 'a selected receiving warehouse must persist on a draft');
+    assert.equal(warehouseDraftDetail.warehouseName, '二号仓', 'purchase details should resolve the receiving warehouse name for humans');
+    assert.equal(warehouseDraftDetail.purchasedByName, db.prepare('SELECT COALESCE(NULLIF(realName, \'\'), username) AS name FROM users WHERE id=?').get(adminId).name,
+      'purchase details should resolve the purchaser display name');
     assert.equal(warehouseDraftDetail.items[0].remark, '外壳有轻微划痕', 'a per-machine remark must persist on a draft');
     assert.equal(warehouseDraftDetail.items[0].skuRemark, '配置补充说明', 'SKU supplemental info must remain separate from the per-machine remark');
     const warehouseItemId = warehouseDraftDetail.items[0].id;
@@ -109,6 +113,10 @@ async function main() {
       action: 'inbound',
     });
     assert.equal(warehouseInbound.data.warehouseId, 'warehouse-secondary', 'the inbound action must retain the selected warehouse');
+    assert.equal(warehouseInbound.data.warehouseName, '二号仓', 'the inbound response should retain a readable warehouse name');
+    assert.equal(warehouseInbound.data.items[0].sn, 'WAREHOUSE-NOTE-001', 'purchase details should expose the machine SN');
+    assert.equal(warehouseInbound.data.items[0].purchasePrice, 0, 'purchase details should expose each machine purchase price');
+    assert.equal(warehouseInbound.data.items[0].remark, '入库前确认无异常', 'purchase details should expose the machine remark');
     assert.equal(db.prepare('SELECT warehouseId,remark FROM inventory WHERE id=?').get(warehouseInbound.data.inventoryIds[0]).warehouseId, 'warehouse-secondary');
     assert.equal(db.prepare('SELECT remark FROM inventory WHERE id=?').get(warehouseInbound.data.inventoryIds[0]).remark, '入库前确认无异常');
     assert.equal(db.prepare('SELECT skuRemark FROM inventory WHERE id=?').get(warehouseInbound.data.inventoryIds[0]).skuRemark, '配置补充说明');
