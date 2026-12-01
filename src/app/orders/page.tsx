@@ -5,7 +5,8 @@
 'use client';
 
 import { useCallback, useRef, useState, useEffect } from 'react';
-import { Plus, Search, Package, FileText, ArrowLeft, Pencil, Trash2, RefreshCw, CheckCircle2, Check, X, Shuffle, AlertTriangle, ChevronDown, ChevronUp } from 'lucide-react';
+import { Plus, Search, Package, FileText, ArrowLeft, Pencil, Trash2, RefreshCw, CheckCircle2, Check, X, Shuffle, AlertTriangle, ChevronDown, ChevronUp, ChevronLeft, ChevronRight } from 'lucide-react';
+import Link from 'next/link';
 import SKUSelector, { SelectedConfig } from '@/components/SKUSelector';
 import CustomSelect from '@/components/CustomSelect';
 import BatchInput from '@/components/BatchInput';
@@ -15,9 +16,20 @@ import Toast from '@/components/Toast';
 import { useInventoryLabelPrinter } from '@/components/InventoryLabelPrint';
 import { useWorkspaceDirty } from '@/components/WorkspaceContext';
 import { formatProductName } from '@/lib/product-name';
+import { filterPurchaseMachines, purchaseMachineFocusTerm } from '@/lib/purchase-order-view';
 import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay, requiresComputerSpecs, SKU_PRODUCT_TYPES } from '@/lib/sku-display';
 import { COMMON_RAM_OPTIONS, COMMON_STORAGE_OPTIONS } from '@/lib/hardware-options';
 import { generateInternalSN } from '@/lib/internal-sn';
+
+interface PurchaseOrderMatchedItem {
+  id: string;
+  sn: string;
+  itemNumber: string;
+  productType: string;
+  brand: string;
+  model: string;
+  matchKind: 'sn' | 'itemNumber' | 'model';
+}
 
 interface PurchaseOrder {
   id: string;
@@ -35,6 +47,10 @@ interface PurchaseOrder {
   isInbounded: number;
   createdAt: string;
   itemCount?: number;
+  machineSummary?: Array<{ productType: string; brand: string; model: string; count: number }>;
+  machineGroupCount?: number;
+  matchedItems?: PurchaseOrderMatchedItem[];
+  matchedItemCount?: number;
 }
 
 interface PurchaseOrderMachineDetail {
@@ -54,10 +70,20 @@ interface PurchaseOrderMachineDetail {
   purchasePrice: number;
   remark: string | null;
   skuRemark: string | null;
+  inventoryId?: string | null;
+  inventoryStatus?: string | null;
+  inventoryWarehouseName?: string | null;
 }
 
 interface PurchaseOrderDetail extends PurchaseOrder {
   items: PurchaseOrderMachineDetail[];
+}
+
+interface PurchaseOrderSummary {
+  orderCount: number;
+  machineCount: number;
+  totalAmount: number;
+  draftCount: number;
 }
 
 interface MachineItem {
@@ -133,6 +159,15 @@ export default function OrdersPage() {
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
   const [loading, setLoading] = useState(false);
+  const [listError, setListError] = useState('');
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(0);
+  const [summary, setSummary] = useState<PurchaseOrderSummary | null>(null);
+  const [sortBy, setSortBy] = useState('createdAt');
+  const [sortOrder, setSortOrder] = useState('desc');
+  const [advancedFiltersOpen, setAdvancedFiltersOpen] = useState(false);
+  const listRequestId = useRef(0);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [supplierFilter, setSupplierFilter] = useState('');
@@ -149,6 +184,8 @@ export default function OrdersPage() {
   const [viewingOrder, setViewingOrder] = useState<PurchaseOrderDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [detailMachineSearch, setDetailMachineSearch] = useState('');
+  const [focusedPurchaseItemId, setFocusedPurchaseItemId] = useState<string | null>(null);
   const [expandedPurchaseItemIds, setExpandedPurchaseItemIds] = useState<Set<string>>(() => new Set());
   const detailRequestId = useRef(0);
   const [orderToast, setOrderToast] = useState<{ show: boolean; type: 'success' | 'error'; message: string }>({ show: false, type: 'success', message: '' });
@@ -157,11 +194,13 @@ export default function OrdersPage() {
   const [printError, setPrintError] = useState('');
   const { printLabels, printing, printPortal } = useInventoryLabelPrinter();
 
-  const openOrderDetail = async (id: string) => {
+  const openOrderDetail = async (id: string, matchedItem?: PurchaseOrderMatchedItem) => {
     const requestId = ++detailRequestId.current;
     setViewingOrderId(id);
     setViewingOrder(null);
     setExpandedPurchaseItemIds(new Set());
+    setFocusedPurchaseItemId(matchedItem?.id || null);
+    setDetailMachineSearch(matchedItem ? purchaseMachineFocusTerm(matchedItem) : '');
     setDetailLoading(true);
     setDetailError('');
     try {
@@ -183,9 +222,13 @@ export default function OrdersPage() {
     setViewingOrderId(null);
     setViewingOrder(null);
     setExpandedPurchaseItemIds(new Set());
+    setFocusedPurchaseItemId(null);
+    setDetailMachineSearch('');
     setDetailLoading(false);
     setDetailError('');
   };
+
+  const visibleDetailItems = filterPurchaseMachines(viewingOrder?.items || [], detailMachineSearch);
 
   const printInboundLabels = async () => {
     setPrintPromptOpen(false);
@@ -199,9 +242,11 @@ export default function OrdersPage() {
   };
 
   const loadOrders = useCallback(async () => {
+    const requestId = ++listRequestId.current;
     try {
       setLoading(true);
-      const params = new URLSearchParams({ page: '1', pageSize: '100' });
+      setListError('');
+      const params = new URLSearchParams({ page: String(page), pageSize: '20', sortBy, sortDir: sortOrder });
       if (search.trim()) params.set('search', search.trim());
       if (statusFilter) params.set('isInbounded', statusFilter);
       if (supplierFilter) params.set('supplierId', supplierFilter);
@@ -209,16 +254,30 @@ export default function OrdersPage() {
       if (purchaseDateTo) params.set('purchaseDateTo', purchaseDateTo);
       if (amountMin.trim()) params.set('amountMin', amountMin.trim());
       if (amountMax.trim()) params.set('amountMax', amountMax.trim());
-      const response = await fetch(`/api/purchase-orders?${params.toString()}`);
+      const response = await fetch(`/api/purchase-orders?${params.toString()}`, { cache: 'no-store' });
       const result = await response.json();
       if (!response.ok || !result.success) throw new Error(result.error?.message || '加载采购单失败');
+      if (listRequestId.current !== requestId) return;
+      const nextPageCount = Number(result.data.totalPages || 0);
+      if (nextPageCount > 0 && page > nextPageCount) {
+        setPage(nextPageCount);
+        return;
+      }
       setOrders(result.data.items || []);
+      setTotal(Number(result.data.total || 0));
+      setTotalPages(nextPageCount);
+      setSummary(result.data.summary || null);
     } catch (error) {
-      console.error('加载采购单失败:', error);
+      if (listRequestId.current !== requestId) return;
+      setOrders([]);
+      setTotal(0);
+      setTotalPages(0);
+      setSummary(null);
+      setListError(error instanceof Error ? error.message : '加载采购单失败，请重试');
     } finally {
-      setLoading(false);
+      if (listRequestId.current === requestId) setLoading(false);
     }
-  }, [search, statusFilter, supplierFilter, purchaseDateFrom, purchaseDateTo, amountMin, amountMax]);
+  }, [page, sortBy, sortOrder, search, statusFilter, supplierFilter, purchaseDateFrom, purchaseDateTo, amountMin, amountMax]);
 
   useEffect(() => {
     let cancelled = false;
@@ -240,7 +299,10 @@ export default function OrdersPage() {
   useEffect(() => {
     if (isCreating) return;
     const timer = window.setTimeout(() => { void loadOrders(); }, 250);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      listRequestId.current += 1;
+    };
   }, [isCreating, loadOrders]);
 
   // 新增采购单
@@ -288,6 +350,7 @@ export default function OrdersPage() {
   };
 
   const clearFilters = () => {
+    setPage(1);
     setSearch('');
     setStatusFilter('');
     setSupplierFilter('');
@@ -438,16 +501,38 @@ export default function OrdersPage() {
                 <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
                   <div>
                     <h3 className="text-[13px] font-semibold text-ink-deep">机器采购明细</h3>
-                    <p className="mt-0.5 text-[11px] text-ink-soft">逐台核对序列号、配置、采购价和备注</p>
+                    <p className="mt-0.5 text-[11px] text-ink-soft">按 SN、编号或型号定位机器，再展开查看完整配置和备注</p>
                   </div>
-                  <span className="rounded-full bg-paper px-2.5 py-1 text-[11px] text-ink-soft">{viewingOrder.items.length} 台</span>
+                  <span className="rounded-full bg-paper px-2.5 py-1 text-[11px] text-ink-soft">
+                    {detailMachineSearch.trim() ? `匹配 ${visibleDetailItems.length} / ${viewingOrder.items.length} 台` : `共 ${viewingOrder.items.length} 台`}
+                  </span>
                 </div>
+                {viewingOrder.items.length > 0 && (
+                  <div className="relative mb-3">
+                    <Search aria-hidden className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-soft" />
+                    <input
+                      type="search"
+                      aria-label="在本单机器中搜索"
+                      placeholder="在本单按 SN、编号、品牌、型号或配置搜索"
+                      value={detailMachineSearch}
+                      onChange={(event) => { setDetailMachineSearch(event.target.value); setFocusedPurchaseItemId(null); }}
+                      className="w-full rounded-lg border border-line bg-white py-2.5 pl-10 pr-3 text-[12px] text-ink-deep outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
+                    />
+                  </div>
+                )}
                 {viewingOrder.items.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-line bg-white/45 px-4 py-8 text-center text-[13px] text-ink-soft">这张采购单没有可显示的机器明细</div>
+                ) : visibleDetailItems.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-line bg-white/45 px-4 py-8 text-center text-[13px] text-ink-soft">
+                    <p>本单没有匹配的机器</p>
+                    <button type="button" onClick={() => setDetailMachineSearch('')} className="mt-2 text-primary hover:underline">查看全部机器</button>
+                  </div>
                 ) : (
-                  <ol className="space-y-3">
-                    {viewingOrder.items.map((item, index) => {
+                  <ol className="space-y-2">
+                    {visibleDetailItems.map((item) => {
+                      const index = viewingOrder.items.indexOf(item);
                       const expanded = expandedPurchaseItemIds.has(item.id);
+                      const focused = focusedPurchaseItemId === item.id;
                       const computerFields = [
                         ['CPU', formatCPUDisplay(item.cpu) || '未填写'],
                         ['内存', item.ram || '未填写'],
@@ -457,12 +542,13 @@ export default function OrdersPage() {
                         ['触屏', item.touchScreen === undefined ? '未记录' : item.touchScreen ? '是' : '否'],
                       ];
                       return (
-                        <li key={item.id} className="rounded-xl border border-line/70 bg-white/65 p-3 sm:p-4">
+                        <li key={item.id} className={`rounded-xl border bg-white/75 p-3 sm:p-4 ${focused ? 'border-primary bg-primary/5 ring-2 ring-primary/10' : 'border-line/70'}`}>
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="min-w-0">
                               <div className="mb-1 flex flex-wrap items-center gap-2">
                                 <span className="text-[11px] text-ink-soft">第 {index + 1} 台</span>
                                 <span className="rounded-md bg-primary/8 px-2 py-0.5 text-[10px] font-medium text-primary">{item.productType || '未记录类型'}</span>
+                                {focused && <span className="rounded-md bg-primary px-2 py-0.5 text-[10px] font-medium text-white">搜索命中</span>}
                               </div>
                               <h4 className="break-words text-[14px] font-semibold text-ink-deep">{formatProductName(item)}</h4>
                             </div>
@@ -491,6 +577,11 @@ export default function OrdersPage() {
                           <div className="mt-3 flex flex-wrap gap-2">
                             <span className="max-w-full break-all rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-ink-deep">SN {item.sn || '未记录'}</span>
                             {item.itemNumber && <span className="max-w-full break-all rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-ink-deep">编号 {item.itemNumber}</span>}
+                            {item.inventoryId && (
+                              <Link href={`/inventory?inventoryId=${encodeURIComponent(item.inventoryId)}`} className="rounded-md bg-success/10 px-2 py-1 text-[11px] font-medium text-success hover:underline">
+                                查看库存记录{item.inventoryWarehouseName ? ` · ${item.inventoryWarehouseName}` : ''}
+                              </Link>
+                            )}
                           </div>
                           <p className="mt-2 break-words text-[11px] leading-5 text-ink-soft">{purchaseConfigSummary(item)}</p>
                           {expanded && (
@@ -534,7 +625,7 @@ export default function OrdersPage() {
           采购订单
         </h1>
         <p className="text-[13px] text-ink-soft">
-          管理采购单和机器录入，支持草稿保存和批量入库
+          查看采购金额、机器构成与入库状态；按机器 SN、编号或型号反查采购单
         </p>
       </header>
 
@@ -544,11 +635,11 @@ export default function OrdersPage() {
           <div className="relative flex-1 min-w-[220px] max-w-xl">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-ink-soft" />
             <input
-              type="text"
-              placeholder="搜索采购单号、供应商、供应商采购单号"
+              type="search"
+              aria-label="搜索采购单或机器"
+              placeholder="采购单号、供应商、机器 SN／编号／型号"
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              onKeyDown={(event) => { if (event.key === 'Enter') void loadOrders(); }}
+              onChange={(event) => { setPage(1); setSearch(event.target.value); }}
               className="w-full pl-10 pr-4 py-2.5 bg-white/60 border border-line rounded-lg text-[13px]
                        placeholder:text-ink-soft/50 focus:outline-none focus:ring-2 focus:ring-primary/20
                        focus:border-primary transition-all"
@@ -575,12 +666,12 @@ export default function OrdersPage() {
           </button>
         </div>
 
-        <div className="mt-3 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-7 gap-3 items-end">
+        <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-5">
           <label className="block">
             <span className="block mb-1.5 text-[11px] text-ink-soft">状态</span>
             <CustomSelect
               value={statusFilter}
-              onChange={setStatusFilter}
+              onChange={(value) => { setPage(1); setStatusFilter(value); }}
               options={[
                 { value: '', label: '全部状态' },
                 { value: '0', label: '草稿' },
@@ -589,11 +680,11 @@ export default function OrdersPage() {
               placeholder="全部状态"
             />
           </label>
-          <label className="block col-span-2 md:col-span-1">
+          <label className="block">
             <span className="block mb-1.5 text-[11px] text-ink-soft">供应商</span>
             <CustomSelect
               value={supplierFilter}
-              onChange={setSupplierFilter}
+              onChange={(value) => { setPage(1); setSupplierFilter(value); }}
               options={[
                 { value: '', label: '全部供应商' },
                 ...suppliers.map((supplier) => ({ value: supplier.id, label: supplier.supplierName })),
@@ -607,7 +698,7 @@ export default function OrdersPage() {
             <input
               type="date"
               value={purchaseDateFrom}
-              onChange={(event) => setPurchaseDateFrom(event.target.value)}
+              onChange={(event) => { setPage(1); setPurchaseDateFrom(event.target.value); }}
               className="w-full min-w-0 px-3 py-[11px] bg-white/60 border border-line rounded-lg text-[12px]
                        focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
             />
@@ -617,11 +708,30 @@ export default function OrdersPage() {
             <input
               type="date"
               value={purchaseDateTo}
-              onChange={(event) => setPurchaseDateTo(event.target.value)}
+              onChange={(event) => { setPage(1); setPurchaseDateTo(event.target.value); }}
               className="w-full min-w-0 px-3 py-[11px] bg-white/60 border border-line rounded-lg text-[12px]
                        focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
             />
           </label>
+          <div className="flex items-end gap-2">
+            <button
+              type="button"
+              aria-expanded={advancedFiltersOpen}
+              onClick={() => setAdvancedFiltersOpen((open) => !open)}
+              className="flex min-h-10 items-center gap-1 rounded-lg border border-line bg-white/60 px-3 text-[12px] text-ink-soft transition hover:text-primary"
+            >
+              {advancedFiltersOpen ? <ChevronUp aria-hidden className="h-3.5 w-3.5" /> : <ChevronDown aria-hidden className="h-3.5 w-3.5" />}
+              金额筛选{amountMin || amountMax ? ' · 已设置' : ''}
+            </button>
+            {hasOrderFilters && (
+              <button type="button" onClick={clearFilters} className="min-h-10 whitespace-nowrap px-2 text-[12px] text-primary hover:underline">
+                清空条件
+              </button>
+            )}
+          </div>
+        </div>
+        {advancedFiltersOpen && (
+          <div className="mt-3 grid grid-cols-2 gap-3 border-t border-line/60 pt-3 sm:max-w-md">
           <label className="block">
             <span className="block mb-1.5 text-[11px] text-ink-soft">最低金额</span>
             <input
@@ -630,14 +740,13 @@ export default function OrdersPage() {
               step="0.01"
               inputMode="decimal"
               value={amountMin}
-              onChange={(event) => setAmountMin(event.target.value)}
+              onChange={(event) => { setPage(1); setAmountMin(event.target.value); }}
               placeholder="不限"
               className="w-full min-w-0 px-3 py-[11px] bg-white/60 border border-line rounded-lg text-[12px]
                        placeholder:text-ink-soft/50 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
             />
           </label>
-          <div className="flex items-end gap-2 col-span-2 md:col-span-1 xl:col-span-2">
-            <label className="block flex-1 min-w-0">
+            <label className="block">
               <span className="block mb-1.5 text-[11px] text-ink-soft">最高金额</span>
               <input
                 type="number"
@@ -645,86 +754,152 @@ export default function OrdersPage() {
                 step="0.01"
                 inputMode="decimal"
                 value={amountMax}
-                onChange={(event) => setAmountMax(event.target.value)}
+                onChange={(event) => { setPage(1); setAmountMax(event.target.value); }}
                 placeholder="不限"
                 className="w-full min-w-0 px-3 py-[11px] bg-white/60 border border-line rounded-lg text-[12px]
                          placeholder:text-ink-soft/50 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
               />
             </label>
-            {hasOrderFilters && (
-              <button
-                type="button"
-                onClick={clearFilters}
-                className="shrink-0 px-2.5 py-2.5 text-[12px] text-ink-soft hover:text-primary hover:bg-white/60 rounded-lg transition-all"
-              >
-                清空条件
-              </button>
-            )}
           </div>
-        </div>
+        )}
       </div>
 
+      <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-[13px] font-semibold text-ink-deep">采购记录 · {total} 张</p>
+          {summary && (
+            <p className="mt-1 text-[11px] text-ink-soft">
+              涉及 {summary.machineCount} 台机器 · 采购总额 ¥{Number(summary.totalAmount || 0).toFixed(2)}
+              {summary.draftCount > 0 ? ` · ${summary.draftCount} 张草稿` : ''}
+            </p>
+          )}
+        </div>
+        <label className="w-52">
+          <span className="mb-1 block text-[11px] text-ink-soft">排序</span>
+          <CustomSelect
+            value={`${sortBy}:${sortOrder}`}
+            onChange={(value) => {
+              const [nextBy, nextOrder] = value.split(':');
+              setPage(1);
+              setSortBy(nextBy);
+              setSortOrder(nextOrder);
+            }}
+            options={[
+              { value: 'createdAt:desc', label: '最近创建' },
+              { value: 'purchaseDate:desc', label: '采购日期：近到远' },
+              { value: 'purchaseDate:asc', label: '采购日期：远到近' },
+              { value: 'totalAmount:desc', label: '金额：高到低' },
+              { value: 'totalAmount:asc', label: '金额：低到高' },
+              { value: 'totalQuantity:desc', label: '数量：多到少' },
+            ]}
+          />
+        </label>
+      </div>
       <div className="glass overflow-hidden">
         {loading ? (
-          <div className="p-12 text-center text-[13px] text-ink-soft">正在加载采购单...</div>
+          <div role="status" className="p-12 text-center text-[13px] text-ink-soft">正在加载采购单…</div>
+        ) : listError ? (
+          <div role="alert" className="p-8 text-center text-[13px] text-danger">
+            <p>采购单加载失败：{listError}</p>
+            <button type="button" onClick={() => { void loadOrders(); }} className="mt-3 rounded-lg border border-danger/20 bg-white px-3 py-2 font-medium hover:bg-danger/5">重试加载</button>
+          </div>
         ) : orders.length === 0 ? (
           <div className="p-12 text-center">
             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-primary-alpha-12 mb-4">
               <Package className="w-8 h-8 text-primary" />
             </div>
             <p className="text-ink-soft text-[13px] mb-4">{hasOrderFilters ? '没有符合条件的采购单' : '暂无采购订单数据，点击右上角新增采购单'}</p>
-            <p className="text-[12px] text-ink-soft/60">{hasOrderFilters ? '请调整或清空筛选条件' : '等待准备入库的采购单会显示在这里'}</p>
+            <p className="text-[12px] text-ink-soft/60">{hasOrderFilters ? '请调整 SN／编号／型号或其他筛选条件' : '等待准备入库的采购单会显示在这里'}</p>
+            {hasOrderFilters && <button type="button" onClick={clearFilters} className="mt-3 text-[12px] font-medium text-primary hover:underline">清空筛选条件</button>}
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead className="bg-paper/60 border-b border-line">
+            <table className="w-full min-w-[1080px] text-left">
+              <thead className="border-b border-line bg-paper/60">
                 <tr className="text-[12px] text-ink-soft">
-                  <th className="px-4 py-3 font-medium">采购单号</th>
-                  <th className="px-4 py-3 font-medium">供应商</th>
-                  <th className="px-4 py-3 font-medium">采购日期</th>
-                  <th className="px-4 py-3 font-medium">数量</th>
-                  <th className="px-4 py-3 font-medium">金额</th>
-                  <th className="px-4 py-3 font-medium">状态</th>
-                  <th className="px-4 py-3 font-medium text-right">操作</th>
+                  <th className="w-[23%] px-4 py-3 font-medium">采购单与供应商</th>
+                  <th className="w-[32%] px-4 py-3 font-medium">机器构成与匹配结果</th>
+                  <th className="w-[23%] px-4 py-3 font-medium">金额与采购信息</th>
+                  <th className="w-[9%] px-4 py-3 font-medium">状态</th>
+                  <th className="w-[13%] px-4 py-3 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line/60">
                 {orders.map((order) => (
-                  <tr key={order.id} className="text-[13px] text-ink hover:bg-white/50">
-                    <td className="px-4 py-3 font-medium text-ink-deep">
+                  <tr key={order.id} className="align-top text-[12px] text-ink hover:bg-white/50">
+                    <td className="px-4 py-4">
                       <button
                         type="button"
                         onClick={() => { void openOrderDetail(order.id); }}
                         aria-label={`查看采购单 ${order.purchaseNo} 详情`}
-                        title="查看采购单机器明细"
-                        className="rounded-sm text-left font-mono text-[12px] text-primary transition hover:text-primary-deep hover:underline hover:underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                        className="rounded-sm text-left font-mono text-[13px] font-semibold text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                       >
                         {order.purchaseNo}
                       </button>
+                      <p className="mt-1 break-words font-medium text-ink-deep">{order.supplierName || '未记录供应商'}</p>
+                      {order.supplierOrderNo && <p className="mt-1 break-all text-[11px] text-ink-soft">供应商单号 {order.supplierOrderNo}</p>}
                     </td>
-                    <td className="px-4 py-3">{order.supplierName}</td>
-                    <td className="px-4 py-3 text-ink-soft">{order.purchaseDate}</td>
-                    <td className="px-4 py-3">{order.totalQuantity} 台</td>
-                    <td className="px-4 py-3">¥{Number(order.totalAmount || 0).toFixed(2)}</td>
-                    <td className="px-4 py-3">
-                      <span className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] ${order.isInbounded ? 'bg-success/10 text-success' : 'bg-warning/10 text-warning'}`}>
-                        {order.isInbounded ? <CheckCircle2 className="w-3 h-3" /> : null}
+                    <td className="px-4 py-4">
+                      <p className="font-semibold text-ink-deep">{order.totalQuantity || order.itemCount || 0} 台机器</p>
+                      {(order.matchedItems?.length || 0) > 0 && (
+                        <div className="mt-2 space-y-1.5 rounded-lg border border-primary/15 bg-primary/5 p-2">
+                          <p className="text-[10px] font-medium text-primary">
+                            匹配 {order.matchedItemCount || order.matchedItems?.length} 台机器
+                          </p>
+                          {order.matchedItems?.map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => { void openOrderDetail(order.id, item); }}
+                              className="block w-full rounded-md bg-white/75 px-2 py-1.5 text-left text-[11px] text-primary hover:bg-white hover:underline"
+                              title="在采购明细中定位这台机器"
+                            >
+                              <span className="font-medium">{item.brand} {item.model}</span>
+                              {item.sn && <span className="ml-2 break-all font-mono">SN {item.sn}</span>}
+                              {item.itemNumber && <span className="ml-2 break-all font-mono">编号 {item.itemNumber}</span>}
+                            </button>
+                          ))}
+                          {(order.matchedItemCount || 0) > (order.matchedItems?.length || 0) && (
+                            <p className="text-[10px] text-ink-soft">另有 {(order.matchedItemCount || 0) - (order.matchedItems?.length || 0)} 台匹配，打开明细可继续查找</p>
+                          )}
+                        </div>
+                      )}
+                      <div className="mt-2 space-y-1 text-[11px] text-ink-soft">
+                        {(order.machineSummary || []).map((group, index) => (
+                          <p key={`${group.productType}-${group.brand}-${group.model}-${index}`} className="break-words">
+                            {group.brand} {group.model || group.productType} <span className="font-medium text-ink-deep">× {group.count}</span>
+                          </p>
+                        ))}
+                        {(order.machineGroupCount || 0) > (order.machineSummary?.length || 0) && (
+                          <p>另有 {(order.machineGroupCount || 0) - (order.machineSummary?.length || 0)} 种机型</p>
+                        )}
+                        {!order.machineSummary?.length && <p>机器构成未记录</p>}
+                      </div>
+                    </td>
+                    <td className="px-4 py-4">
+                      <p className="font-mono text-[15px] font-semibold text-ink-deep">¥{Number(order.totalAmount || 0).toFixed(2)}</p>
+                      <p className="mt-2 text-ink-soft">采购日期 {order.purchaseDate || '未记录'}</p>
+                      <p className="mt-1 text-ink-soft">经手人 {order.purchasedByName || order.purchasedBy || '未记录'}</p>
+                      <p className="mt-1 text-ink-soft">仓库 {order.warehouseName || '未记录'}</p>
+                    </td>
+                    <td className="px-4 py-4">
+                      <span className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] ${order.isInbounded ? 'bg-success/10 text-success' : 'bg-warning/10 text-warning'}`}>
+                        {order.isInbounded ? <CheckCircle2 aria-hidden className="h-3 w-3" /> : null}
                         {order.isInbounded ? '已入库' : '草稿'}
                       </span>
                     </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1">
-                        <button type="button" onClick={() => { void openOrderDetail(order.id); }} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-[12px] text-primary transition hover:bg-primary/10" title={`查看采购单 ${order.purchaseNo} 详情`} aria-label={`查看采购单 ${order.purchaseNo} 详情`}>
+                    <td className="px-4 py-4">
+                      <div className="flex flex-col items-end gap-1">
+                        <button type="button" onClick={() => { void openOrderDetail(order.id); }} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-[12px] text-primary hover:bg-primary/10" aria-label={`查看采购单 ${order.purchaseNo} 详情`}>
                           <FileText aria-hidden className="h-3.5 w-3.5" />查看详情
                         </button>
                         {!order.isInbounded && (
                           <>
-                            <button type="button" onClick={() => handleEditOrder(order.id)} className="inline-flex items-center gap-1 px-2 py-1.5 text-[12px] text-primary hover:bg-primary/10 rounded-md" title="继续编辑">
-                              <Pencil className="w-3.5 h-3.5" />继续编辑
+                            <button type="button" onClick={() => handleEditOrder(order.id)} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-[12px] text-primary hover:bg-primary/10">
+                              <Pencil aria-hidden className="h-3.5 w-3.5" />继续编辑
                             </button>
-                            <button type="button" onClick={() => handleDeleteOrder(order.id)} className="p-1.5 text-danger hover:bg-danger/10 rounded-md" title="删除草稿">
-                              <Trash2 className="w-3.5 h-3.5" />
+                            <button type="button" onClick={() => handleDeleteOrder(order.id)} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-[12px] text-danger hover:bg-danger/10">
+                              <Trash2 aria-hidden className="h-3.5 w-3.5" />删除草稿
                             </button>
                           </>
                         )}
@@ -734,6 +909,16 @@ export default function OrdersPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {!loading && !listError && totalPages > 1 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/70 bg-white/40 px-4 py-3 text-[11px] text-ink-soft">
+            <span>第 {(page - 1) * 20 + 1}–{Math.min(page * 20, total)} 条，共 {total} 条</span>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1} aria-label="上一页" className="rounded-lg border border-line bg-white p-1.5 text-ink-deep disabled:opacity-40"><ChevronLeft aria-hidden className="h-4 w-4" /></button>
+              <span>第 {page} / {totalPages} 页</span>
+              <button type="button" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages} aria-label="下一页" className="rounded-lg border border-line bg-white p-1.5 text-ink-deep disabled:opacity-40"><ChevronRight aria-hidden className="h-4 w-4" /></button>
+            </div>
           </div>
         )}
       </div>

@@ -375,10 +375,27 @@ function orderDetail(id: string) {
   const order = orderRow(id);
   if (!order) return undefined;
   const items = (db.prepare(`
-    SELECT id, skuId, manualSkuId, productType, brand, model, year, cpu, ram, gpu, storage, screen,
-      touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, createdAt
-    FROM purchase_items WHERE purchaseOrderId = ? AND deleted = 0 ORDER BY createdAt, id
-  `).all(id) as PurchaseItemRow[]).map((item) => ({
+    SELECT pi.id, pi.skuId, pi.manualSkuId, pi.productType, pi.brand, pi.model, pi.year,
+      pi.cpu, pi.ram, pi.gpu, pi.storage, pi.screen, pi.touchScreen, pi.sn, pi.itemNumber,
+      pi.purchasePrice, pi.remark, pi.skuRemark, pi.createdAt,
+      inv.id AS inventoryId, inv.status AS inventoryStatus,
+      COALESCE(NULLIF(iw.name, ''), NULLIF(iw.warehouseName, ''), iw.code) AS inventoryWarehouseName
+    FROM purchase_items pi
+    LEFT JOIN inventory inv ON inv.id = (
+      SELECT candidate.id
+      FROM inventory candidate
+      WHERE candidate.purchaseItemId = pi.id AND candidate.deleted = 0
+      ORDER BY candidate.createdAt DESC, candidate.id DESC
+      LIMIT 1
+    )
+    LEFT JOIN warehouses iw ON iw.id = inv.warehouseId
+    WHERE pi.purchaseOrderId = ? AND pi.deleted = 0
+    ORDER BY pi.createdAt, pi.id
+  `).all(id) as Array<PurchaseItemRow & {
+    inventoryId: string | null;
+    inventoryStatus: string | null;
+    inventoryWarehouseName: string | null;
+  }>).map((item) => ({
     ...item,
     sn: String(item.sn || '').startsWith('__draft_') ? '' : item.sn,
     itemNumber: item.itemNumber || '',
@@ -632,9 +649,27 @@ export async function GET(request: NextRequest) {
     const purchaseDateTo = searchParams.get('purchaseDateTo')?.trim() || '';
     const amountMinValue = searchParams.get('amountMin')?.trim() || '';
     const amountMaxValue = searchParams.get('amountMax')?.trim() || '';
+    const sortBy = searchParams.get('sortBy')?.trim() || 'createdAt';
+    const sortDir = searchParams.get('sortDir')?.trim() || 'desc';
+    const sortColumns: Record<string, string> = {
+      createdAt: 'po.createdAt',
+      purchaseDate: 'po.purchaseDate',
+      totalAmount: 'po.totalAmount',
+      totalQuantity: 'po.totalQuantity',
+    };
+    if (!Object.hasOwn(sortColumns, sortBy) || !['asc', 'desc'].includes(sortDir)) {
+      return NextResponse.json(errorResponse(ErrorCode.VALIDATION_ERROR, '采购单排序参数无效'), { status: 400 });
+    }
     const offset = (page - 1) * pageSize;
     const conditions = ['po.deleted = 0'];
     const params: Array<string | number> = [];
+    const machineMatchCondition = `(
+      (substr(pi.sn, 1, 8) <> '__draft_' AND instr(lower(pi.sn), lower(?)) > 0)
+      OR instr(lower(COALESCE(pi.itemNumber, '')), lower(?)) > 0
+      OR instr(lower(pi.brand), lower(?)) > 0
+      OR instr(lower(pi.model), lower(?)) > 0
+      OR instr(lower(pi.brand || ' ' || pi.model), lower(?)) > 0
+    )`;
     if (isInbounded !== null && isInbounded !== '') {
       if (isInbounded !== '0' && isInbounded !== '1') {
         return NextResponse.json(errorResponse(ErrorCode.VALIDATION_ERROR, '采购单状态筛选值无效'), { status: 400 });
@@ -643,9 +678,16 @@ export async function GET(request: NextRequest) {
       params.push(Number(isInbounded));
     }
     if (search) {
-      conditions.push('(po.purchaseNo LIKE ? OR po.supplierOrderNo LIKE ? OR po.supplierName LIKE ?)');
-      const pattern = `%${search}%`;
-      params.push(pattern, pattern, pattern);
+      conditions.push(`(
+        instr(lower(po.purchaseNo), lower(?)) > 0
+        OR instr(lower(po.supplierOrderNo), lower(?)) > 0
+        OR instr(lower(po.supplierName), lower(?)) > 0
+        OR EXISTS (
+          SELECT 1 FROM purchase_items pi
+          WHERE pi.purchaseOrderId = po.id AND pi.deleted = 0 AND ${machineMatchCondition}
+        )
+      )`);
+      params.push(search, search, search, search, search, search, search, search);
     }
     if (supplierId) {
       conditions.push('po.supplierId = ?');
@@ -695,14 +737,135 @@ export async function GET(request: NextRequest) {
     const where = `WHERE ${conditions.join(' AND ')}`;
     const rows = db.prepare(`
       SELECT po.id, po.purchaseNo, po.supplierOrderNo, po.supplierId, po.supplierName,
-        po.purchaseDate, po.warehouseId, po.purchasedBy, po.totalAmount, po.totalQuantity,
+        po.purchaseDate, po.warehouseId,
+        COALESCE(NULLIF(w.name, ''), NULLIF(w.warehouseName, ''), w.code) AS warehouseName,
+        po.purchasedBy,
+        COALESCE(NULLIF(p.realName, ''), NULLIF(p.username, ''), po.purchasedBy) AS purchasedByName,
+        po.totalAmount, po.totalQuantity,
         po.isInbounded, po.remark, po.createdAt,
         (SELECT COUNT(*) FROM purchase_items pi WHERE pi.purchaseOrderId = po.id AND pi.deleted = 0) AS itemCount
+      FROM purchase_orders po
+      LEFT JOIN warehouses w ON w.id = po.warehouseId
+      LEFT JOIN users p ON p.id = po.purchasedBy
+      ${where}
+      ORDER BY ${sortColumns[sortBy]} ${sortDir.toUpperCase()}, po.createdAt DESC, po.id DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, pageSize, offset) as Array<OrderRow & { itemCount: number }>;
+    const aggregate = db.prepare(`
+      SELECT COUNT(*) AS orderCount,
+        COALESCE(SUM(po.totalQuantity), 0) AS machineCount,
+        COALESCE(SUM(po.totalAmount), 0) AS totalAmount,
+        COALESCE(SUM(CASE WHEN po.isInbounded = 0 THEN 1 ELSE 0 END), 0) AS draftCount
       FROM purchase_orders po ${where}
-      ORDER BY po.createdAt DESC LIMIT ? OFFSET ?
-    `).all(...params, pageSize, offset);
-    const count = db.prepare(`SELECT COUNT(*) AS total FROM purchase_orders po ${where}`).get(...params) as { total: number };
-    return NextResponse.json(successResponse(createPaginatedResponse(rows, count.total, page, pageSize)));
+    `).get(...params) as {
+      orderCount: number;
+      machineCount: number;
+      totalAmount: number;
+      draftCount: number;
+    };
+
+    const machineSummaries = new Map<string, Array<{ productType: string; brand: string; model: string; count: number }>>();
+    const machineGroupCounts = new Map<string, number>();
+    const matchedItems = new Map<string, Array<{
+      id: string;
+      sn: string;
+      itemNumber: string;
+      productType: string;
+      brand: string;
+      model: string;
+      matchKind: 'sn' | 'itemNumber' | 'model';
+    }>>();
+    const matchedItemCounts = new Map<string, number>();
+    if (rows.length > 0) {
+      const orderIds = rows.map((row) => row.id);
+      const placeholders = orderIds.map(() => '?').join(', ');
+      const groups = db.prepare(`
+        SELECT pi.purchaseOrderId, pi.productType, pi.brand, pi.model, COUNT(*) AS count
+        FROM purchase_items pi
+        WHERE pi.deleted = 0 AND pi.purchaseOrderId IN (${placeholders})
+        GROUP BY pi.purchaseOrderId, pi.productType, pi.brand, pi.model
+        ORDER BY count DESC, pi.brand, pi.model
+      `).all(...orderIds) as Array<{
+        purchaseOrderId: string;
+        productType: string;
+        brand: string;
+        model: string;
+        count: number;
+      }>;
+      for (const group of groups) {
+        const count = machineGroupCounts.get(group.purchaseOrderId) || 0;
+        machineGroupCounts.set(group.purchaseOrderId, count + 1);
+        const summary = machineSummaries.get(group.purchaseOrderId) || [];
+        if (summary.length < 3) {
+          summary.push({ productType: group.productType, brand: group.brand, model: group.model, count: group.count });
+          machineSummaries.set(group.purchaseOrderId, summary);
+        }
+      }
+
+      if (search) {
+        const matches = db.prepare(`
+          WITH matching AS (
+            SELECT pi.purchaseOrderId, pi.id, pi.sn, pi.itemNumber, pi.productType, pi.brand, pi.model,
+              CASE
+                WHEN substr(pi.sn, 1, 8) <> '__draft_' AND lower(pi.sn) = lower(?) THEN 0
+                WHEN lower(COALESCE(pi.itemNumber, '')) = lower(?) THEN 1
+                WHEN substr(pi.sn, 1, 8) <> '__draft_' AND instr(lower(pi.sn), lower(?)) > 0 THEN 2
+                WHEN instr(lower(COALESCE(pi.itemNumber, '')), lower(?)) > 0 THEN 3
+                ELSE 4
+              END AS matchRank
+            FROM purchase_items pi
+            WHERE pi.deleted = 0 AND pi.purchaseOrderId IN (${placeholders})
+              AND ${machineMatchCondition}
+          ),
+          ranked AS (
+            SELECT matching.*,
+              COUNT(*) OVER (PARTITION BY purchaseOrderId) AS matchedItemCount,
+              ROW_NUMBER() OVER (PARTITION BY purchaseOrderId ORDER BY matchRank, id) AS matchPosition
+            FROM matching
+          )
+          SELECT * FROM ranked WHERE matchPosition <= 3
+          ORDER BY purchaseOrderId, matchPosition
+        `).all(search, search, search, search, ...orderIds, search, search, search, search, search) as Array<{
+          purchaseOrderId: string;
+          id: string;
+          sn: string;
+          itemNumber: string | null;
+          productType: string;
+          brand: string;
+          model: string;
+          matchRank: number;
+          matchedItemCount: number;
+        }>;
+        for (const item of matches) {
+          const list = matchedItems.get(item.purchaseOrderId) || [];
+          list.push({
+            id: item.id,
+            sn: item.sn.startsWith('__draft_') ? '' : item.sn,
+            itemNumber: item.itemNumber || '',
+            productType: item.productType,
+            brand: item.brand,
+            model: item.model,
+            matchKind: item.matchRank === 0 || item.matchRank === 2
+              ? 'sn'
+              : item.matchRank === 1 || item.matchRank === 3 ? 'itemNumber' : 'model',
+          });
+          matchedItems.set(item.purchaseOrderId, list);
+          matchedItemCounts.set(item.purchaseOrderId, item.matchedItemCount);
+        }
+      }
+    }
+
+    const items = rows.map((row) => ({
+      ...row,
+      machineSummary: machineSummaries.get(row.id) || [],
+      machineGroupCount: machineGroupCounts.get(row.id) || 0,
+      matchedItems: matchedItems.get(row.id) || [],
+      matchedItemCount: matchedItemCounts.get(row.id) || 0,
+    }));
+    return NextResponse.json(successResponse({
+      ...createPaginatedResponse(items, aggregate.orderCount, page, pageSize),
+      summary: aggregate,
+    }));
   } catch (error: unknown) {
     if (error instanceof AuthError) return NextResponse.json(errorResponse(error.code, error.message), { status: error.status });
     console.error('GET /api/purchase-orders error:', error);
