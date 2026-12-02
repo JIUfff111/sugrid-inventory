@@ -85,6 +85,7 @@ Module._load = function(request, parent, isMain) {
   if (request === '@/lib/sales-records') return {
     querySalesRecords: () => ({ summary: { orders: 0, quantity: 0, amount: 0, cost: 0, profit: 0 } }),
   };
+  if (request === '@/lib/dashboard-period') return loadRoute('../src/lib/dashboard-period.ts');
   if (request === '@/lib/sku-display') return {
     getSKUProductType,
     SKU_PRODUCT_TYPES: ['笔记本电脑', '平板电脑', '显卡'],
@@ -95,6 +96,7 @@ Module._load = function(request, parent, isMain) {
   };
   if (request === '@/lib/manual-sku-options') return manualSKUOptions;
   if (request === '@/lib/inventory-status') return {
+    listInventoryStatusDefinitions: () => [],
     serializeInventoryStatus: row => row,
     stockEligibleSql: () => '1 = 1',
     assertStockEligible: () => ({}),
@@ -102,6 +104,7 @@ Module._load = function(request, parent, isMain) {
   };
   if (request === '@/lib/inventory-purge') return { createPurgeBackup: () => '', getPurgeCandidate: () => null };
   if (request === '@/lib/machine-scan') return loadRoute('../src/lib/machine-scan.ts');
+  if (request === '@/lib/inventory-query') return loadRoute('../src/lib/inventory-query.ts');
   if (request === 'next/server') return { NextResponse: responseMock };
   return oldLoad.call(this, request, parent, isMain);
 };
@@ -372,9 +375,9 @@ const request = (url, body) => ({ url: `http://localhost${url}`, json: async () 
     const hiddenInventoryDashboard = await dashboard.GET();
     assert.equal(hiddenInventoryDashboard.status, 200);
     assert.equal(hiddenInventoryDashboard.body.data.canViewInventory, false);
-    assert.equal(hiddenInventoryDashboard.body.data.stats.inventoryTotal, 0, 'dashboard should not expose inventory totals without view access');
+    assert.equal(hiddenInventoryDashboard.body.data.stats.inStock, 0, 'dashboard should not expose inventory totals without view access');
     assert.equal(hiddenInventoryDashboard.body.data.stats.inStockCost, 0, 'dashboard should not expose inventory cost without view access');
-    assert.equal(hiddenInventoryDashboard.body.data.messages.some(message => message.id.includes('inventory')), false, 'dashboard should not expose inventory alerts without view access');
+    assert.equal(hiddenInventoryDashboard.body.data.stats.pendingReturnCount, 0, 'dashboard should not expose return tasks without inventory view access');
     sessionUser = systemActor;
     assert.equal(access.canVisit('admin', '/inventory', false), false, 'inventory routes should be hidden without view access');
     assert.equal(access.canVisit('admin', '/', false), true, 'non-inventory routes should remain available without inventory view access');
