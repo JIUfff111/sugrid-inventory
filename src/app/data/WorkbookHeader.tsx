@@ -23,8 +23,8 @@ export function workbookLockText(lock: WorkbookLock): string {
 }
 
 export default function WorkbookHeader({
-  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, personalFilterCount = 0,
-  onBack, onSave, onRequestEdit, onReleaseEdit, onRefreshVersion, onPersonalFilter, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
+  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, personalFilterCount = 0, collaborativeMode = false, occupiedCells = [],
+  onBack, onSave, onRequestEdit, onReleaseEdit, onRefreshVersion, onPersonalFilter, onToggleCollaborative, onEnterExclusive, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
 }: {
   workbook: WorkbookSummary;
   status: WorkbookSaveStatus;
@@ -38,12 +38,16 @@ export default function WorkbookHeader({
   newTabHref?: string;
   newerVersion?: boolean;
   personalFilterCount?: number;
+  collaborativeMode?: boolean;
+  occupiedCells?: string[];
   onBack(): void;
   onSave(): void;
   onRequestEdit(): void;
   onReleaseEdit?(): void;
   onRefreshVersion?(): void;
   onPersonalFilter?(): void;
+  onToggleCollaborative?(): void;
+  onEnterExclusive?(): void;
   onToggleTools(): void;
   onToggleFullscreen?(): void;
   onHistory(): void;
@@ -68,8 +72,8 @@ export default function WorkbookHeader({
     action();
   };
   const lockText = !editing && workbook.lock ? workbookLockText(workbook.lock) : null;
-  const readOnly = !editing && status === 'saved';
-  const stateLabel = readOnly ? '只读' : statusText[status];
+  const readOnly = !editing && !collaborativeMode && status === 'saved';
+  const stateLabel = readOnly ? '只读' : collaborativeMode && status === 'saved' ? '协作编辑' : statusText[status];
   const stateTitle = lockText ? stateLabel + ' · ' + lockText : stateLabel;
   const StatusIcon = readOnly ? LockKeyhole : status === 'saving' ? LoaderCircle : status === 'saved' ? Check : Clock3;
   const statusColor = readOnly ? 'text-ink-soft' : status === 'error' ? 'text-danger' : status === 'saved' ? 'text-success' : 'text-warn';
@@ -89,7 +93,9 @@ export default function WorkbookHeader({
       {editing && <button type="button" className={`${iconButton} gap-1 px-1.5 sm:px-2`} disabled={!dirty || status === 'saving'} onClick={onSave} title="保存（Ctrl+S）" aria-label="保存">
         <Save className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">保存</span>
       </button>}
-      {canEdit && !editing && <button type="button" className={`${iconButton} px-1.5 text-xs sm:px-2`} disabled={busy} onClick={onRequestEdit}>取得编辑权</button>}
+      {canEdit && !editing && onToggleCollaborative && <button type="button" className={iconButton + ' px-1.5 text-xs sm:px-2'} disabled={busy || (!collaborativeMode && !!workbook.lock)} onClick={onToggleCollaborative}>{collaborativeMode ? '退出协作' : '开始编辑'}</button>}
+      {canEdit && !editing && !onToggleCollaborative && <button type="button" className={`${iconButton} px-1.5 text-xs sm:px-2`} disabled={busy} onClick={onRequestEdit}>取得编辑权</button>}
+      {occupiedCells.length > 0 && <span role="status" className="hidden max-w-44 truncate text-xs text-primary lg:inline" title={occupiedCells.join('；')}>{occupiedCells.length} 格正在编辑</span>}
       {newerVersion && !editing && !dirty && <button type="button" className={iconButton + ' px-1.5 text-xs text-primary sm:px-2'} disabled={busy} onClick={onRefreshVersion}>查看新版</button>}
       {onPersonalFilter && <button type="button" className={iconButton + (personalFilterCount ? ' bg-primary/8 text-primary' : '') + ' gap-1 px-1.5 sm:px-2'} disabled={busy} aria-label="个人筛选" title={personalFilterCount ? '个人筛选已启用 · 仅自己可见' : '个人筛选 · 仅自己可见'} onClick={onPersonalFilter}>
         <Funnel className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">个人筛选</span>
@@ -118,7 +124,9 @@ export default function WorkbookHeader({
             <p>版本 {workbook.version} · {formatDisplayDateTime(workbook.updatedAt)}</p>
             <p className="break-words">{workbook.updatedByName}</p>
             {lockText && <p className="break-words">{lockText}</p>}
+            {occupiedCells.length > 0 && <ul aria-label="正在编辑的单元格" className="mt-1 max-h-40 space-y-0.5 overflow-y-auto">{occupiedCells.map((cell, index) => <li key={index}>{cell}</li>)}</ul>}
           </div>
+          {!editing && onEnterExclusive && <button type="button" className={menuButton} disabled={busy || !!workbook.lock} onClick={() => closeOptions(onEnterExclusive)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />整表操作</button>}
           {editing && onReleaseEdit && <button type="button" className={menuButton} disabled={busy || status === 'saving'} onClick={() => closeOptions(onReleaseEdit)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />{dirty ? '保存并释放编辑权' : '释放编辑权'}</button>}
           <button type="button" className={menuButton} onClick={() => closeOptions(onHistory)}><History className="h-4 w-4" aria-hidden="true" />历史版本</button>
           {canDownload && <button type="button" className={menuButton} disabled={busy} onClick={() => closeOptions(onExport)}><Download className="h-4 w-4" aria-hidden="true" />{dirty ? '下载当前内容' : '导出 Excel'}</button>}

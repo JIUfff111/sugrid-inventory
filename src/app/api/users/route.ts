@@ -148,9 +148,11 @@ export async function PATCH(request: NextRequest) {
         // change can take effect without closing the user's open workspaces.
         assignUserWorkbookPermissions(id, workbookPermissions);
         const deleteLease = db.prepare('DELETE FROM workbook_edit_leases WHERE userId = ? AND workbookId IN (SELECT id FROM workbooks WHERE category = ?)');
+        const deleteCellLease = db.prepare('DELETE FROM workbook_cell_leases WHERE userId = ? AND workbookId IN (SELECT id FROM workbooks WHERE category = ?)');
         for (const category of WORKBOOK_CATEGORIES) {
           if (existing.workbookPermissions[category].access === 'edit' && workbookPermissions[category].access !== 'edit') {
             deleteLease.run(id, category);
+            deleteCellLease.run(id, category);
           }
         }
       }

@@ -26,8 +26,11 @@ function load(file, overrides = {}) {
   return target.exports;
 }
 const personalFilter = load('workbook-personal-filter.ts');
+const cellClient = load('workbook-cell-client.ts');
+const { applyCommittedCells } = load('workbook-editor-collaboration.ts');
 const preset = () => ({});
 const { durableWorkbookSnapshot } = load('WorkbookEditor.tsx', {
+  '@/components/BusinessDialog': { __esModule: true, default: () => null },
   '@univerjs/presets': { CommandType: { MUTATION: 2 }, LocaleType: { ZH_CN: 'zhCN' }, mergeLocales: () => ({}), defaultTheme: {} },
   '@univerjs/sheets-ui': {},
   '@univerjs/preset-sheets-core': { UniverSheetsCorePreset: preset },
@@ -35,6 +38,8 @@ const { durableWorkbookSnapshot } = load('WorkbookEditor.tsx', {
   '@univerjs/preset-sheets-sort': { UniverSheetsSortPreset: preset },
   '@univerjs/preset-sheets-conditional-formatting': { UniverSheetsConditionalFormattingPreset: preset },
   './workbook-personal-filter': personalFilter,
+  './workbook-cell-client': cellClient,
+  './workbook-editor-collaboration': load('workbook-editor-collaboration.ts'),
 });
 
 const source = {
@@ -112,6 +117,27 @@ try {
   assert.equal(sheet.getRowVisible(1), true, 'clearing a personal filter restores normal visibility');
   assert.equal(sheet.getRowVisible(3), false, 'clearing a personal filter keeps the shared filter');
   assert.deepEqual(first.save(), saved);
+
+  const changes = [
+    { sheetId: 'sheet', row: 1, col: 1, version: 10, cell: { v: 'Grape', t: 1 } },
+    { sheetId: 'sheet2', row: 1, col: 1, version: 11, cell: null },
+  ];
+  assert.equal(applyCommittedCells(second.commands, second.workbook, changes), true);
+  assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'Grape');
+  assert.equal(second.save().sheets.sheet2.cellData[1]?.[1], undefined);
+  assert.equal(first.save().sheets.sheet.cellData[1][1].v, 'Apple');
+  assert.deepEqual(second.save().resources, baseline.resources);
+  assert.equal(applyCommittedCells(second.commands, second.workbook, [
+    { ...changes[0], cell: { v: 'you must not see me' } },
+    { ...changes[1], row: 9999 },
+  ]), false);
+  assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'Grape');
+  assert.equal(cellClient.workbookCellAddress(10, 26), 'AA11');
+  assert.equal(cellClient.workbookCellInputValue('000123', 'text'), '000123');
+  assert.equal(cellClient.workbookCellInputValue('0', 'number'), 0);
+  assert.equal(cellClient.workbookCellInputValue('FALSE', 'boolean'), false);
+  assert.equal(cellClient.workbookCellInputValue('', 'text'), null);
+  assert.throws(() => cellClient.workbookCellInputValue('12x', 'number'), /有效的数字/);
 } finally {
   first.dispose();
   second.dispose();

@@ -65,7 +65,7 @@ function fixture(t, editorRole = 'viewer') {
     assert.equal(response.status, status, JSON.stringify(payload));
     return payload.data;
   };
-  return { auth, workbooks, me, adminId, editorId, adminSession, editorSession, otherSession, signIn, patch };
+  return { auth, workbooks, db, me, adminId, editorId, adminSession, editorSession, otherSession, signIn, patch };
 }
 
 test('changing workbook permissions preserves existing sign-ins and releases only the downgraded edit lock', async t => {
@@ -112,6 +112,36 @@ test('changing workbook permissions preserves existing sign-ins and releases onl
   signIn(editorSession);
   const readRevoked = await auth.getCurrentUser();
   assert.throws(() => workbooks.getWorkbook(readRevoked, afterSales.id), error => error.code === 'NOT_FOUND');
+});
+
+test('downgrading and then restoring edit permission cannot reactivate abandoned cell leases', async t => {
+  const { auth, workbooks, db, adminId, editorSession, signIn, patch } = fixture(t);
+  const initial = { 'after-sales': { access: 'edit', canDownload: false }, daily: { access: 'edit', canDownload: false } };
+  await patch({ workbookPermissions: initial });
+  const admin = auth.getUserById(adminId);
+  const protectedCategory = workbooks.createWorkbook(admin, 'after-sales', 'QA 撤销编辑权');
+  const unaffectedCategory = workbooks.createWorkbook(admin, 'daily', 'QA 保留编辑权');
+  signIn(editorSession);
+  const editor = await auth.getCurrentUser(), sessionId = await auth.currentSessionId();
+  const leaseIdentity = workbook => ({ pageId: randomUUID(), sheetId: workbook.snapshot.sheetOrder[0], row: 0, col: 0 });
+  const revokedCell = leaseIdentity(protectedCategory), unaffectedCell = leaseIdentity(unaffectedCategory);
+  const claim = (workbook, cell) => workbooks.applyWorkbookCollaborationAction(editor, workbook.id, sessionId, {
+    action: 'claim', ...cell, baseVersion: workbook.version,
+  });
+  const revokedLease = claim(protectedCategory, revokedCell), unaffectedLease = claim(unaffectedCategory, unaffectedCell);
+  await patch({ workbookPermissions: { ...initial, 'after-sales': { access: 'read', canDownload: false } } });
+  assert.equal(db.prepare('SELECT COUNT(*) AS total FROM workbook_cell_leases WHERE workbookId=?').get(protectedCategory.id).total, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS total FROM workbook_cell_leases WHERE workbookId=?').get(unaffectedCategory.id).total, 1);
+
+  await patch({ workbookPermissions: initial });
+  signIn(editorSession);
+  const restoredEditor = await auth.getCurrentUser();
+  const renew = (workbook, cell, lease) => workbooks.applyWorkbookCollaborationAction(restoredEditor, workbook.id, sessionId, {
+    action: 'renew', ...cell, lockToken: lease.lockToken,
+  });
+  assert.throws(() => renew(protectedCategory, revokedCell, revokedLease), error => error.code === 'WORKBOOK_CELL_LOCK_LOST');
+  assert.ok(renew(unaffectedCategory, unaffectedCell, unaffectedLease).expiresAt);
+  assert.notEqual(claim(protectedCategory, revokedCell).lockToken, revokedLease.lockToken);
 });
 
 test('account changes which previously signed out all sessions still do', async t => {

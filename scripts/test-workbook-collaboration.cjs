@@ -1,0 +1,363 @@
+/* The actual workbook route handlers share a fresh SQLite database in these tests. */
+const assert = require('node:assert/strict');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const { test } = require('node:test');
+const ts = require('typescript');
+const Database = require('better-sqlite3');
+const { NextRequest } = require('next/server');
+const { initDatabase, seedDatabase } = require('./database.cjs');
+
+const root = path.resolve(__dirname, '..');
+function load(relative, overrides = {}) {
+  const filename = path.join(root, relative);
+  const target = new Module(filename, module);
+  target.filename = filename;
+  target.paths = Module._nodeModulePaths(path.dirname(filename));
+  const native = target.require.bind(target);
+  target.require = name => Object.hasOwn(overrides, name) ? overrides[name] : native(name);
+  const code = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    fileName: filename,
+  }).outputText;
+  target._compile(code, filename);
+  return target.exports;
+}
+
+function setup(db) {
+  db.pragma('foreign_keys=ON');
+  initDatabase(db);
+  seedDatabase(db);
+  const cookies = new AsyncLocalStorage();
+  const access = load('src/lib/workbook-access.ts');
+  const deps = { '@/lib/db': { __esModule: true, default: db }, '@/lib/workbook-access': access };
+  const api = load('src/lib/api-helpers.ts');
+  const auth = load('src/lib/auth.ts', { ...deps, '@/lib/api-helpers': api, 'next/headers': {
+    cookies: async () => ({ get: () => cookies.getStore() ? { value: cookies.getStore() } : undefined }),
+  } });
+  const workbooks = load('src/lib/workbooks.ts', deps);
+  const http = load('src/lib/workbook-http.ts', {
+    '@/lib/auth': auth, '@/lib/api-helpers': api, '@/lib/workbooks': workbooks,
+  });
+  const xlsx = load('src/lib/workbook-xlsx.ts');
+  const routeDeps = {
+    '@/lib/api-helpers': api,
+    '@/lib/workbook-http': http,
+    '@/lib/workbooks': workbooks,
+    '@/lib/workbook-xlsx': xlsx,
+  };
+  const prefix = 'src/app/api/workbooks/[id]';
+  const routes = Object.fromEntries(['collaboration', 'lock', 'history', 'export'].map(name => [name, load(path.join(prefix, name, 'route.ts'), routeDeps)]));
+  routes.detail = load(path.join(prefix, 'route.ts'), routeDeps);
+
+  const adminId = db.prepare("SELECT id FROM users WHERE role='admin' AND status='active' LIMIT 1").get().id;
+  db.prepare("UPDATE users SET username='experience-qa', realName='QA 管理员' WHERE id=?").run(adminId);
+  const setAccess = (id, level) => auth.assignUserWorkbookPermissions(id, {
+    'after-sales': { access: 'none', canDownload: false },
+    daily: { access: level, canDownload: false },
+  });
+  const newPage = id => ({ id, cookie: auth.createSession(id), pageId: randomUUID() });
+  const editors = [];
+  const now = new Date().toISOString();
+  const createAccount = db.prepare("INSERT INTO users (id, username, password, realName, role, status, createdAt, updatedAt) VALUES (?,?,?,?,'viewer','active',?,?)");
+  for (let number = 1; number <= 14; number++) {
+    const id = 'qa-collaboration-' + number;
+    createAccount.run(id, id, 'QA test fixture', 'QA ' + number, now, now);
+    setAccess(id, number <= 12 ? 'edit' : number === 13 ? 'read' : 'none');
+    if (number <= 12) editors.push(newPage(id));
+  }
+
+  function workbook(name, customize) {
+    const actor = auth.getUserById(adminId);
+    const snapshot = workbooks.blankWorkbook(name);
+    const sheetId = snapshot.sheetOrder[0];
+    customize?.(snapshot.sheets[sheetId], snapshot);
+    return { ...workbooks.createWorkbook(actor, 'daily', name, snapshot), sheetId };
+  }
+  async function call(page, doc, route, method, { body, query, status = 200, code, binary = false } = {}) {
+    const url = new URL('http://localhost/api/workbooks/' + doc.id + (route === 'detail' ? '' : '/' + route));
+    if (query) for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value));
+    const request = new NextRequest(url, {
+      method,
+      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    });
+    const context = { params: Promise.resolve({ id: doc.id }) };
+    const response = await cookies.run(page?.cookie, () => routes[route][method](request, context));
+    if (binary) {
+      assert.equal(response.status, status);
+      return Buffer.from(await response.arrayBuffer());
+    }
+    const payload = await response.json();
+    assert.equal(response.status, status, method + ' ' + url.pathname + ': ' + JSON.stringify(payload));
+    assert.equal(payload.success, status < 400);
+    if (code) assert.equal(payload.error.code, code, JSON.stringify(payload));
+    return payload.success ? payload.data : payload.error;
+  }
+  const act = (page, doc, action, row, col, data = {}, status, code) => call(page, doc, 'collaboration', 'POST', {
+    body: { action, pageId: page.pageId, sheetId: doc.sheetId, row, col, ...data }, status, code,
+  });
+  const claim = (page, doc, row, col, baseVersion = doc.version, status, code) =>
+    act(page, doc, 'claim', row, col, { baseVersion }, status, code);
+  const readChanges = (page, doc, since, status, code) => call(page, doc, 'collaboration', 'GET', {
+    query: { since, pageId: page?.pageId ?? randomUUID() }, status, code,
+  });
+  return {
+    admin: newPage(adminId), editors, newPage, setAccess, workbook, call, act, claim, readChanges, xlsx,
+    reader: newPage('qa-collaboration-13'), denied: newPage('qa-collaboration-14'),
+  };
+}
+
+test('workbook cell collaboration', async t => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, readChanges, xlsx } = setup(db);
+  const [first, second] = editors;
+
+  await t.test('twelve logged-in editors save distinct cells from one starting version', async () => {
+    const doc = workbook('同一版本的十二位编辑者');
+    const initial = await Promise.all(editors.map(page => call(page, doc, 'detail', 'GET')));
+    assert(initial.every(detail => detail.version === doc.version && detail.permissions.access === 'edit'));
+    const locks = await Promise.all(editors.map((page, index) => claim(page, doc, index, 1)));
+    const busy = await readChanges(first, doc, doc.version);
+    assert.equal(busy.version, doc.version);
+    assert.equal(busy.locks.length, 11);
+    assert(!busy.locks.some(lock => lock.owner === 'self'), 'the feed shows other pages, not my own');
+    assert.match(busy.locks[0].editorName, /^QA /);
+    assert(!locks.some(lock => JSON.stringify(busy).includes(lock.lockToken)), 'lock tokens never appear in the read feed');
+    const commits = await Promise.all(editors.map((page, index) => act(page, doc, 'commit', index, 1, {
+      lockToken: locks[index].lockToken,
+      baseVersion: locks[index].baseVersion,
+      operationId: randomUUID(),
+      value: '第 ' + (index + 1) + ' 位编辑者',
+    })));
+    const final = await call(admin, doc, 'detail', 'GET');
+    const cells = final.snapshot.sheets[doc.sheetId].cellData;
+    editors.forEach((_, index) => assert.equal(cells[index][1].v, '第 ' + (index + 1) + ' 位编辑者'));
+    assert.equal(final.version, doc.version + 12);
+    assert.equal(new Set(commits.map(commit => commit.change.version)).size, 12);
+    const feed = await readChanges(second, doc, doc.version);
+    assert.equal(feed.requiresReload, false);
+    assert.equal(feed.structuralVersion, doc.version);
+    assert.equal(feed.locks.length, 0);
+    assert.deepEqual(feed.changes.map(change => change.version), Array.from({ length: 12 }, (_, index) => doc.version + index + 1));
+    for (const change of feed.changes) assert.equal(change.cell.v, cells[change.row][change.col].v);
+    const history = await call(admin, doc, 'history', 'GET');
+    assert.deepEqual(history.items.map(item => item.version), [final.version, ...feed.changes.slice(0, -1).reverse().map(item => item.version), doc.version]);
+  });
+
+  await t.test('one coordinate is exclusive across users, tabs and sessions, then can be claimed again', async () => {
+    const doc = workbook('同格编辑权交接');
+    const sameTabSession = { ...first, pageId: randomUUID() };
+    const sameAccountOtherSession = newPage(first.id);
+    const lock = await claim(first, doc, 3, 2);
+    for (const contender of [sameTabSession, sameAccountOtherSession, second]) {
+      await claim(contender, doc, 3, 2, doc.version, 409, 'WORKBOOK_CELL_LOCKED');
+    }
+    for (const contender of [sameTabSession, { ...sameAccountOtherSession, pageId: first.pageId }]) {
+      await act(contender, doc, 'commit', 3, 2, {
+        lockToken: lock.lockToken, baseVersion: lock.baseVersion, operationId: randomUUID(), value: '错误页面',
+      }, 409, 'WORKBOOK_CELL_LOCK_LOST');
+    }
+    assert.equal((await readChanges(sameAccountOtherSession, doc, doc.version)).locks[0].owner, 'same-account');
+    assert.equal((await readChanges(second, doc, doc.version)).locks[0].owner, 'other');
+    const renewed = await act(first, doc, 'renew', 3, 2, { lockToken: lock.lockToken });
+    assert(Number.isFinite(Date.parse(renewed.expiresAt)));
+    await act(first, doc, 'release', 3, 2, { lockToken: lock.lockToken });
+    const other = await claim(second, doc, 3, 2);
+    assert.notEqual(other.lockToken, lock.lockToken);
+    assert.equal((await readChanges(first, doc, doc.version)).version, doc.version, 'release does not create a version');
+  });
+
+  await t.test('expired and stale editors cannot overwrite a committed value', async () => {
+    const doc = workbook('短期占位和保存冲突');
+    const lost = await claim(first, doc, 2, 2);
+    db.prepare("UPDATE workbook_cell_leases SET expiresAt='2000-01-01T00:00:00.000Z' WHERE workbookId=?").run(doc.id);
+    const acquired = await claim(second, doc, 2, 2);
+    const payload = {
+      lockToken: acquired.lockToken, baseVersion: acquired.baseVersion, operationId: randomUUID(), value: '保存的新值',
+    };
+    const saved = await act(second, doc, 'commit', 2, 2, payload);
+    await act(first, doc, 'commit', 2, 2, {
+      lockToken: lost.lockToken, baseVersion: lost.baseVersion, operationId: randomUUID(), value: '离线旧值',
+    }, 409, 'WORKBOOK_CELL_LOCK_LOST');
+    await claim(first, doc, 2, 2, doc.version, 409, 'WORKBOOK_CELL_CONFLICT');
+    const reclaimed = await act(first, doc, 'claim', 2, 2, { baseVersion: doc.version, reclaim: true });
+    assert.equal(reclaimed.baseVersion, saved.change.version);
+    assert.equal(reclaimed.cell.v, '保存的新值');
+    await act(first, doc, 'commit', 2, 2, {
+      lockToken: reclaimed.lockToken, baseVersion: lost.baseVersion, operationId: randomUUID(), value: '离线旧值',
+    }, 409, 'WORKBOOK_CELL_CONFLICT');
+    await act(first, doc, 'release', 2, 2, { lockToken: reclaimed.lockToken });
+    assert.deepEqual(await act(second, doc, 'commit', 2, 2, payload), saved, 'retry after a lost response returns the original commit');
+    await act(second, doc, 'commit', 2, 2, { ...payload, value: '同编号的不同值' }, 409, 'WORKBOOK_OPERATION_CONFLICT');
+    const next = await call(first, doc, 'detail', 'GET');
+    assert.equal(next.version, doc.version + 1);
+    assert.equal(next.snapshot.sheets[doc.sheetId].cellData[2][2].v, '保存的新值');
+  });
+
+  await t.test('invalid cell values do not save a version or drop the current edit', async () => {
+    const doc = workbook('单格值校验');
+    const locked = await claim(first, doc, 0, 0);
+    for (const value of [{ formula: '=1+1' }, '='.repeat(32768)]) {
+      await act(first, doc, 'commit', 0, 0, {
+        lockToken: locked.lockToken, baseVersion: locked.baseVersion, operationId: randomUUID(), value,
+      }, 422, 'WORKBOOK_CELL_UNSUPPORTED');
+    }
+    const snapshot = await call(admin, doc, 'detail', 'GET');
+    assert.equal(snapshot.version, doc.version);
+    const stillOurs = await readChanges(second, doc, doc.version);
+    assert.equal(stillOurs.locks[0].editorName, 'QA 1');
+    await act(first, doc, 'release', 0, 0, { lockToken: locked.lockToken });
+  });
+
+  await t.test('permission checks apply to status, claiming, and changes after a downgrade', async () => {
+    const doc = workbook('分类授权');
+    await readChanges(null, doc, doc.version, 401, 'UNAUTHORIZED');
+    await readChanges(denied, doc, doc.version, 404, 'NOT_FOUND');
+    await claim(denied, doc, 0, 1, doc.version, 404, 'NOT_FOUND');
+    assert.equal((await readChanges(reader, doc, doc.version)).version, doc.version);
+    await claim(reader, doc, 0, 1, doc.version, 403, 'FORBIDDEN');
+    const acquired = await claim(first, doc, 0, 1);
+    try {
+      setAccess(first.id, 'read');
+      await act(first, doc, 'commit', 0, 1, {
+        lockToken: acquired.lockToken, baseVersion: acquired.baseVersion, operationId: randomUUID(), value: '已撤权',
+      }, 403, 'FORBIDDEN');
+      const replacement = await claim(second, doc, 0, 1);
+      assert.notEqual(replacement.lockToken, acquired.lockToken);
+    } finally { setAccess(first.id, 'edit'); }
+  });
+
+  await t.test('whole-workbook edit and cell edit are mutually exclusive, even through the old save API', async () => {
+    const doc = workbook('整表与单格互斥');
+    const acquired = await claim(first, doc, 0, 0);
+    await call(admin, doc, 'lock', 'POST', { body: {}, status: 409, code: 'WORKBOOK_CELLS_LOCKED' });
+    await call(admin, doc, 'detail', 'PUT', {
+      body: { snapshot: doc.snapshot, version: doc.version, lockToken: acquired.lockToken }, status: 409, code: 'WORKBOOK_CELLS_LOCKED',
+    });
+    await act(first, doc, 'release', 0, 0, { lockToken: acquired.lockToken });
+    const whole = await call(admin, doc, 'lock', 'POST', { body: {} });
+    await claim(first, doc, 0, 0, doc.version, 409, 'WORKBOOK_LOCKED');
+    const status = await readChanges(second, doc, doc.version);
+    assert.equal(status.exclusiveLock.owner, 'other');
+    const snapshot = structuredClone(doc.snapshot);
+    snapshot.sheets[doc.sheetId].cellData[2] = { 3: { v: '原有整表功能' } };
+    const saved = await call(admin, doc, 'detail', 'PUT', {
+      body: { snapshot, version: doc.version, lockToken: whole.token },
+    });
+    await call(admin, doc, 'lock', 'DELETE', { body: { lockToken: whole.token } });
+    const oldView = await readChanges(first, doc, doc.version);
+    assert.equal(oldView.version, saved.version);
+    assert.equal(oldView.structuralVersion, saved.version);
+    assert.equal(oldView.requiresReload, true);
+    assert.deepEqual(oldView.changes, []);
+    await act(first, doc, 'claim', 0, 0, { baseVersion: doc.version, reclaim: true }, 409, 'WORKBOOK_STRUCTURE_CHANGED');
+  });
+
+  await t.test('single-cell clearing, export, history restoration and database copy preserve prior workbook content', async () => {
+    const doc = workbook('导入样式与历史', sheet => {
+      sheet.cellData[0] = { 0: { v: '迁移前内容' }, 1: { v: '原始数据' } };
+      sheet.cellData[1] = { 0: { v: '其他格不受影响' } };
+    });
+    const lock = await claim(first, doc, 0, 1);
+    const written = await act(first, doc, 'commit', 0, 1, {
+      lockToken: lock.lockToken, baseVersion: lock.baseVersion, operationId: randomUUID(), value: '新版本内容',
+    });
+    const clearing = await claim(second, doc, 0, 1, written.change.version);
+    const cleared = await act(second, doc, 'commit', 0, 1, {
+      lockToken: clearing.lockToken, baseVersion: clearing.baseVersion, operationId: randomUUID(), value: null,
+    });
+    const current = await call(admin, doc, 'detail', 'GET');
+    assert.equal(current.version, cleared.change.version);
+    const blank = current.snapshot.sheets[doc.sheetId].cellData[0][1]?.v;
+    assert(blank === undefined || blank === null || blank === '');
+    const structureLock = await call(admin, doc, 'lock', 'POST', { body: {} });
+    const restored = await call(admin, doc, 'history', 'POST', {
+      body: { version: written.change.version, expectedVersion: current.version, lockToken: structureLock.token },
+    });
+    const restoredCells = restored.snapshot.sheets[doc.sheetId].cellData;
+    assert.equal(restoredCells[0][0].v, '迁移前内容');
+    assert.equal(restoredCells[0][1].v, '新版本内容');
+    assert.equal(restoredCells[1][0].v, '其他格不受影响');
+    const history = await call(admin, doc, 'history', 'GET');
+    assert.deepEqual(history.items.map(item => item.version), [4, 3, 2, 1]);
+    assert.equal(history.items[0].restoredFromVersion, 2);
+    const exported = await call(admin, doc, 'export', 'GET', { binary: true });
+    const imported = await xlsx.importXlsx(exported, '从协作版本导出');
+    const importedSheet = imported.workbook.sheets[imported.workbook.sheetOrder[0]];
+    assert.equal(importedSheet.cellData[0][1].v, '新版本内容');
+    const clone = new Database(db.serialize());
+    try {
+      assert.equal(clone.pragma('integrity_check', { simple: true }), 'ok');
+      assert.deepEqual(clone.pragma('foreign_key_check'), []);
+      const copyAccess = load('src/lib/workbook-access.ts');
+      const copiedStore = load('src/lib/workbooks.ts', { '@/lib/db': { __esModule: true, default: clone }, '@/lib/workbook-access': copyAccess });
+      const copy = copiedStore.getWorkbook({ id: admin.id, role: 'admin' }, doc.id);
+      assert.deepEqual(copy.snapshot, restored.snapshot);
+    } finally { clone.close(); }
+  });
+
+  await t.test('restoration reconstructs a historical cell edit while keeping earlier operations', async () => {
+    const doc = workbook('历史检查点');
+    let version = doc.version;
+    for (let index = 0; index < 35; index++) {
+      const page = editors[index % editors.length];
+      const locked = await claim(page, doc, index, 0, version);
+      const saved = await act(page, doc, 'commit', index, 0, {
+        lockToken: locked.lockToken, baseVersion: locked.baseVersion, operationId: randomUUID(), value: '第 ' + index + ' 格',
+      });
+      version = saved.change.version;
+    }
+    const whole = await call(admin, doc, 'lock', 'POST', { body: {} });
+    for (const target of [5, 34]) {
+      const restored = await call(admin, doc, 'history', 'POST', {
+        body: { version: target, expectedVersion: version, lockToken: whole.token },
+      });
+      const restoredCells = restored.snapshot.sheets[doc.sheetId].cellData;
+      assert.equal(restored.version, version + 1);
+      assert.equal(Object.keys(restoredCells).length, target - 1);
+      for (let index = 0; index < target - 1; index++) assert.equal(restoredCells[index][0].v, '第 ' + index + ' 格');
+      version = restored.version;
+    }
+    const history = await call(admin, doc, 'history', 'GET');
+    assert.equal(history.items.length, version);
+    assert.deepEqual(history.items.slice(0, 2).map(item => item.restoredFromVersion), [34, 5]);
+  });
+});
+
+test('schema 37 workbooks and whole-sheet history are readable after the collaboration migration', async t => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const { admin, editors, workbook, call, act, claim, readChanges } = setup(db);
+  const doc = workbook('旧版工作簿', sheet => {
+    sheet.cellData[0] = { 0: { v: '旧库第一版' } };
+  });
+  const whole = await call(admin, doc, 'lock', 'POST', { body: {} });
+  const secondSnapshot = structuredClone(doc.snapshot);
+  secondSnapshot.sheets[doc.sheetId].cellData[0][0].v = '旧库第二版';
+  const secondVersion = await call(admin, doc, 'detail', 'PUT', {
+    body: { snapshot: secondSnapshot, version: doc.version, lockToken: whole.token },
+  });
+  await call(admin, doc, 'lock', 'DELETE', { body: { lockToken: whole.token } });
+  db.exec('DROP TABLE workbook_cell_changes; DROP TABLE workbook_cell_leases; DROP TABLE workbook_collaboration_state; DELETE FROM schema_migrations WHERE version IN (38,39)');
+  assert.equal(db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version, 37);
+  initDatabase(db);
+  initDatabase(db);
+  assert.equal(db.prepare('SELECT COUNT(*) AS copies FROM schema_migrations WHERE version IN (38,39)').get().copies, 2);
+  const old = await call(editors[0], doc, 'detail', 'GET');
+  assert.equal(old.version, secondVersion.version);
+  assert.equal(old.snapshot.sheets[doc.sheetId].cellData[0][0].v, '旧库第二版');
+  const acquired = await claim(editors[0], doc, 1, 0, old.version);
+  const commit = await act(editors[0], doc, 'commit', 1, 0, {
+    lockToken: acquired.lockToken, baseVersion: acquired.baseVersion, operationId: randomUUID(), value: '升级后改单元格',
+  });
+  const feed = await readChanges(editors[1], doc, old.version);
+  assert.equal(feed.requiresReload, false);
+  assert.equal(feed.structuralVersion, old.version);
+  assert.deepEqual(feed.changes, [commit.change]);
+  assert.deepEqual((await call(admin, doc, 'history', 'GET')).items.map(item => item.version), [3, 2, 1]);
+  assert.deepEqual(db.pragma('foreign_key_check'), []);
+});

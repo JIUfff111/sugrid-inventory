@@ -40,6 +40,7 @@ const DataPage = load('src/app/data/page.tsx', {
   '@/lib/display-date-time': displayDateTime,
   '@/lib/workbook-access': access,
   './WorkbookHeader': headerModule,
+  './workbook-cell-client': load('src/app/data/workbook-cell-client.ts', {}),
   './WorkbookPersonalFilterDialog': { __esModule: true, default: noop },
 }).default;
 
@@ -116,6 +117,12 @@ assert.doesNotMatch(lockedHeader('other'), /释放编辑权|正在编辑/);
 assert.match(renderHeader({ onReleaseEdit: noop, dirty: true }), /保存并释放编辑权/);
 assert.match(renderHeader({ editing: false, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
 assert.doesNotMatch(renderHeader({ editing: false, dirty: true, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
+const viewingCollaboration = renderHeader({ editing: false, onToggleCollaborative: noop, onEnterExclusive: noop, occupiedCells: ['每日记录 B7 · QA 同事'] });
+assert.match(viewingCollaboration, /开始编辑/);
+assert.match(viewingCollaboration, /整表操作/);
+assert.match(viewingCollaboration, /每日记录 B7 · QA 同事/);
+assert.doesNotMatch(viewingCollaboration, /取得编辑权/);
+assert.match(renderHeader({ editing: false, collaborativeMode: true, onToggleCollaborative: noop }), /退出协作/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
 assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);
 assert.doesNotMatch(fullscreenHeader.split('<details')[0], /aria-label="全屏"/);

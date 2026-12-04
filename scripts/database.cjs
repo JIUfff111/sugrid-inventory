@@ -1302,6 +1302,54 @@ function applyVersionedMigrations(db) {
       );
     `);
   });
+  migrate(38, 'add workbook cell collaboration', () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workbook_cell_leases (
+        workbookId TEXT NOT NULL REFERENCES workbooks(id) ON DELETE CASCADE,
+        sheetId TEXT NOT NULL,
+        rowIndex INTEGER NOT NULL CHECK(rowIndex >= 0),
+        columnIndex INTEGER NOT NULL CHECK(columnIndex >= 0),
+        userId TEXT NOT NULL REFERENCES users(id),
+        sessionId TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        pageId TEXT NOT NULL,
+        tokenHash TEXT NOT NULL,
+        baseVersion INTEGER NOT NULL CHECK(baseVersion > 0),
+        expiresAt TEXT NOT NULL,
+        PRIMARY KEY (workbookId, sheetId, rowIndex, columnIndex)
+      );
+      CREATE TABLE IF NOT EXISTS workbook_cell_changes (
+        workbookId TEXT NOT NULL REFERENCES workbooks(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version > 1),
+        sheetId TEXT NOT NULL,
+        rowIndex INTEGER NOT NULL CHECK(rowIndex >= 0),
+        columnIndex INTEGER NOT NULL CHECK(columnIndex >= 0),
+        cell TEXT NOT NULL,
+        value TEXT NOT NULL,
+        baseVersion INTEGER NOT NULL CHECK(baseVersion > 0),
+        operationId TEXT NOT NULL,
+        pageId TEXT NOT NULL,
+        sessionId TEXT NOT NULL,
+        createdBy TEXT NOT NULL REFERENCES users(id),
+        createdAt TEXT NOT NULL,
+        PRIMARY KEY(workbookId, version),
+        UNIQUE(workbookId, operationId)
+      );
+      CREATE INDEX IF NOT EXISTS idx_workbook_latest_cell_change
+        ON workbook_cell_changes(workbookId, sheetId, rowIndex, columnIndex, version DESC);
+    `);
+  });
+  migrate(39, 'add workbook collaboration sync state', () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workbook_collaboration_state (
+        workbookId TEXT PRIMARY KEY REFERENCES workbooks(id) ON DELETE CASCADE,
+        structuralVersion INTEGER NOT NULL DEFAULT 1 CHECK(structuralVersion > 0),
+        historyFloor INTEGER NOT NULL DEFAULT 1 CHECK(historyFloor > 0)
+      );
+      INSERT OR IGNORE INTO workbook_collaboration_state (workbookId,structuralVersion,historyFloor)
+        SELECT id,version,version FROM workbooks;
+      ALTER TABLE workbook_cell_changes ADD COLUMN operationHash TEXT NOT NULL DEFAULT '';
+    `);
+  });
 }
 
 module.exports = { initDatabase, seedDatabase };
