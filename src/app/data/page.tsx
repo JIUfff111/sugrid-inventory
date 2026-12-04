@@ -58,6 +58,8 @@ export default function DataPage() {
   const [saveError, setSaveError] = useState('');
   const [editorKey, setEditorKey] = useState(0);
   const [toolsVisible, setToolsVisible] = useState(true);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [fullscreenToolsVisible, setFullscreenToolsVisible] = useState(false);
   const [history, setHistory] = useState<WorkbookVersion[] | null>(null);
   const [dialog, setDialog] = useState<{ mode: 'create' | 'rename'; row?: WorkbookSummary } | null>(null);
   const [name, setName] = useState('');
@@ -76,7 +78,64 @@ export default function DataPage() {
   const saving = useRef(false);
   const acquiring = useRef(false);
   const alive = useRef(false);
+  const fullscreenAttempt = useRef(0);
+  const nativeFullscreen = useRef(false);
+  const visibleTools = fullscreen ? fullscreenToolsVisible : toolsVisible;
+  const immersive = fullscreen && active && Boolean(detail) && access.access !== 'none';
   useWorkspaceDirty(dirty);
+
+  const exitFullscreen = useCallback(() => {
+    fullscreenAttempt.current += 1;
+    setFullscreen(false);
+    if (nativeFullscreen.current && document.fullscreenElement === document.documentElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+    nativeFullscreen.current = false;
+  }, []);
+  const toggleFullscreen = () => {
+    if (fullscreen) { exitFullscreen(); return; }
+    setFullscreenToolsVisible(false);
+    setFullscreen(true);
+    const attempt = ++fullscreenAttempt.current;
+    if (document.fullscreenElement || !document.documentElement.requestFullscreen) return;
+    void document.documentElement.requestFullscreen().then(() => {
+      if (attempt !== fullscreenAttempt.current && document.fullscreenElement === document.documentElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    }).catch(() => { /* The in-window layout remains available if native fullscreen is denied. */ });
+  };
+
+  useEffect(() => {
+    if (immersive) document.documentElement.dataset.workbookFullscreen = 'true';
+    else delete document.documentElement.dataset.workbookFullscreen;
+    return () => { delete document.documentElement.dataset.workbookFullscreen; };
+  }, [immersive]);
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      if (document.fullscreenElement === document.documentElement) { nativeFullscreen.current = true; return; }
+      if (nativeFullscreen.current) {
+        nativeFullscreen.current = false;
+        fullscreenAttempt.current += 1;
+        setFullscreen(false);
+      }
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && fullscreen && !nativeFullscreen.current && !document.querySelector('[role="dialog"][aria-modal="true"]')) exitFullscreen();
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [exitFullscreen, fullscreen]);
+  useEffect(() => {
+    if (fullscreen && (!active || !detail || access.access === 'none')) exitFullscreen();
+  }, [access.access, active, detail, exitFullscreen, fullscreen]);
+  useEffect(() => () => {
+    fullscreenAttempt.current += 1;
+    if (nativeFullscreen.current && document.fullscreenElement === document.documentElement) void document.exitFullscreen().catch(() => {});
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
@@ -144,6 +203,7 @@ export default function DataPage() {
 
   const closeDocument = () => {
     if (saving.current) { setNotice({ message: '正在保存，请稍候', error: true }); return; }
+    exitFullscreen();
     releaseLease(openedId.current, leaseRef.current?.token || null);
     openedId.current = null;
     leaseRef.current = null;
@@ -412,7 +472,7 @@ export default function DataPage() {
   };
 
   if (!allowed.length) return <div className="glass mx-auto max-w-xl p-8 text-center text-sm text-ink-soft">当前账号没有数据工作簿权限，请联系管理员授权。</div>;
-  return <div className={detail ? 'flex h-full min-h-0 flex-col' : 'mx-auto flex h-full min-h-[420px] max-w-[1800px] flex-col gap-3 px-2 py-3 sm:px-4 sm:py-4 lg:px-6 lg:py-5'}>
+  return <div className={detail ? `flex h-full min-h-0 flex-col${fullscreen ? ' workbook-fullscreen' : ''}` : 'mx-auto flex h-full min-h-[420px] max-w-[1800px] flex-col gap-3 px-2 py-3 sm:px-4 sm:py-4 lg:px-6 lg:py-5'}>
     {!detail && <>
       <h1 className="shrink-0 text-xl font-semibold text-ink-deep">数据</h1>
       <nav aria-label="数据分类" className="flex shrink-0 gap-1 border-b border-line/70">
@@ -425,12 +485,12 @@ export default function DataPage() {
       <button type="button" className="btn-ghost mt-2 inline-flex items-center gap-2" onClick={() => guard(closeDocument)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>
     </div> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-1" aria-label={`${detail.name}工作簿`}>
       <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
-        canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy} toolsVisible={toolsVisible}
+        canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy} toolsVisible={visibleTools} fullscreen={fullscreen}
         onBack={() => guard(closeDocument)} onSave={() => void save()} onRequestEdit={() => void regainLease()}
-        onToggleTools={() => setToolsVisible(visible => !visible)} onHistory={() => void loadHistory()}
+        onToggleTools={() => fullscreen ? setFullscreenToolsVisible(visible => !visible) : setToolsVisible(visible => !visible)} onToggleFullscreen={toggleFullscreen} onHistory={() => void loadHistory()}
         onExport={() => void download(dirty ? 'draft' : 'export')} onOriginal={() => void download('original')} />
       {saveError && <div role="alert" className="shrink-0 rounded-md border border-danger/25 bg-danger/5 px-2.5 py-1.5 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
-      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} toolsVisible={toolsVisible}
+      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} toolsVisible={visibleTools}
         onChange={onChanged} onReady={handle => { editor.current = handle; }} />
       {history && <BusinessDialog title="历史版本" description="恢复会生成一个新版本，原有版本仍可查看。" onClose={() => setHistory(null)} size="default">
         <div className="space-y-2">{history.map(item => <div key={item.version} className="flex items-center justify-between gap-3 rounded-lg border border-line/70 p-3 text-xs">

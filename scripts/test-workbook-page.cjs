@@ -67,8 +67,8 @@ assert.match(render({ role: 'viewer' }), /没有数据工作簿权限/);
 function renderHeader(overrides) {
   return renderToStaticMarkup(React.createElement(headerModule.default, {
     workbook: { name: 'QA 日常记录', version: 4, updatedAt: '2026-12-04 14:45:00', updatedByName: 'QA', originalFileName: 'QA.xlsx' },
-    status: 'saved', dirty: false, editing: true, canEdit: true, canDownload: true, busy: false, toolsVisible: true,
-    onBack: noop, onSave: noop, onRequestEdit: noop, onToggleTools: noop, onHistory: noop, onExport: noop, onOriginal: noop,
+    status: 'saved', dirty: false, editing: true, canEdit: true, canDownload: true, busy: false, toolsVisible: true, fullscreen: false,
+    onBack: noop, onSave: noop, onRequestEdit: noop, onToggleTools: noop, onToggleFullscreen: noop, onHistory: noop, onExport: noop, onOriginal: noop,
     ...overrides,
   }));
 }
@@ -79,6 +79,7 @@ assert.match(beforeOptions, /QA 日常记录/);
 assert.match(beforeOptions, /未保存/);
 assert.match(beforeOptions, /aria-label="保存"/);
 assert.match(beforeOptions, /aria-label="收起表格工具栏"/);
+assert.match(beforeOptions, /aria-label="全屏"/);
 assert.doesNotMatch(beforeOptions, /版本 4|历史版本|下载原文件/);
 assert.match(openHeader, /<details [^>]*><summary [^>]*aria-label="更多工作簿操作"/);
 assert.match(openHeader, /历史版本/);
@@ -89,8 +90,18 @@ assert.match(readHeader, /只读/);
 assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
 assert.doesNotMatch(readHeader, /aria-label="保存"|取得编辑权|导出 Excel|下载原文件/);
 assert.match(renderHeader({ editing: false }), /取得编辑权/);
+const fullscreenHeader = renderHeader({ fullscreen: true });
+assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);
+assert.doesNotMatch(fullscreenHeader.split('<details')[0], /aria-label="全屏"/);
+
+const dataPageSource = fs.readFileSync(path.join(root, 'src/app/data/page.tsx'), 'utf8');
+const layoutSource = fs.readFileSync(path.join(root, 'src/app/ClientLayout.tsx'), 'utf8');
+assert.match(dataPageSource, /onToggleFullscreen=\{/);
+assert.match(dataPageSource, /fullscreenchange/);
+assert.match(dataPageSource, /requestFullscreen/);
+assert.match(layoutSource, /fullscreen/i, 'workspace layout must respond to fullscreen mode');
 
 const afterSalesPage = fs.readFileSync(path.join(root, 'src/app/after-sales/page.tsx'), 'utf8');
 assert.doesNotMatch(afterSalesPage, /流程教程|AfterSalesTutorial|after-sales-tutorial-preference/,
   'after-sales page must not show the retired tutorial entry points');
-console.log('Data page grants, compact workbook toolbar, and retired tutorial checks passed');
+console.log('Data page grants, compact and fullscreen workbook toolbar, and retired tutorial checks passed');

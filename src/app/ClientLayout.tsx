@@ -148,10 +148,10 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   };
 
   return <>
-    <TopNav user={user} workbookHref={tabs.find(tab => tab.id === 'data')?.href} />
-    {testMode && <div role="status" className="flex h-6 items-center justify-center border-y border-primary/15 bg-primary/8 px-3 text-[11px] font-medium text-primary">隔离测试库 · 此处录入不会写入正式数据库</div>}
-    <TabBar tabs={tabs} activeTabId={activeId} dirtyIds={dirtyIds} onTabClose={id => dirtyIds.has(id) ? setPendingClose(id) : closeTab(id)} />
-    <main className={`relative overflow-hidden ${tabs.length ? (testMode ? 'h-[calc(100dvh-124px)]' : 'h-[calc(100dvh-100px)]') : (testMode ? 'h-[calc(100dvh-80px)]' : 'h-[calc(100dvh-56px)]')}`}>
+    <div data-workspace-fullscreen-chrome="nav" className="contents"><TopNav user={user} workbookHref={tabs.find(tab => tab.id === 'data')?.href} /></div>
+    {testMode && <div data-workspace-fullscreen-chrome="qa" role="status" className="flex h-6 items-center justify-center border-y border-primary/15 bg-primary/8 px-3 text-[11px] font-medium text-primary">隔离测试库 · 此处录入不会写入正式数据库</div>}
+    <div data-workspace-fullscreen-chrome="tabs" className="contents"><TabBar tabs={tabs} activeTabId={activeId} dirtyIds={dirtyIds} onTabClose={id => dirtyIds.has(id) ? setPendingClose(id) : closeTab(id)} /></div>
+    <main data-workspace-fullscreen-main className={`relative overflow-hidden ${tabs.length ? (testMode ? 'h-[calc(100dvh-124px)]' : 'h-[calc(100dvh-100px)]') : (testMode ? 'h-[calc(100dvh-80px)]' : 'h-[calc(100dvh-56px)]')}`}>
       {tabs.filter(tab => visited.has(tab.id)).map(tab => <WorkspaceSlot key={`${tab.id}:${instances[tab.id] || 0}`} tab={tab} active={tab.id === activeId} user={user} onDirtyChange={onDirtyChange} />)}
       {!activeRoute && <div className="h-full overflow-y-auto px-4 py-6">{children}</div>}
       {activeRoute && (!hydrated || !visited.has(activeId)) && <Loading />}

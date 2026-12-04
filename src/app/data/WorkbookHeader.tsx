@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { ArrowLeft, Check, Clock3, Download, Ellipsis, History, LoaderCircle, LockKeyhole, PanelTopClose, PanelTopOpen, Save } from 'lucide-react';
+import { ArrowLeft, Check, Clock3, Download, Ellipsis, History, LoaderCircle, LockKeyhole, Maximize2, Minimize2, PanelTopClose, PanelTopOpen, Save } from 'lucide-react';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
 import type { WorkbookSummary } from '@/lib/workbook-contract';
 
@@ -17,8 +17,8 @@ const iconButton = 'inline-flex h-9 min-w-9 shrink-0 items-center justify-center
 const menuButton = 'flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-ink-deep hover:bg-primary/8 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45';
 
 export default function WorkbookHeader({
-  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible,
-  onBack, onSave, onRequestEdit, onToggleTools, onHistory, onExport, onOriginal,
+  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible, fullscreen,
+  onBack, onSave, onRequestEdit, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
 }: {
   workbook: WorkbookSummary;
   status: WorkbookSaveStatus;
@@ -28,10 +28,12 @@ export default function WorkbookHeader({
   canDownload: boolean;
   busy: boolean;
   toolsVisible: boolean;
+  fullscreen: boolean;
   onBack(): void;
   onSave(): void;
   onRequestEdit(): void;
   onToggleTools(): void;
+  onToggleFullscreen(): void;
   onHistory(): void;
   onExport(): void;
   onOriginal(): void;
@@ -76,6 +78,10 @@ export default function WorkbookHeader({
         <Save className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">保存</span>
       </button>}
       {canEdit && !editing && <button type="button" className={`${iconButton} px-1.5 text-xs sm:px-2`} disabled={busy} onClick={onRequestEdit}>取得编辑权</button>}
+      <button type="button" className={`${iconButton} gap-1 px-1.5 sm:px-2`} onClick={onToggleFullscreen} title={fullscreen ? '退出全屏' : '全屏'} aria-label={fullscreen ? '退出全屏' : '全屏'}>
+        {fullscreen ? <Minimize2 className="h-4 w-4" aria-hidden="true" /> : <Maximize2 className="h-4 w-4" aria-hidden="true" />}
+        <span className="hidden text-xs sm:inline">{fullscreen ? '退出全屏' : '全屏'}</span>
+      </button>
       <button type="button" className={`${iconButton} ${!toolsVisible ? 'bg-primary/8 text-primary' : ''}`} onClick={onToggleTools} title={toolsLabel} aria-label={toolsLabel} aria-expanded={toolsVisible}>
         {toolsVisible ? <PanelTopClose className="h-4 w-4" aria-hidden="true" /> : <PanelTopOpen className="h-4 w-4" aria-hidden="true" />}
       </button>

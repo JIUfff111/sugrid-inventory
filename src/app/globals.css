@@ -712,3 +712,14 @@ main {
 @media screen {
   section[data-workspace-id] .fixed.inset-0 > [class*="max-h-"] { max-height: calc(100dvh - 124px); }
 }
+
+/* Give an open workbook the full viewport without remounting its editor. */
+html[data-workbook-fullscreen="true"] [data-workspace-fullscreen-chrome] { display: none; }
+html[data-workbook-fullscreen="true"] [data-workspace-fullscreen-main] { height: 100dvh; }
+html[data-workbook-fullscreen="true"] section[data-workspace-id="data"] { overflow: hidden; padding: 0; }
+html[data-workbook-fullscreen="true"] .workbook-fullscreen { background: white; }
+html[data-workbook-fullscreen="true"] .workbook-fullscreen > section { gap: 0; }
+html[data-workbook-fullscreen="true"] .workbook-fullscreen > section > header { border-radius: 0; border-left: 0; border-right: 0; border-top: 0; }
+html[data-workbook-fullscreen="true"] section[data-workspace-id] .fixed.inset-0,
+html[data-workbook-fullscreen="true"] body > .fixed.inset-0 { top: 0 !important; }
+html[data-workbook-fullscreen="true"] section[data-workspace-id] .fixed.inset-0 > [class*="max-h-"] { max-height: calc(100dvh - 24px); }
