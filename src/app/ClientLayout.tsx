@@ -8,6 +8,7 @@ import { TabBar, type Tab } from '@/components/TabBar';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { WorkspaceProvider } from '@/components/WorkspaceContext';
 import { canVisit, type SessionUser } from '@/lib/access';
+import { canAccessWorkbooks } from '@/lib/workbook-access';
 import { LoaderCircle, RefreshCw, WifiOff } from 'lucide-react';
 
 const Loading = () => <div className="flex min-h-40 items-center justify-center text-sm text-ink-soft"><LoaderCircle className="mr-2 h-4 w-4 animate-spin" />正在加载…</div>;
@@ -22,6 +23,7 @@ const workspaceRoutes: Record<string, { id: string; label: string; Component: Co
   '/sales/return': { id: 'sales-return', label: '供应商退货', Component: dynamic(() => import('@/app/sales/return/page'), { loading: Loading }) },
   '/rental': { id: 'rental', label: '租赁管理', Component: dynamic(() => import('@/app/rental/page'), { loading: Loading }) },
   '/after-sales': { id: 'after-sales', label: '售后处理', Component: dynamic(() => import('@/app/after-sales/page'), { loading: Loading }) },
+  '/data': { id: 'data', label: '数据', Component: dynamic(() => import('@/app/data/page'), { loading: Loading }) },
   '/warehouses': { id: 'warehouses', label: '仓库管理', Component: dynamic(() => import('@/app/warehouses/page'), { loading: Loading }) },
   '/settings/users': { id: 'users', label: '账号与权限', Component: dynamic(() => import('@/app/settings/users/page'), { loading: Loading }) },
   '/settings/manual-skus': { id: 'manual-skus', label: '手工 SKU 库', Component: dynamic(() => import('@/app/settings/manual-skus/page'), { loading: Loading }) },
@@ -33,17 +35,25 @@ const workspaceRoutes: Record<string, { id: string; label: string; Component: Co
 };
 const aliases: Record<string, string> = { '/transfers': '/inventory?view=transfers', '/inventory/movements': '/inventory?view=movements', '/after-sales/stock': '/after-sales?view=stock', '/sales/customer-return': '/after-sales' };
 
+export function workspaceIdentityKey(user: SessionUser, testMode: boolean) {
+  // Workbook grants update through context without discarding unpublished drafts.
+  // Keep the existing inventory and account boundaries isolated.
+  return `${testMode ? 'test' : 'production'}:${user.id}:${user.role}:${user.canViewInventory}:${user.canEditInventory}:${user.warehouses.map(warehouse => `${warehouse.id}:${warehouse.status}`).sort().join(',')}`;
+}
+
 function WorkspaceSlot({ tab, active, user, onDirtyChange }: { tab: Tab; active: boolean; user: SessionUser; onDirtyChange: (id: string, source: string, dirty: boolean) => void }) {
   const route = workspaceRoutes[new URL(tab.href, 'http://workspace.local').pathname];
   const setDirty = useCallback((source: string, dirty: boolean) => onDirtyChange(tab.id, source, dirty), [onDirtyChange, tab.id]);
   if (!route) return null;
   const Component = route.Component;
+  const section = (
+    <section data-workspace-id={tab.id} data-workspace-active={active} hidden={tab.id === 'data' && !active} className="h-full overflow-y-auto overscroll-contain px-3 py-4 sm:px-6 lg:px-8 lg:py-6" aria-label={tab.label}>
+      <Component />
+    </section>
+  );
   return <WorkspaceProvider active={active} href={tab.href} user={user} setDirty={setDirty}>
-    <Activity mode={active ? 'visible' : 'hidden'}>
-      <section data-workspace-id={tab.id} data-workspace-active={active} className="h-full overflow-y-auto overscroll-contain px-3 py-4 sm:px-6 lg:px-8 lg:py-6" aria-label={tab.label}>
-        <Component />
-      </section>
-    </Activity>
+    {/* The spreadsheet engine must stay mounted when another workspace becomes active. */}
+    {tab.id === 'data' ? section : <Activity mode={active ? 'visible' : 'hidden'}>{section}</Activity>}
   </WorkspaceProvider>;
 }
 
@@ -57,7 +67,9 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   const [instances, setInstances] = useState<Record<string, number>>({});
   const closingId = useRef<string | null>(null);
   const closingHref = useRef<string | null>(null);
+  const restoredStorage = useRef<string | null>(null);
   const storageKey = testMode ? `app_tabs:test:${user.id}` : `app_tabs:${user.id}`;
+  const hasWorkbookAccess = canAccessWorkbooks(user);
   const activeRoute = workspaceRoutes[pathname];
   const activeId = activeRoute?.id || '';
   const onDirtyChange = useCallback((id: string, source: string, dirty: boolean) => setDirtyTabs(current => {
@@ -67,23 +79,26 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   const dirtyIds = useMemo(() => new Set(Object.entries(dirtyTabs).filter(([, entries]) => Object.values(entries).some(Boolean)).map(([id]) => id)), [dirtyTabs]);
 
   useEffect(() => {
+    if (restoredStorage.current === storageKey) return;
+    restoredStorage.current = storageKey;
     let restored: Tab[] = [];
     try {
       const stored = JSON.parse(sessionStorage.getItem(storageKey) || '[]');
       restored = Array.isArray(stored) ? stored.flatMap((item: Tab) => {
         if (typeof item?.href !== 'string') return [];
-        const path = new URL(item.href, window.location.origin).pathname;
-        const route = workspaceRoutes[path];
-        return route && canVisit(user.role, path, user.canViewInventory ?? true) ? [{ id: route.id, label: route.label, href: item.href, pinned: route.id === 'home' }] : [];
+        const target = new URL(item.href, window.location.origin);
+        const route = workspaceRoutes[target.pathname];
+        return target.origin === window.location.origin && route && canVisit(user.role, target.pathname, user.canViewInventory ?? true, hasWorkbookAccess)
+          ? [{ id: route.id, label: route.label, href: `${target.pathname}${target.search}`, pinned: route.id === 'home' }] : [];
       }).filter((tab: Tab, index: number, all: Tab[]) => all.findIndex(t => t.id === tab.id) === index) : [];
     } catch { /* Invalid tab metadata never blocks the workspace. */ }
     const homeTab: Tab[] = user.role === 'admin' ? [{ id: 'home', label: '首页', href: '/', pinned: true }] : [];
     setTabs([...homeTab, ...restored.filter(tab => tab.id !== 'home')]);
     setHydrated(true);
-  }, [storageKey, user.role, user.canViewInventory]);
+  }, [storageKey, user.role, user.canViewInventory, hasWorkbookAccess]);
 
   useEffect(() => {
-    if (!hydrated || !activeRoute || !canVisit(user.role, pathname, user.canViewInventory ?? true)) return;
+    if (!hydrated || !activeRoute || !canVisit(user.role, pathname, user.canViewInventory ?? true, hasWorkbookAccess)) return;
     if (closingId.current === activeRoute.id && closingHref.current === href) return;
     closingId.current = null;
     closingHref.current = null;
@@ -94,7 +109,7 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
       return existing.href === href && existing.pinned === next.pinned ? current : current.map(tab => tab.id === next.id ? next : tab);
     });
     setVisited(current => current.has(activeRoute.id) ? current : new Set([...current, activeRoute.id]));
-  }, [activeRoute, href, hydrated, pathname, user.role, user.canViewInventory]);
+  }, [activeRoute, href, hydrated, pathname, user.role, user.canViewInventory, hasWorkbookAccess]);
 
   useEffect(() => {
     if (hydrated) { try { sessionStorage.setItem(storageKey, JSON.stringify(tabs)); } catch {} }
@@ -106,8 +121,8 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
     return () => window.removeEventListener('beforeunload', beforeUnload);
   }, [dirtyIds]);
   useEffect(() => {
-    setTabs(current => current.filter(tab => canVisit(user.role, new URL(tab.href, 'http://workspace.local').pathname, user.canViewInventory ?? true)));
-  }, [user.role, user.canViewInventory]);
+    setTabs(current => current.filter(tab => canVisit(user.role, new URL(tab.href, 'http://workspace.local').pathname, user.canViewInventory ?? true, hasWorkbookAccess)));
+  }, [user.role, user.canViewInventory, hasWorkbookAccess]);
 
   const closeTab = (id: string) => {
     if (tabs.find(tab => tab.id === id)?.pinned) return;
@@ -119,7 +134,8 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
     setDirtyTabs(current => { const next = { ...current }; delete next[id]; return next; });
     setPendingClose(null);
     if (id === activeId) {
-      const target = (remaining[index] || remaining[index - 1] || remaining[0])?.href || (user.role === 'admin' ? '/' : '/inventory');
+      const fallback = user.role === 'admin' ? '/' : canVisit(user.role, '/inventory', user.canViewInventory ?? true) ? '/inventory' : '/settings/account';
+      const target = (remaining[index] || remaining[index - 1] || remaining[0])?.href || fallback;
       if (!remaining.length && target === href && activeRoute) {
         closingId.current = null;
         closingHref.current = null;
@@ -131,7 +147,7 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   };
 
   return <>
-    <TopNav user={user} />
+    <TopNav user={user} workbookHref={tabs.find(tab => tab.id === 'data')?.href} />
     {testMode && <div role="status" className="flex h-6 items-center justify-center border-y border-primary/15 bg-primary/8 px-3 text-[11px] font-medium text-primary">隔离测试库 · 此处录入不会写入正式数据库</div>}
     <TabBar tabs={tabs} activeTabId={activeId} dirtyIds={dirtyIds} onTabClose={id => dirtyIds.has(id) ? setPendingClose(id) : closeTab(id)} />
     <main className={`relative overflow-hidden ${tabs.length ? (testMode ? 'h-[calc(100dvh-124px)]' : 'h-[calc(100dvh-100px)]') : (testMode ? 'h-[calc(100dvh-80px)]' : 'h-[calc(100dvh-56px)]')}`}>
@@ -195,10 +211,11 @@ function AuthenticatedLayout({ children }: { children: ReactNode }) {
   }, [isPublic, router, retryKey]);
   useEffect(() => {
     if (isPublic || !user) return;
+    const hasWorkbookAccess = canAccessWorkbooks(user);
     const alias = aliases[pathname];
-    if (alias && canVisit(user.role, new URL(alias, window.location.origin).pathname, user.canViewInventory ?? true)) {
+    if (alias && canVisit(user.role, new URL(alias, window.location.origin).pathname, user.canViewInventory ?? true, hasWorkbookAccess)) {
       router.replace(stockSearch ? `${alias}&search=${encodeURIComponent(stockSearch)}` : alias);
-    } else if (alias || !canVisit(user.role, pathname, user.canViewInventory ?? true)) {
+    } else if (alias || !canVisit(user.role, pathname, user.canViewInventory ?? true, hasWorkbookAccess)) {
       const fallback = canVisit(user.role, '/', user.canViewInventory ?? true)
         ? '/'
         : canVisit(user.role, '/inventory', user.canViewInventory ?? true) ? '/inventory' : '/settings/account';
@@ -208,8 +225,8 @@ function AuthenticatedLayout({ children }: { children: ReactNode }) {
   if (isPublic) return <main className="min-h-screen px-4">{children}</main>;
   if (checking) return <div className="flex min-h-screen items-center justify-center text-ink-soft"><LoaderCircle className="mr-2 h-5 w-5 animate-spin" />正在验证登录…</div>;
   if (!user) return <div className="flex min-h-screen flex-col items-center justify-center gap-4 px-6 text-center text-ink-soft"><WifiOff className="h-8 w-8 text-primary" /><p>{authError || '正在连接登录服务…'}</p><button type="button" onClick={() => { setChecking(true); setRetryKey(key => key + 1); }} className="btn-primary inline-flex items-center gap-2"><RefreshCw className="h-4 w-4" />重新验证</button></div>;
-  if (!canVisit(user.role, pathname, user.canViewInventory ?? true) || aliases[pathname]) return <Loading />;
-  const permissionKey = `${testMode ? 'test' : 'production'}:${user.id}:${user.role}:${user.canViewInventory}:${user.canEditInventory}:${user.warehouses.map(warehouse => `${warehouse.id}:${warehouse.status}`).sort().join(',')}`;
+  if (!canVisit(user.role, pathname, user.canViewInventory ?? true, canAccessWorkbooks(user)) || aliases[pathname]) return <Loading />;
+  const permissionKey = workspaceIdentityKey(user, testMode);
   return <>{authError && <div role="alert" className="fixed bottom-4 left-1/2 z-[9999] flex w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-warn/25 bg-white/95 p-4 text-xs shadow-lg"><WifiOff className="h-4 w-4 shrink-0 text-warn" /><span className="flex-1">{authError}</span><button type="button" onClick={() => setRetryKey(key => key + 1)} className="shrink-0 text-primary">重试</button></div>}<WorkspaceHost key={permissionKey} user={user} pathname={pathname} href={href} testMode={testMode}>{children}</WorkspaceHost></>;
 }
 

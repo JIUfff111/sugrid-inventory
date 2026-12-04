@@ -1257,6 +1257,51 @@ function applyVersionedMigrations(db) {
       END;
     `);
   });
+  migrate(37, 'create workbook workspace', () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS user_workbook_permissions (
+        userId TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        category TEXT NOT NULL CHECK(category IN ('after-sales','daily')),
+        access TEXT NOT NULL CHECK(access IN ('read','edit')),
+        canDownload INTEGER NOT NULL DEFAULT 0 CHECK(canDownload IN (0,1)),
+        PRIMARY KEY (userId, category)
+      );
+      CREATE TABLE IF NOT EXISTS workbooks (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL CHECK(category IN ('after-sales','daily')),
+        name TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+        createdBy TEXT NOT NULL REFERENCES users(id),
+        updatedBy TEXT NOT NULL REFERENCES users(id),
+        createdAt TEXT NOT NULL,
+        updatedAt TEXT NOT NULL,
+        deletedAt TEXT,
+        originalFileName TEXT,
+        originalFile BLOB,
+        CHECK ((originalFileName IS NULL) = (originalFile IS NULL))
+      );
+      CREATE INDEX IF NOT EXISTS idx_workbooks_category
+        ON workbooks(category, deletedAt, updatedAt DESC, id);
+      CREATE TABLE IF NOT EXISTS workbook_versions (
+        workbookId TEXT NOT NULL REFERENCES workbooks(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version > 0),
+        snapshot TEXT NOT NULL,
+        reason TEXT NOT NULL CHECK(reason IN ('create','import','save','restore')),
+        restoredFromVersion INTEGER,
+        createdBy TEXT NOT NULL REFERENCES users(id),
+        createdAt TEXT NOT NULL,
+        PRIMARY KEY (workbookId, version),
+        FOREIGN KEY (workbookId, restoredFromVersion) REFERENCES workbook_versions(workbookId, version)
+      );
+      CREATE TABLE IF NOT EXISTS workbook_edit_leases (
+        workbookId TEXT PRIMARY KEY REFERENCES workbooks(id) ON DELETE CASCADE,
+        userId TEXT NOT NULL REFERENCES users(id),
+        sessionId TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        tokenHash TEXT NOT NULL,
+        expiresAt TEXT NOT NULL
+      );
+    `);
+  });
 }
 
 module.exports = { initDatabase, seedDatabase };

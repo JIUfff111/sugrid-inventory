@@ -7,6 +7,7 @@ import { ChevronDown, House, LogOut, UserRound } from "lucide-react";
 import { BrandLogo } from '@/components/Brand';
 import { useRouter } from "next/navigation";
 import { canVisit, type SessionUser } from "@/lib/access";
+import { canAccessWorkbooks } from "@/lib/workbook-access";
 import AlertCenter from '@/components/AlertCenter';
 
 interface NavItem {
@@ -62,6 +63,11 @@ const NAV: NavItem[] = [
     children: [],
   },
   {
+    label: "数据",
+    href: "/data",
+    icon: "M4 5h16v14H4zM4 10h16M4 14.5h16M10 5v14",
+  },
+  {
     label: "设置",
     badge: "v0.2",
     icon: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z M15 12a3 3 0 11-6 0 3 3 0 016 0z",
@@ -69,7 +75,7 @@ const NAV: NavItem[] = [
   },
 ];
 
-export default function TopNav({ user }: { user: SessionUser }) {
+export default function TopNav({ user, workbookHref }: { user: SessionUser; workbookHref?: string }) {
   const router = useRouter();
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
@@ -169,6 +175,7 @@ export default function TopNav({ user }: { user: SessionUser }) {
     return false;
   };
 
+  const hasWorkbookAccess = canAccessWorkbooks(user);
   const visibleNav = NAV.map(item => {
     const children = item.label === '设置' && user.isSystemAccount
       ? [...(item.children || []), { label: '数据管理', href: '/settings/data', icon: 'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5' }]
@@ -176,7 +183,9 @@ export default function TopNav({ user }: { user: SessionUser }) {
     return { ...item, children: children.filter(child => user.role === 'viewer'
       ? child.href === '/inventory'
       : canVisit(user.role, child.href, user.canViewInventory ?? true)) };
-  });
+  }).filter(item => item.href
+    ? canVisit(user.role, item.href, user.canViewInventory ?? true, hasWorkbookAccess)
+    : item.children.length > 0);
 
   return (
     <nav
@@ -191,14 +200,20 @@ export default function TopNav({ user }: { user: SessionUser }) {
       <div className="max-w-[1600px] mx-auto px-3 sm:px-6">
         <div className="flex h-14 min-w-0 items-center justify-between gap-1">
           {/* Logo */}
-          <Link href={user.role === 'admin' ? '/' : '/inventory'} aria-label="溯格 SUGRID 返回首页" className="flex shrink-0 items-center rounded-lg transition-transform hover:scale-[1.02] active:scale-[.98]">
+          <Link href={user.role === 'admin' ? '/' : canVisit(user.role, '/inventory', user.canViewInventory ?? true) ? '/inventory' : '/settings/account'} aria-label="溯格 SUGRID 返回首页" className="flex shrink-0 items-center rounded-lg transition-transform hover:scale-[1.02] active:scale-[.98]">
             <BrandLogo className="[&>span:first-child]:h-9 [&>span:first-child]:w-9 [&>span:last-child]:hidden min-[480px]:[&>span:last-child]:flex [&>span:last-child>span:first-child]:text-[17px]" />
           </Link>
 
           {/* 主导航 */}
           <div className="flex shrink-0 items-center gap-0.5 lg:gap-1">
             {user.role === 'admin' && <Link href="/" aria-current={pathname === '/' ? 'page' : undefined} className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-2 text-[12px] font-medium transition-colors lg:gap-2 lg:px-3 lg:text-[13px] ${pathname === '/' ? 'bg-primary/8 text-primary' : 'text-ink hover:bg-white/60 hover:text-ink-deep'}`}><House className="h-4 w-4" /><span>首页</span></Link>}
-            {visibleNav.filter(item => item.children?.length).map((item) => {
+            {visibleNav.map((item) => {
+              if (item.href) return (
+                <Link key={item.href} href={item.href === '/data' ? workbookHref ?? item.href : item.href} aria-current={pathname === item.href ? 'page' : undefined} className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-2 text-[12px] font-medium transition-colors lg:gap-2 lg:px-4 lg:text-[13px] ${pathname === item.href ? 'bg-primary/8 text-primary' : 'text-ink hover:bg-white/60 hover:text-ink-deep'}`}>
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="hidden h-4 w-4 opacity-80 lg:block"><path d={item.icon} /></svg>
+                  <span>{item.label}</span>
+                </Link>
+              );
               const active = isActive(item);
               const children = item.children ?? [];
               const hasChildren = children.length > 0;

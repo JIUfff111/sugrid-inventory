@@ -1,0 +1,485 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
+import { ArrowLeft, Clock3, Download, FileSpreadsheet, History, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Save, Search, Trash2, Upload } from 'lucide-react';
+import BusinessDialog from '@/components/BusinessDialog';
+import ConfirmDialog from '@/components/ConfirmDialog';
+import { useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
+import { formatDisplayDateTime } from '@/lib/display-date-time';
+import { getWorkbookPermission, WORKBOOK_CATEGORIES, WORKBOOK_CATEGORY_LABELS, type WorkbookCategory } from '@/lib/workbook-access';
+import type { WorkbookDetail, WorkbookLease, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
+import type { WorkbookEditorHandle } from './WorkbookEditor';
+
+const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
+  ssr: false,
+  loading: () => <div className="grid min-h-[320px] flex-1 place-items-center text-sm text-ink-soft"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />正在打开表格…</div>,
+});
+
+type ApiResult<T> = { success: boolean; data?: T; error?: { code: string; message: string; details?: unknown } };
+class RequestError extends Error {
+  constructor(message: string, readonly code = '') { super(message); }
+}
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, { cache: 'no-store', ...init });
+  const result = await response.json() as ApiResult<T>;
+  if (!response.ok || !result.success || result.data === undefined) throw new RequestError(result.error?.message || '请求失败，请重试', result.error?.code);
+  return result.data;
+}
+const json = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+const fileName = (value: string) => value.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100) || '工作簿';
+function releaseLease(id: string | null, token: string | null) {
+  if (!id || !token) return;
+  void fetch(`/api/workbooks/${encodeURIComponent(id)}/lock`, { ...json('DELETE', { lockToken: token }), keepalive: true }).catch(() => {});
+}
+
+export default function DataPage() {
+  const { user, searchParams, active } = useWorkspace();
+  const allowed = WORKBOOK_CATEGORIES.filter(item => user && getWorkbookPermission(user, item).access !== 'none');
+  const initial = searchParams.get('category');
+  const [category, setCategory] = useState<WorkbookCategory>(allowed.includes(initial as WorkbookCategory) ? initial as WorkbookCategory : allowed[0] || 'after-sales');
+  const permission = user ? getWorkbookPermission(user, category) : { access: 'none' as const, canDownload: false };
+  const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [recycle, setRecycle] = useState(false);
+  const [list, setList] = useState<{ items: WorkbookSummary[]; total: number; pageSize: number }>({ items: [], total: 0, pageSize: 30 });
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState('');
+  const [listVersion, setListVersion] = useState(0);
+  const [detail, setDetail] = useState<WorkbookDetail | null>(null);
+  const access = user && detail ? getWorkbookPermission(user, detail.category) : permission;
+  const [opening, setOpening] = useState(false);
+  const [lease, setLease] = useState<WorkbookLease | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [editTick, setEditTick] = useState(0);
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving' | 'error'>('saved');
+  const [saveError, setSaveError] = useState('');
+  const [editorKey, setEditorKey] = useState(0);
+  const [history, setHistory] = useState<WorkbookVersion[] | null>(null);
+  const [dialog, setDialog] = useState<{ mode: 'create' | 'rename'; row?: WorkbookSummary } | null>(null);
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; action: () => void; danger?: boolean } | null>(null);
+  const [notice, setNotice] = useState<{ message: string; error?: boolean } | null>(null);
+  const [compatWarnings, setCompatWarnings] = useState<string[] | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const editor = useRef<WorkbookEditorHandle | null>(null);
+  const draft = useRef<WorkbookSnapshot | null>(null);
+  const leaseRef = useRef<WorkbookLease | null>(null);
+  const openedId = useRef<string | null>(null);
+  const versionRef = useRef(1);
+  const editSequence = useRef(0);
+  const savedSequence = useRef(0);
+  const saving = useRef(false);
+  const acquiring = useRef(false);
+  const alive = useRef(false);
+  useWorkspaceDirty(dirty);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+  useEffect(() => {
+    if (!allowed.includes(category)) setCategory(allowed[0] || 'after-sales');
+  }, [allowed.join('|'), category]);
+  useEffect(() => {
+    if (permission.access === 'none') return;
+    const controller = new AbortController();
+    setListLoading(true);
+    setListError('');
+    request<{ items: WorkbookSummary[]; total: number; pageSize: number }>(
+      `/api/workbooks?category=${category}&q=${encodeURIComponent(debouncedQuery)}&page=${page}${recycle ? '&deleted=1' : ''}`,
+      { signal: controller.signal },
+    ).then(next => { if (!controller.signal.aborted) setList(next); }).catch(error => { if (!controller.signal.aborted) setListError(error instanceof Error ? error.message : '列表加载失败'); })
+      .finally(() => { if (!controller.signal.aborted) setListLoading(false); });
+    return () => controller.abort();
+  }, [category, debouncedQuery, page, recycle, listVersion, permission.access]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), notice.error ? 7000 : 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    alive.current = true;
+    const onPageHide = () => releaseLease(openedId.current, leaseRef.current?.token || null);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      alive.current = false;
+      window.removeEventListener('pagehide', onPageHide);
+      onPageHide();
+    };
+  }, []);
+  useEffect(() => {
+    if (access.access === 'edit' || !lease) return;
+    releaseLease(openedId.current, lease.token);
+    leaseRef.current = null;
+    setLease(null);
+    if (dirty) {
+      setSaveStatus('error');
+      setSaveError('编辑权限已变更，当前修改暂时无法保存。');
+    }
+  }, [access.access, dirty, lease]);
+  useEffect(() => {
+    if (!detail || !lease) return;
+    const id = detail.id, token = lease.token;
+    const timer = window.setInterval(() => {
+      void request<WorkbookLease>(`/api/workbooks/${encodeURIComponent(id)}/lock`, json('POST', { lockToken: token }))
+        .then(next => { if (openedId.current === id && leaseRef.current?.token === token) { leaseRef.current = next; setLease(next); } })
+        .catch(error => {
+          if (openedId.current !== id || leaseRef.current?.token !== token) return;
+          if (!(error instanceof RequestError) && Date.parse(leaseRef.current.expiresAt) > Date.now() + 20_000) return;
+          releaseLease(id, token);
+          leaseRef.current = null;
+          setLease(null);
+          setSaveStatus('error');
+          setSaveError('编辑权已失效。当前内容仍在页面中，可重新取得编辑权后重试，或下载当前内容副本。');
+        });
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [detail?.id, lease?.token]);
+
+  const closeDocument = () => {
+    if (saving.current) { setNotice({ message: '正在保存，请稍候', error: true }); return; }
+    releaseLease(openedId.current, leaseRef.current?.token || null);
+    openedId.current = null;
+    leaseRef.current = null;
+    editor.current = null;
+    draft.current = null;
+    editSequence.current = 0;
+    savedSequence.current = 0;
+    setLease(null);
+    setDetail(null);
+    setHistory(null);
+    setDirty(false);
+    setSaveStatus('saved');
+    setSaveError('');
+    setListVersion(current => current + 1);
+  };
+  const guard = (action: () => void) => {
+    if (saving.current || acquiring.current || opening || busy) { setNotice({ message: '操作正在处理，请稍候', error: true }); return; }
+    if (editSequence.current > savedSequence.current) {
+      setConfirmAction({ title: '离开未保存的工作簿？', message: '当前修改尚未保存。可以先取消并重试保存；继续离开会放弃这些修改。', action, danger: true });
+    } else action();
+  };
+  const openDocument = async (id: string, supplied?: WorkbookDetail) => {
+    setOpening(true);
+    setHistory(null);
+    try {
+      const next = supplied || await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`);
+      if (!alive.current) return;
+      releaseLease(openedId.current, leaseRef.current?.token || null);
+      openedId.current = next.id;
+      leaseRef.current = null;
+      editor.current = null;
+      draft.current = next.snapshot;
+      editSequence.current = 0;
+      savedSequence.current = 0;
+      versionRef.current = next.version;
+      setLease(null);
+      setDirty(false);
+      setSaveStatus('saved');
+      setSaveError('');
+      setEditorKey(current => current + 1);
+      setDetail(next);
+      if (next.permissions.access === 'edit') {
+        let acquired: WorkbookLease | undefined;
+        try {
+          acquired = await request<WorkbookLease>(`/api/workbooks/${encodeURIComponent(id)}/lock`, json('POST', {}));
+          const latest = await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`);
+          if (!alive.current || openedId.current !== id || latest.permissions.access !== 'edit') {
+            releaseLease(id, acquired.token);
+            return;
+          }
+          if (latest.version !== next.version) {
+            draft.current = latest.snapshot;
+            versionRef.current = latest.version;
+            setEditorKey(current => current + 1);
+            setDetail(latest);
+          }
+          leaseRef.current = acquired;
+          setLease(acquired);
+        } catch (error) {
+          if (acquired) releaseLease(id, acquired.token);
+          if (openedId.current === id) setNotice({ message: error instanceof Error ? `${error.message}；已以只读方式打开` : '已以只读方式打开' });
+        }
+      }
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '打开失败', error: true }); }
+    finally { setOpening(false); }
+  };
+  const switchCategory = (next: WorkbookCategory) => next !== category && guard(() => {
+    closeDocument();
+    setCategory(next);
+    setPage(1);
+    setQuery('');
+    setRecycle(false);
+  });
+  const onChanged = () => {
+    if (!leaseRef.current || !editor.current) return;
+    editSequence.current += 1;
+    setDirty(true);
+    setEditTick(current => current + 1);
+    if (!saving.current) {
+      setSaveStatus('dirty');
+      setSaveError('');
+    }
+  };
+  const save = useCallback(async () => {
+    const id = openedId.current, token = leaseRef.current?.token;
+    if (!id || !token || saving.current || editSequence.current <= savedSequence.current) return;
+    saving.current = true;
+    const sequence = editSequence.current;
+    try {
+      if (editor.current) draft.current = editor.current.snapshot();
+      if (!draft.current) throw new RequestError('无法读取表格内容');
+      setSaveStatus('saving');
+      const saved = await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`, json('PUT', {
+        snapshot: draft.current, version: versionRef.current, lockToken: token,
+      }));
+      if (openedId.current !== id) return;
+      versionRef.current = saved.version;
+      savedSequence.current = Math.max(savedSequence.current, sequence);
+      const stillDirty = editSequence.current > savedSequence.current;
+      setDetail(current => current?.id === id ? { ...current, version: saved.version, updatedAt: saved.updatedAt, updatedByName: saved.updatedByName } : current);
+      setDirty(stillDirty);
+      setSaveStatus(stillDirty ? 'dirty' : 'saved');
+      setSaveError('');
+    } catch (error) {
+      if (openedId.current !== id) return;
+      const issue = error instanceof RequestError ? error : new RequestError(error instanceof Error ? error.message : '保存失败');
+      if (issue.code === 'WORKBOOK_LOCK_LOST' || issue.code === 'WORKBOOK_VERSION_CONFLICT' || issue.code === 'FORBIDDEN') {
+        releaseLease(id, token);
+        leaseRef.current = null;
+        setLease(null);
+      }
+      setSaveStatus('error');
+      setSaveError(issue.message);
+      setDirty(true);
+    } finally { saving.current = false; }
+  }, [setDetail, setDirty, setLease, setSaveError, setSaveStatus]);
+  useEffect(() => {
+    if (!dirty || !lease || saveStatus !== 'dirty') return;
+    const timer = window.setTimeout(() => void save(), 2200);
+    return () => window.clearTimeout(timer);
+  }, [dirty, lease, saveStatus, editTick, save]);
+  useEffect(() => {
+    if (!active || !lease || access.access !== 'edit') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        void save();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, lease, access.access, save]);
+
+  const regainLease = async () => {
+    if (!detail || access.access !== 'edit' || acquiring.current || opening || busy) return;
+    acquiring.current = true;
+    setBusy(true);
+    const id = detail.id;
+    let acquired: WorkbookLease | undefined;
+    try {
+      acquired = await request<WorkbookLease>(`/api/workbooks/${encodeURIComponent(id)}/lock`, json('POST', {}));
+      const latest = await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`);
+      if (!alive.current || openedId.current !== id || latest.permissions.access !== 'edit') {
+        releaseLease(id, acquired.token);
+        return;
+      }
+      const hasDraft = editSequence.current > savedSequence.current;
+      if (latest.version !== versionRef.current) {
+        if (hasDraft) throw new RequestError('已有新版本。当前修改仍保留，可下载副本后返回列表重新打开。');
+        draft.current = latest.snapshot;
+        versionRef.current = latest.version;
+        setDetail(latest);
+        setEditorKey(current => current + 1);
+      }
+      leaseRef.current = acquired;
+      setLease(acquired);
+      setSaveStatus(hasDraft ? 'dirty' : 'saved');
+      setSaveError('');
+      setNotice({ message: '已取得编辑权' });
+    } catch (error) {
+      if (acquired) releaseLease(id, acquired.token);
+      setNotice({ message: error instanceof Error ? error.message : '取得编辑权失败', error: true });
+    } finally {
+      acquiring.current = false;
+      setBusy(false);
+    }
+  };
+  const submitName = async () => {
+    if (!dialog || !name.trim() || busy) return;
+    setBusy(true);
+    try {
+      if (dialog.mode === 'create') {
+        const created = await request<WorkbookDetail>('/api/workbooks', json('POST', { category, name: name.trim() }));
+        setDialog(null);
+        setListVersion(current => current + 1);
+        await openDocument(created.id, created);
+      } else if (dialog.row) {
+        await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(dialog.row.id)}`, json('PATCH', { name: name.trim() }));
+        setDialog(null);
+        setListVersion(current => current + 1);
+        setNotice({ message: '已重命名工作簿' });
+      }
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '操作失败', error: true }); }
+    finally { setBusy(false); }
+  };
+  const importFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (!/\.xlsx$/i.test(file.name) || file.size > 15 * 1024 * 1024) {
+      setNotice({ message: '请选择 15 MB 以内的 .xlsx 工作簿', error: true });
+      return;
+    }
+    setBusy(true);
+    try {
+      const form = new FormData();
+      form.set('category', category);
+      form.set('file', file);
+      const result = await request<{ workbook: WorkbookDetail; warnings: string[] }>('/api/workbooks', { method: 'POST', body: form });
+      setListVersion(current => current + 1);
+      setNotice({ message: '导入完成，原始文件也已保存' });
+      if (result.warnings.length) setCompatWarnings(result.warnings);
+      await openDocument(result.workbook.id, result.workbook);
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '导入失败', error: true }); }
+    finally { setBusy(false); if (fileInput.current) fileInput.current.value = ''; }
+  };
+  const download = async (kind: 'export' | 'original' | 'draft') => {
+    if (!detail) return;
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/workbooks/${encodeURIComponent(detail.id)}/${kind === 'draft' ? 'export' : kind}`, kind === 'draft'
+        ? json('POST', { snapshot: editor.current?.snapshot() || draft.current })
+        : { cache: 'no-store' });
+      if (!response.ok) {
+        const result = await response.json() as ApiResult<unknown>;
+        throw new RequestError(result.error?.message || '下载失败');
+      }
+      const warnings = JSON.parse(decodeURIComponent(response.headers.get('X-Workbook-Warnings') || '%5B%5D')) as string[];
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = kind === 'original' ? detail.originalFileName || `${fileName(detail.name)}.xlsx`
+        : `${fileName(detail.name)}${kind === 'draft' ? '-未保存副本' : ''}.xlsx`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 20_000);
+      setNotice({ message: '下载已开始' });
+      if (warnings.length) setCompatWarnings(warnings);
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '下载失败', error: true }); }
+    finally { setBusy(false); }
+  };
+  const loadHistory = async () => {
+    if (!detail) return;
+    try {
+      const result = await request<{ items: WorkbookVersion[] }>(`/api/workbooks/${encodeURIComponent(detail.id)}/history`);
+      setHistory(result.items);
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '版本记录加载失败', error: true }); }
+  };
+  const restoreVersion = async (version: number) => {
+    if (!detail || !leaseRef.current || dirty) return;
+    setBusy(true);
+    try {
+      const restored = await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(detail.id)}/history`, json('POST', {
+        version, expectedVersion: versionRef.current, lockToken: leaseRef.current.token,
+      }));
+      draft.current = restored.snapshot;
+      versionRef.current = restored.version;
+      editSequence.current = 0;
+      savedSequence.current = 0;
+      setDetail(restored);
+      setEditorKey(current => current + 1);
+      setHistory(null);
+      setListVersion(current => current + 1);
+      setNotice({ message: `已恢复版本 ${version}，并生成新版本 ${restored.version}` });
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '恢复失败', error: true }); }
+    finally { setBusy(false); }
+  };
+  const recycleOrRestore = async (row: WorkbookSummary, restore: boolean) => {
+    try {
+      if (restore) await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(row.id)}/restore`, { method: 'POST' });
+      else await request<{ id: string }>(`/api/workbooks/${encodeURIComponent(row.id)}`, { method: 'DELETE' });
+      setListVersion(current => current + 1);
+      setNotice({ message: restore ? '已从回收站恢复' : '已移入回收站' });
+    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '操作失败', error: true }); }
+  };
+
+  if (!allowed.length) return <div className="glass mx-auto max-w-xl p-8 text-center text-sm text-ink-soft">当前账号没有数据工作簿权限，请联系管理员授权。</div>;
+  return <div className="mx-auto flex h-full min-h-[520px] max-w-[1800px] flex-col gap-4">
+    <header className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+      <div><h1 className="text-xl font-semibold text-ink-deep">数据</h1><p className="mt-1 text-xs text-ink-soft">按分类管理独立工作簿，可像表格一样录入和整理信息。</p></div>
+      {detail && <button type="button" className="btn-ghost inline-flex items-center gap-2" onClick={() => guard(closeDocument)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>}
+    </header>
+    <nav aria-label="数据分类" className="flex shrink-0 gap-1 border-b border-line/70">
+      {allowed.map(item => <button key={item} type="button" role="tab" aria-selected={category === item} onClick={() => switchCategory(item)}
+        className={`border-b-2 px-4 py-2.5 text-sm font-medium ${category === item ? 'border-primary text-primary' : 'border-transparent text-ink-soft hover:text-ink-deep'}`}>{WORKBOOK_CATEGORY_LABELS[item]}</button>)}
+    </nav>
+    {detail && access.access === 'none' ? <p role="alert" className="glass p-5 text-sm text-ink-soft">当前账号已无法访问此工作簿，请返回文档列表。</p> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-3" aria-label={`${detail.name}工作簿`}>
+      <div className="glass flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 p-3">
+        <div className="min-w-40 flex-1"><h2 className="truncate text-base font-semibold text-ink-deep" title={detail.name}>{detail.name}</h2>
+          <p className="mt-0.5 text-[11px] text-ink-soft">版本 {detail.version} · {formatDisplayDateTime(detail.updatedAt)} · {detail.updatedByName}</p></div>
+        <span role="status" aria-live="polite" className={`inline-flex items-center gap-1.5 text-xs ${saveStatus === 'error' ? 'text-danger' : saveStatus === 'saved' ? 'text-success' : 'text-warn'}`}>
+          {saveStatus === 'saving' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : saveStatus === 'saved' ? <Save className="h-3.5 w-3.5" /> : <Clock3 className="h-3.5 w-3.5" />}
+          {saveStatus === 'error' ? '保存失败' : saveStatus === 'saving' ? '正在保存' : saveStatus === 'dirty' ? '有未保存修改' : '已保存'}
+        </span>
+        {lease ? <span className="text-xs text-success">编辑中</span> : <span className="inline-flex items-center gap-1 text-xs text-ink-soft"><LockKeyhole className="h-3.5 w-3.5" />只读{detail.lock?.editorName ? ` · ${detail.lock.editorName} 正在编辑` : ''}</span>}
+        {access.access === 'edit' && !lease && <button type="button" className="btn-ghost text-xs" disabled={opening || busy} onClick={() => void regainLease()}>取得编辑权</button>}
+        {lease && <button type="button" className="btn-primary inline-flex items-center gap-1.5 text-xs" disabled={!dirty || saveStatus === 'saving'} onClick={() => void save()}><Save className="h-3.5 w-3.5" />保存</button>}
+        <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" onClick={() => void loadHistory()}><History className="h-3.5 w-3.5" />历史版本</button>
+        {access.canDownload && <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => void download(dirty ? 'draft' : 'export')}><Download className="h-3.5 w-3.5" />{dirty ? '下载当前内容' : '导出 Excel'}</button>}
+        {access.canDownload && detail.originalFileName && <button type="button" className="btn-ghost text-xs" disabled={busy} onClick={() => void download('original')}>下载原文件</button>}
+      </div>
+      {saveError && <div role="alert" className="shrink-0 rounded-xl border border-danger/25 bg-danger/5 p-3 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
+      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} onChange={onChanged} onReady={handle => { editor.current = handle; }} />
+      {history && <BusinessDialog title="历史版本" description="恢复会生成一个新版本，原有版本仍可查看。" onClose={() => setHistory(null)} size="default">
+        <div className="space-y-2">{history.map(item => <div key={item.version} className="flex items-center justify-between gap-3 rounded-lg border border-line/70 p-3 text-xs">
+          <div><p className="font-medium text-ink-deep">版本 {item.version} · {item.reason === 'restore' ? '恢复' : item.reason === 'import' ? '导入' : item.reason === 'create' ? '创建' : '保存'}</p><p className="mt-1 text-ink-soft">{formatDisplayDateTime(item.createdAt)} · {item.createdByName}</p></div>
+          {user?.role === 'admin' && lease && item.version !== detail.version && <button type="button" className="btn-ghost" disabled={busy || dirty} onClick={() => setConfirmAction({ title: `恢复版本 ${item.version}？`, message: '恢复后会生成新版本。请先保存当前修改。', action: () => void restoreVersion(item.version) })}>恢复</button>}
+        </div>)}{!history.length && <p className="py-5 text-center text-ink-soft">暂无历史版本</p>}{dirty && <p className="text-warn">请先保存当前修改，再恢复历史版本。</p>}</div>
+      </BusinessDialog>}
+    </section> : <section className="glass min-h-0 flex-1 overflow-hidden">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line/70 p-4">
+        <div className="relative min-w-48 flex-1"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-soft" />
+          <input value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} aria-label="搜索工作簿名称" placeholder="搜索工作簿名称" className="input w-full pl-9" /></div>
+        {user?.role === 'admin' && <button type="button" className={`btn-ghost text-xs ${recycle ? 'text-primary' : ''}`} onClick={() => { setRecycle(current => !current); setPage(1); }}>{recycle ? '返回工作簿' : '回收站'}</button>}
+        <button type="button" className="btn-ghost p-2" aria-label="刷新工作簿列表" onClick={() => setListVersion(current => current + 1)}><RefreshCw className="h-4 w-4" /></button>
+        {!recycle && permission.access === 'edit' && <><button type="button" className="btn-primary inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => { setName(''); setDialog({ mode: 'create' }); }}><Plus className="h-4 w-4" />新建文档</button>
+          <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => fileInput.current?.click()}><Upload className="h-4 w-4" />导入 Excel</button>
+          <input ref={fileInput} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" aria-label="选择 Excel 工作簿" onChange={event => void importFile(event.target.files?.[0])} /></>}
+      </div>
+      <div className="h-[calc(100%-73px)] overflow-y-auto">
+        {listError && <p role="alert" className="m-4 rounded-lg bg-danger/5 p-3 text-sm text-danger">{listError}</p>}
+        {listLoading && <p className="p-8 text-center text-sm text-ink-soft">正在加载工作簿…</p>}
+        {!listLoading && !list.items.length && !listError && <div className="grid min-h-60 place-content-center gap-2 text-center text-sm text-ink-soft"><FileSpreadsheet className="mx-auto h-8 w-8 text-primary/50" />{recycle ? '回收站为空' : query ? '没有找到匹配的工作簿' : permission.access === 'edit' ? '还没有工作簿，可新建或导入 Excel 文件' : '暂无工作簿'}</div>}
+        {!listLoading && <div className="divide-y divide-line/60">{list.items.map(row => <article key={row.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-white/40">
+          <button type="button" className="min-w-40 flex-1 text-left" disabled={opening || recycle} onClick={() => guard(() => void openDocument(row.id))}>
+            <span className="flex items-center gap-2 text-sm font-medium text-ink-deep"><FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />{row.name}</span>
+            <span className="mt-1 block pl-6 text-[11px] text-ink-soft">版本 {row.version} · {row.updatedByName} · {formatDisplayDateTime(row.updatedAt)}</span>
+          </button>
+          {row.lock && <span className="text-xs text-warn"><LockKeyhole className="mr-1 inline h-3.5 w-3.5" />{row.lock.editorName} 正在编辑</span>}
+          {!recycle && <button type="button" className="btn-ghost text-xs" disabled={opening} onClick={() => guard(() => void openDocument(row.id))}>打开</button>}
+          {!recycle && permission.access === 'edit' && <button type="button" className="btn-ghost text-xs" onClick={() => { setName(row.name); setDialog({ mode: 'rename', row }); }}>重命名</button>}
+          {user?.role === 'admin' && <button type="button" className="btn-ghost inline-flex items-center gap-1 text-xs" onClick={() => setConfirmAction({
+            title: recycle ? '恢复工作簿？' : '移入回收站？',
+            message: recycle ? `恢复“${row.name}”后，原有内容与版本仍可使用。` : `将“${row.name}”移入回收站，管理员之后可以恢复。`,
+            action: () => void recycleOrRestore(row, recycle), danger: !recycle,
+          })}>{recycle ? <RotateCcw className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}{recycle ? '恢复' : '回收'}</button>}
+        </article>)}</div>}
+        {list.total > list.pageSize && <div className="flex items-center justify-center gap-3 p-4 text-xs text-ink-soft"><button type="button" className="btn-ghost" disabled={page <= 1} onClick={() => setPage(current => current - 1)}>上一页</button>第 {page} / {Math.ceil(list.total / list.pageSize)} 页<button type="button" className="btn-ghost" disabled={page * list.pageSize >= list.total} onClick={() => setPage(current => current + 1)}>下一页</button></div>}
+      </div>
+    </section>}
+    {dialog && <BusinessDialog title={dialog.mode === 'create' ? '新建工作簿' : '重命名工作簿'} onClose={() => !busy && setDialog(null)} footer={<><button type="button" className="btn-ghost" disabled={busy} onClick={() => setDialog(null)}>取消</button><button type="button" className="btn-primary" disabled={busy || !name.trim()} onClick={() => void submitName()}>{busy ? '处理中…' : '确定'}</button></>}>
+      <label className="block text-xs font-medium text-ink-deep">文档名称<input autoFocus className="input mt-2 w-full" maxLength={120} value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void submitName(); }} /></label>
+    </BusinessDialog>}
+    {compatWarnings && <BusinessDialog title="Excel 兼容提示" description="请核对以下内容。导入文件的原件可在工作簿中下载。" onClose={() => setCompatWarnings(null)}
+      footer={<button type="button" className="btn-primary" onClick={() => setCompatWarnings(null)}>我知道了</button>}>
+      <ul className="list-disc space-y-2 pl-5 text-sm text-ink-deep">{compatWarnings.map((warning, index) => <li key={`${index}:${warning}`}>{warning}</li>)}</ul>
+    </BusinessDialog>}
+    <ConfirmDialog isOpen={!!confirmAction} title={confirmAction?.title || ''} message={confirmAction?.message || ''} danger={confirmAction?.danger} onCancel={() => setConfirmAction(null)} onConfirm={() => { const action = confirmAction?.action; setConfirmAction(null); action?.(); }} />
+    {notice && <div role={notice.error ? 'alert' : 'status'} className={`fixed bottom-5 right-5 z-[120] max-w-md rounded-xl border bg-white/95 p-4 text-xs shadow-lg ${notice.error ? 'border-danger/25 text-danger' : 'border-primary/25 text-ink-deep'}`}>{notice.message}</div>}
+  </div>;
+}

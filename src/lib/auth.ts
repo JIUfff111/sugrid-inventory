@@ -9,6 +9,7 @@ import {
   createHash,
 } from 'node:crypto';
 import db from '@/lib/db';
+import type { WorkbookCategory, WorkbookPermission, WorkbookPermissions } from '@/lib/workbook-access';
 
 export const SESSION_COOKIE = 'inventory_session';
 export const SESSION_MAX_AGE = 60 * 60 * 24 * 7;
@@ -26,6 +27,7 @@ export interface AuthUser {
   isSystemAccount: boolean;
   canViewInventory: boolean;
   canEditInventory: boolean;
+  workbookPermissions: WorkbookPermissions;
   createdAt: string;
   updatedAt?: string;
   warehouses: Array<{
@@ -48,6 +50,9 @@ export class AuthError extends Error {
     this.status = code === 'UNAUTHORIZED' ? 401 : 403;
   }
 }
+
+/** Validation messages are safe to return; unexpected database errors are not. */
+export class UserValidationError extends Error {}
 
 function assertPassword(password: string) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 200) {
@@ -91,6 +96,48 @@ function hashSessionToken(token: string) {
   return createHash('sha256').update(token).digest('hex');
 }
 
+function emptyWorkbookPermissions(): WorkbookPermissions {
+  return {
+    'after-sales': { access: 'none', canDownload: false },
+    daily: { access: 'none', canDownload: false },
+  };
+}
+
+export function parseUserWorkbookPermissions(value: unknown): WorkbookPermissions | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UserValidationError('工作簿权限格式不正确');
+  const next = emptyWorkbookPermissions();
+  const input = value as Record<string, unknown>;
+  const categories = Object.keys(next) as WorkbookCategory[];
+  if (Object.keys(input).length !== categories.length) throw new UserValidationError('请同时提交两个分类的工作簿权限');
+  for (const category of categories) {
+    const entry = input[category] as Partial<WorkbookPermission> | null | undefined;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).length !== 2 ||
+        !['none', 'read', 'edit'].includes(entry.access ?? '') || typeof entry.canDownload !== 'boolean' ||
+        (entry.access === 'none' && entry.canDownload)) throw new UserValidationError('工作簿权限格式不正确，允许下载前须有查看权限');
+    next[category] = { access: entry.access as WorkbookPermission['access'], canDownload: entry.canDownload };
+  }
+  return next;
+}
+
+function userWorkbookPermissions(id: string): WorkbookPermissions {
+  const permissions = emptyWorkbookPermissions();
+  const rows = db.prepare('SELECT category, access, canDownload FROM user_workbook_permissions WHERE userId = ?').all(id) as {
+    category: WorkbookCategory; access: 'read' | 'edit'; canDownload: number;
+  }[];
+  for (const row of rows) permissions[row.category] = { access: row.access, canDownload: row.canDownload === 1 };
+  return permissions;
+}
+
+/** Call within the same transaction as the account change and session revocation. */
+export function assignUserWorkbookPermissions(id: string, permissions: WorkbookPermissions) {
+  db.prepare('DELETE FROM user_workbook_permissions WHERE userId = ?').run(id);
+  const insert = db.prepare('INSERT INTO user_workbook_permissions (userId, category, access, canDownload) VALUES (?, ?, ?, ?)');
+  for (const [category, permission] of Object.entries(permissions)) {
+    if (permission.access !== 'none') insert.run(id, category, permission.access, Number(permission.canDownload));
+  }
+}
+
 export function userFromRow(row: Record<string, unknown> | undefined): AuthUser | null {
   if (!row) return null;
   const user = {
@@ -102,6 +149,7 @@ export function userFromRow(row: Record<string, unknown> | undefined): AuthUser 
     isSystemAccount: Number(row.isSystemAccount || 0) === 1,
     canViewInventory: String(row.role) === 'viewer' || Number(row.isSystemAccount || 0) === 1 || row.canViewInventory === undefined || Number(row.canViewInventory) === 1,
     canEditInventory: String(row.role) !== 'viewer' && (Number(row.isSystemAccount || 0) === 1 || Number(row.canEditInventory || 0) === 1),
+    workbookPermissions: userWorkbookPermissions(String(row.id)),
     createdAt: String(row.createdAt || ''),
     updatedAt: row.updatedAt == null ? undefined : String(row.updatedAt),
     warehouses: [],
@@ -259,6 +307,7 @@ export function publicUser(user: AuthUser) {
     isSystemAccount: user.isSystemAccount,
     canViewInventory: user.canViewInventory,
     canEditInventory: user.canEditInventory,
+    workbookPermissions: user.workbookPermissions,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
     warehouses: user.warehouses,

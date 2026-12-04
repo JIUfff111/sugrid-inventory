@@ -30,6 +30,7 @@ async function run() {
     initDatabase(db); seedDatabase(db); initDatabase(db);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations WHERE version=5').get().n, 1);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations WHERE version=6').get().n, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations WHERE version=37').get().n, 1);
     let token;
     let lastCookie;
     const headers = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0' };
@@ -90,7 +91,9 @@ async function run() {
     await call(users.POST, req('/api/users', {username:'no-warehouse',password:'AccountTest2026!',role:'warehouse_manager'}), 400);
     const approved = await call(users.PATCH, req('/api/users', {id:pending.user.id,status:'active',warehouseIds:['warehouse_main']}, 'PATCH'), 200);
     assert.equal(approved.sessionsRevoked, true);
-    await call(login.POST, req('/api/auth/login', {username:'pending-test',password:'AccountTest2026!'}), 200);
+    const unassignedLogin = await call(login.POST, req('/api/auth/login', {username:'pending-test',password:'AccountTest2026!'}), 200);
+    const noWorkbooks = { 'after-sales': { access: 'none', canDownload: false }, daily: { access: 'none', canDownload: false } };
+    assert.deepEqual(unassignedLogin.user.workbookPermissions, noWorkbooks, 'existing users receive no workbook access by default');
     const managerToken = token;
     await call(users.GET, req('/api/users', undefined, 'GET'), 403);
     token = adminToken;
@@ -188,9 +191,64 @@ async function run() {
     token = adminToken;
     await call(users.DELETE, req(`/api/users?id=${otherAdmin.user.id}`, undefined, 'DELETE'), 200);
     token = otherAdminToken; assert.equal(await auth.getCurrentUser(), null);
+
+    const workbookPassword = 'WorkbookTest2026!';
+    const viewer = { username: 'experience-qa', password: workbookPassword, role: 'viewer' };
+    const invalidGrant = { ...noWorkbooks, daily: { access: 'none', canDownload: true } };
+    const initialGrant = { ...noWorkbooks, daily: { access: 'read', canDownload: true } };
+    token = adminToken;
+    await call(users.POST, req('/api/users', { ...viewer, workbookPermissions: invalidGrant }), 400);
+    for (const malformed of [null, [], {}, { daily: initialGrant.daily }, { ...initialGrant, other: initialGrant.daily },
+      { ...initialGrant, daily: { access: 'write', canDownload: false } },
+      { ...initialGrant, daily: { access: 'read', canDownload: 1 } },
+      { ...initialGrant, daily: { access: 'read', canDownload: false, unexpected: true } }]) {
+      await call(users.POST, req('/api/users', { ...viewer, workbookPermissions: malformed }), 400);
+    }
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM users WHERE username = 'experience-qa'").get().count, 0,
+      'malformed grants cannot create a partially configured account');
+    const workbookUser = (await call(users.POST, req('/api/users', { ...viewer, workbookPermissions: initialGrant }), 201)).user;
+    assert.deepEqual(workbookUser.workbookPermissions, initialGrant);
+    const workbookLogin = { username: viewer.username, password: workbookPassword };
+    await call(login.POST, req('/api/auth/login', workbookLogin), 200);
+    const workbookToken = token;
+    assert.deepEqual((await call(authMe.GET, undefined, 200)).user.workbookPermissions, initialGrant);
+    const changedGrant = { 'after-sales': { access: 'edit', canDownload: false }, daily: { access: 'read', canDownload: false } };
+    const grantBody = { id: workbookUser.id, workbookPermissions: changedGrant };
+    await call(users.PATCH, req('/api/users', grantBody, 'PATCH'), 403);
+    token = adminToken;
+    db.exec(`CREATE TRIGGER reject_workbook_grant_session BEFORE UPDATE OF revokedAt ON sessions
+      WHEN OLD.userId = '${workbookUser.id}' BEGIN SELECT RAISE(ABORT, 'sensitive database diagnostics'); END`);
+    const rollbackResponse = await users.PATCH(req('/api/users', grantBody, 'PATCH'));
+    assert.equal(rollbackResponse.status, 400);
+    assert.doesNotMatch(JSON.stringify(await rollbackResponse.json()), /sensitive database diagnostics/,
+      'unexpected database diagnostics are not exposed by account routes');
+    assert.deepEqual(auth.getUserById(workbookUser.id).workbookPermissions, initialGrant,
+      'permission writes roll back atomically when session revocation fails');
+    token = workbookToken;
+    assert(await auth.getCurrentUser(), 'the old session remains usable after a rolled back change');
+    db.exec('DROP TRIGGER reject_workbook_grant_session');
+    token = adminToken;
+    const update = await call(users.PATCH, req('/api/users', grantBody, 'PATCH'), 200);
+    assert.deepEqual(update.user.workbookPermissions, changedGrant, 'each category has an independent level and download grant');
+    assert.equal(update.sessionsRevoked, true);
+    token = workbookToken;
+    await call(authMe.GET, undefined, 401);
+    await call(login.POST, req('/api/auth/login', workbookLogin), 200);
+    const renewedToken = token;
+    token = adminToken;
+    assert.equal((await call(users.PATCH, req('/api/users', grantBody, 'PATCH'), 200)).sessionsRevoked, false);
+    await call(users.PATCH, req('/api/users', { id: workbookUser.id, workbookPermissions: invalidGrant }, 'PATCH'), 400);
+    token = renewedToken;
+    assert.deepEqual((await call(authMe.GET, undefined, 200)).user.workbookPermissions, changedGrant, 'invalid or unchanged grants preserve the current session');
+    token = adminToken;
+    await call(users.PATCH, req('/api/users', { id: workbookUser.id, workbookPermissions: noWorkbooks }, 'PATCH'), 200);
+    token = renewedToken;
+    await call(authMe.GET, undefined, 401);
+    assert.deepEqual((await call(login.POST, req('/api/auth/login', workbookLogin), 200)).user.workbookPermissions, noWorkbooks);
+
     assert.equal(db.pragma('integrity_check', {simple:true}), 'ok');
     assert.equal(db.pragma('foreign_key_check').length, 0);
-    console.log('PASS isolated account API: migrations, HTTP/HTTPS cookies, login audit, user filters/approval, protected admin deletion, rollback, session revocation, login history');
+    console.log('PASS isolated account API: migrations, HTTP/HTTPS cookies, login audit, user filters/approval, protected admin deletion, rollback, workbook grants, session revocation, login history');
   } finally {
     if (originalSecure === undefined) delete process.env.SESSION_COOKIE_SECURE; else process.env.SESSION_COOKIE_SECURE = originalSecure;
     db.close();

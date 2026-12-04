@@ -29,12 +29,21 @@ function load(relativePath, overrides = {}) {
 }
 
 const access = load('src/lib/access.ts');
+const workbookAccess = load('src/lib/workbook-access.ts');
+assert.deepEqual(workbookAccess.getWorkbookPermission({ role: 'viewer' }, 'daily'), { access: 'none', canDownload: false });
+assert.deepEqual(workbookAccess.getWorkbookPermission({ role: 'admin' }, 'after-sales'), { access: 'edit', canDownload: true });
+assert.deepEqual(workbookAccess.getWorkbookPermission({
+  role: 'viewer', workbookPermissions: { daily: { access: 'none', canDownload: true } },
+}, 'daily'), { access: 'none', canDownload: false }, 'download never grants category access by itself');
 const link = ({ href, children, ...props }) => React.createElement('a', { href, ...props }, children);
+let pathname = '/inventory';
 const TopNav = load('src/components/TopNav.tsx', {
   'next/link': { __esModule: true, default: link },
-  'next/navigation': { usePathname: () => '/inventory', useRouter: () => ({ replace() {}, refresh() {} }) },
+  'next/navigation': { usePathname: () => pathname, useRouter: () => ({ replace() {}, refresh() {} }) },
   '@/components/Brand': { BrandLogo: () => React.createElement('span', null, 'SUGRID') },
+  '@/components/AlertCenter': { __esModule: true, default: () => null },
   '@/lib/access': access,
+  '@/lib/workbook-access': workbookAccess,
 }).default;
 const user = role => ({ id: role, username: role, realName: null, role, canViewInventory: true, canEditInventory: false, warehouses: [] });
 const viewer = renderToStaticMarkup(React.createElement(TopNav, { user: user('viewer') }));
@@ -46,11 +55,27 @@ for (const unavailable of ['采购订单', '库存分析', '租赁管理', '销�
 }
 assert.equal(access.canVisit('viewer', '/inventory'), true);
 assert.equal(access.canVisit('viewer', '/settings/account'), true);
-for (const path of ['/', '/orders', '/inventory/analysis', '/transfers', '/settings/users', '/settings/data']) {
+for (const path of ['/', '/orders', '/inventory/analysis', '/transfers', '/settings/users', '/settings/data', '/data']) {
   assert.equal(access.canVisit('viewer', path), false, `viewer may visit ${path}`);
 }
+assert.doesNotMatch(viewer, /href="\/data"/, 'viewers without grants do not see the Data link');
 const manager = renderToStaticMarkup(React.createElement(TopNav, { user: user('warehouse_manager') }));
 assert.match(manager, /库存分析/, 'existing warehouse manager navigation must remain available');
+assert.doesNotMatch(manager, /href="\/data"/);
 const admin = renderToStaticMarkup(React.createElement(TopNav, { user: user('admin') }));
 assert.match(admin, /采购订单/, 'existing administrator navigation must remain available');
-console.log('Viewer navigation and route visibility checks passed');
+assert.match(admin, /href="\/data"/);
+pathname = '/data';
+const workbookUser = { ...user('viewer'), workbookPermissions: { 'after-sales': { access: 'none', canDownload: false }, daily: { access: 'read', canDownload: false } } };
+const workbookHref = '/data?category=daily&id=qa-workbook';
+const workbookNav = renderToStaticMarkup(React.createElement(TopNav, { user: workbookUser, workbookHref }));
+assert.match(workbookNav, /<a href="\/data\?category=daily&amp;id=qa-workbook" aria-current="page"[^>]*>.*?<span>数据<\/span><\/a>/,
+  'a granted user gets a direct link that retains the active workbook');
+assert.equal(access.canVisit('viewer', '/data', true, workbookAccess.canAccessWorkbooks(workbookUser)), true,
+  'a viewer with a grant can open the independent workbook workspace');
+const workbookOnlyUser = { ...user('warehouse_manager'), canViewInventory: false, workbookPermissions: workbookUser.workbookPermissions };
+const workbookOnlyNav = renderToStaticMarkup(React.createElement(TopNav, { user: workbookOnlyUser }));
+assert.match(workbookOnlyNav, /href="\/data"/, 'workbook access does not require inventory access');
+assert.doesNotMatch(workbookOnlyNav, /在库清单/);
+assert.equal(access.canVisit('warehouse_manager', '/data', false, workbookAccess.canAccessWorkbooks(workbookOnlyUser)), true);
+console.log('Viewer navigation, Data link grants and route visibility checks passed');

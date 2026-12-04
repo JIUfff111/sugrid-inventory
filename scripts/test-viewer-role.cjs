@@ -51,7 +51,9 @@ async function run() {
     const skuBrand = load('src/lib/sku-brand.ts');
     const skuDisplay = load('src/lib/sku-display.ts');
     const movementLabels = load('src/lib/inventory-movement-labels.ts');
-    const base = { '@/lib/db': database, '@/lib/auth': auth, '@/lib/api-helpers': helpers };
+    const machineScan = load('src/lib/machine-scan.ts');
+    const inventoryQuery = load('src/lib/inventory-query.ts', { '@/lib/machine-scan': machineScan });
+    const base = { '@/lib/db': database, '@/lib/auth': auth, '@/lib/api-helpers': helpers, '@/lib/inventory-query': inventoryQuery, '@/lib/inventory-status': status };
     const routes = {
       users: load('src/app/api/users/route.ts', base),
       login: load('src/app/api/auth/login/route.ts', base),
