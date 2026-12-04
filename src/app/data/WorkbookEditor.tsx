@@ -2,6 +2,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { CommandType, LocaleType, createUniver, defaultTheme, mergeLocales, type IWorkbookData } from '@univerjs/presets';
+import { IRenderManagerService } from '@univerjs/engine-render';
+import { SheetInterceptorService } from '@univerjs/sheets';
+import { SheetSkeletonManagerService } from '@univerjs/sheets-ui';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
 import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort';
@@ -14,9 +17,15 @@ import '@univerjs/preset-sheets-core/lib/index.css';
 import '@univerjs/preset-sheets-filter/lib/index.css';
 import '@univerjs/preset-sheets-sort/lib/index.css';
 import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
+import { attachPersonalWorkbookFilters, type WorkbookPersonalFilter, type WorkbookPersonalFilterContext } from './workbook-personal-filter';
+
+export type { WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './workbook-personal-filter';
 
 export interface WorkbookEditorHandle {
   snapshot(): IWorkbookData;
+  finishCellEdit(): Promise<boolean>;
+  getPersonalFilterContext(): WorkbookPersonalFilterContext | null;
+  setPersonalFilter(filter: WorkbookPersonalFilter | null): boolean;
 }
 
 interface Props {
@@ -27,7 +36,9 @@ interface Props {
   onReady(editor: WorkbookEditorHandle | null): void;
 }
 
-const zh = mergeLocales(coreZh, filterZh, sortZh, conditionalFormattingZh);
+const zh = mergeLocales(coreZh, filterZh, sortZh, conditionalFormattingZh, {
+  'sheets-filter-ui': { toolbar: { 'smart-toggle-filter-tooltip': '共享筛选' } },
+});
 const localPermissionResource = 'SHEET_AuthzIoMockService_PLUGIN';
 
 /** Univer's local role map belongs to this editor session, not the saved document. */
@@ -78,18 +89,67 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       workbookRef.current = workbook;
       alive.current = true;
       durableState.current = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
+      const injector = univer.__getInjector();
+      const personalFilters = attachPersonalWorkbookFilters(injector.get(SheetInterceptorService), workbook.getWorkbook());
+      const renders = injector.get(IRenderManagerService);
+      const refreshRows = (sheetId: string) => {
+        const render = renders.getRenderUnitById(workbook.id);
+        if (!render) return;
+        const skeletons = render.with(SheetSkeletonManagerService);
+        skeletons.makeDirty({ sheetId });
+        const activeSheet = workbook.getActiveSheet();
+        if (activeSheet.getSheetId() !== sheetId) return;
+        skeletons.setCurrent({ sheetId });
+        activeSheet.refreshCanvas();
+      };
+      let filterFrame = 0;
+      const recalculatePersonalFilter = () => {
+        if (filterFrame || !personalFilters.get(workbook.getActiveSheet().getSheetId())) return;
+        filterFrame = window.requestAnimationFrame(() => {
+          filterFrame = 0;
+          const sheetId = workbook.getActiveSheet().getSheetId();
+          if (personalFilters.recalculate(sheetId)) refreshRows(sheetId);
+        });
+      };
       const subscription = univerAPI.addEvent(univerAPI.Event.CommandExecuted, event => {
         if (event.type !== CommandType.MUTATION || event.options?.fromCollab || event.options?.onlyLocal) return;
         const next = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
         if (next === durableState.current) return;
         durableState.current = next;
+        recalculatePersonalFilter();
         callbacks.current.onChange();
       });
+      const activateSheet = univerAPI.addEvent(univerAPI.Event.ActiveSheetChanged, recalculatePersonalFilter);
       dispose = () => {
+        if (filterFrame) window.cancelAnimationFrame(filterFrame);
+        activateSheet.dispose();
         subscription.dispose();
+        personalFilters.dispose();
         univer.dispose();
       };
-      callbacks.current.onReady({ snapshot: () => durableWorkbookSnapshot(workbook.save()) });
+      callbacks.current.onReady({
+        snapshot: () => durableWorkbookSnapshot(workbook.save()),
+        finishCellEdit: () => workbook.isCellEditing() ? workbook.endEditingAsync(true) : Promise.resolve(true),
+        getPersonalFilterContext: () => {
+          const sheet = workbook.getActiveSheet();
+          if (!sheet) return null;
+          const sheetId = sheet.getSheetId();
+          const filter = personalFilters.get(sheetId);
+          return {
+            sheetId,
+            sheetName: sheet.getSheetName(),
+            column: filter?.column ?? sheet.getActiveRange()?.getColumn() ?? 0,
+            columnCount: sheet.getMaxColumns(),
+            filter,
+          };
+        },
+        setPersonalFilter: filter => {
+          const sheetId = filter?.sheetId ?? workbook.getActiveSheet()?.getSheetId();
+          if (!sheetId || !personalFilters.set(sheetId, filter)) return false;
+          refreshRows(sheetId);
+          return true;
+        },
+      });
     } catch (cause) {
       console.error('Workbook editor could not be initialized', cause);
       alive.current = false;

@@ -8,10 +8,10 @@ import { importXlsx, MAX_XLSX_BYTES } from '@/lib/workbook-xlsx';
 export const runtime = 'nodejs';
 export async function GET(request: NextRequest) {
   try {
-    const { actor } = await workbookActor();
+    const { actor, sessionId } = await workbookActor();
     const query = request.nextUrl.searchParams, category = workbookCategory(query.get('category'));
     const page = Math.max(1, Math.min(100000, Number.parseInt(query.get('page') || '1', 10) || 1));
-    return NextResponse.json(successResponse(listWorkbooks(actor, category, query.get('q') || '', page, query.get('deleted') === '1')));
+    return NextResponse.json(successResponse(listWorkbooks(actor, category, query.get('q') || '', page, query.get('deleted') === '1', sessionId)));
   } catch (error) { return workbookFailure(error); }
 }
 export async function POST(request: NextRequest) {

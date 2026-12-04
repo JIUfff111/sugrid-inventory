@@ -9,9 +9,10 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import { useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
 import { getWorkbookPermission, WORKBOOK_CATEGORIES, WORKBOOK_CATEGORY_LABELS, type WorkbookCategory } from '@/lib/workbook-access';
-import type { WorkbookDetail, WorkbookLease, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
-import type { WorkbookEditorHandle } from './WorkbookEditor';
-import WorkbookHeader, { type WorkbookSaveStatus } from './WorkbookHeader';
+import type { WorkbookDetail, WorkbookLease, WorkbookLockStatus, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
+import type { WorkbookEditorHandle, WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './WorkbookEditor';
+import WorkbookHeader, { workbookLockText, type WorkbookSaveStatus } from './WorkbookHeader';
+import WorkbookPersonalFilterDialog from './WorkbookPersonalFilterDialog';
 
 const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
   ssr: false,
@@ -31,6 +32,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 const json = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const fileName = (value: string) => value.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100) || '工作簿';
 const workbookTabHref = (id: string) => `/data?workbook=${encodeURIComponent(id)}`;
+const workbookApi = (id: string) => '/api/workbooks/' + encodeURIComponent(id);
 function releaseLease(id: string | null, token: string | null) {
   if (!id || !token) return;
   void fetch(`/api/workbooks/${encodeURIComponent(id)}/lock`, { ...json('DELETE', { lockToken: token }), keepalive: true }).catch(() => {});
@@ -58,6 +60,8 @@ export default function DataPage() {
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState('');
   const [lease, setLease] = useState<WorkbookLease | null>(null);
+  const [availableVersion, setAvailableVersion] = useState(0);
+  const [releasing, setReleasing] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [editTick, setEditTick] = useState(0);
   const [saveStatus, setSaveStatus] = useState<WorkbookSaveStatus>('saved');
@@ -73,8 +77,11 @@ export default function DataPage() {
   const [confirmAction, setConfirmAction] = useState<{ title: string; message: string; action: () => void; danger?: boolean } | null>(null);
   const [notice, setNotice] = useState<{ message: string; error?: boolean } | null>(null);
   const [compatWarnings, setCompatWarnings] = useState<string[] | null>(null);
+  const [personalFilter, setPersonalFilter] = useState<WorkbookPersonalFilterContext | null>(null);
+  const [personalFilterCount, setPersonalFilterCount] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const editor = useRef<WorkbookEditorHandle | null>(null);
+  const personalFilters = useRef(new Map<string, WorkbookPersonalFilter>());
   const draft = useRef<WorkbookSnapshot | null>(null);
   const leaseRef = useRef<WorkbookLease | null>(null);
   const openedId = useRef<string | null>(null);
@@ -82,6 +89,7 @@ export default function DataPage() {
   const editSequence = useRef(0);
   const savedSequence = useRef(0);
   const saving = useRef(false);
+  const releasingRef = useRef(false);
   const acquiring = useRef(false);
   const alive = useRef(false);
   const fullscreenAttempt = useRef(0);
@@ -180,6 +188,7 @@ export default function DataPage() {
   }, []);
   useEffect(() => {
     if (access.access === 'edit' || !lease) return;
+    if (dirty && editor.current) draft.current = editor.current.snapshot();
     releaseLease(openedId.current, lease.token);
     leaseRef.current = null;
     setLease(null);
@@ -197,6 +206,9 @@ export default function DataPage() {
         .catch(error => {
           if (openedId.current !== id || leaseRef.current?.token !== token) return;
           if (!(error instanceof RequestError) && Date.parse(leaseRef.current.expiresAt) > Date.now() + 20_000) return;
+          if (error instanceof RequestError && ['FORBIDDEN', 'UNAUTHORIZED', 'NOT_FOUND'].includes(error.code)) {
+            window.dispatchEvent(new Event('account-updated'));
+          }
           releaseLease(id, token);
           leaseRef.current = null;
           setLease(null);
@@ -207,8 +219,41 @@ export default function DataPage() {
     return () => window.clearInterval(timer);
   }, [detail?.id, lease?.token]);
 
+  useEffect(() => {
+    if (!active || !detail?.id || lease || opening || access.access === 'none') return;
+    const id = detail.id;
+    const controller = new AbortController();
+    let checking = false;
+    const poll = async () => {
+      if (checking || leaseRef.current || document.visibilityState === 'hidden') return;
+      checking = true;
+      try {
+        const next = await request<WorkbookLockStatus>(workbookApi(id) + '/lock', { signal: controller.signal });
+        if (controller.signal.aborted || openedId.current !== id || leaseRef.current) return;
+        setAvailableVersion(next.version);
+        setDetail(current => current?.id === id ? { ...current, lock: next.lock } : current);
+      } catch (error) {
+        if (!controller.signal.aborted && error instanceof RequestError && ['FORBIDDEN', 'UNAUTHORIZED', 'NOT_FOUND'].includes(error.code)) {
+          window.dispatchEvent(new Event('account-updated'));
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 5_000);
+    window.addEventListener('focus', poll);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener('focus', poll);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [access.access, active, detail?.id, lease, opening]);
+
   const closeDocument = () => {
-    if (saving.current) { setNotice({ message: '正在保存，请稍候', error: true }); return; }
+    if (saving.current || releasingRef.current) { setNotice({ message: '正在处理，请稍候', error: true }); return; }
     exitFullscreen();
     releaseLease(openedId.current, leaseRef.current?.token || null);
     openedId.current = null;
@@ -219,14 +264,18 @@ export default function DataPage() {
     savedSequence.current = 0;
     setLease(null);
     setDetail(null);
+    setAvailableVersion(0);
     setHistory(null);
+    setPersonalFilter(null);
+    personalFilters.current.clear();
+    setPersonalFilterCount(0);
     setDirty(false);
     setSaveStatus('saved');
     setSaveError('');
     setListVersion(current => current + 1);
   };
   const guard = (action: () => void) => {
-    if (saving.current || acquiring.current || opening || busy) { setNotice({ message: '操作正在处理，请稍候', error: true }); return; }
+    if (saving.current || releasingRef.current || acquiring.current || opening || busy) { setNotice({ message: '操作正在处理，请稍候', error: true }); return; }
     if (editSequence.current > savedSequence.current) {
       setConfirmAction({ title: '离开未保存的工作簿？', message: '当前修改尚未保存。可以先取消并重试保存；继续离开会放弃这些修改。', action, danger: true });
     } else action();
@@ -248,10 +297,13 @@ export default function DataPage() {
       leaseRef.current = null;
       editor.current = null;
       draft.current = next.snapshot;
+      personalFilters.current.clear();
+      setPersonalFilterCount(0);
       editSequence.current = 0;
       savedSequence.current = 0;
       versionRef.current = next.version;
       setLease(null);
+      setAvailableVersion(next.version);
       setDirty(false);
       setSaveStatus('saved');
       setSaveError('');
@@ -290,7 +342,7 @@ export default function DataPage() {
     } finally {
       if (alive.current && !signal?.aborted) setOpening(false);
     }
-  }, [setDetail, setDirty, setEditorKey, setHistory, setLease, setNotice, setOpenError, setOpening, setSaveError, setSaveStatus, setToolsVisible]);
+  }, [setAvailableVersion, setDetail, setDirty, setEditorKey, setHistory, setLease, setNotice, setOpenError, setOpening, setPersonalFilterCount, setSaveError, setSaveStatus, setToolsVisible]);
   useEffect(() => {
     if (!standaloneId) return;
     const controller = new AbortController();
@@ -344,11 +396,12 @@ export default function DataPage() {
     } catch (error) {
       if (openedId.current !== id) return;
       const issue = error instanceof RequestError ? error : new RequestError(error instanceof Error ? error.message : '保存失败');
-      if (issue.code === 'WORKBOOK_LOCK_LOST' || issue.code === 'WORKBOOK_VERSION_CONFLICT' || issue.code === 'FORBIDDEN') {
+      if (['WORKBOOK_LOCK_LOST', 'WORKBOOK_VERSION_CONFLICT', 'FORBIDDEN', 'NOT_FOUND', 'UNAUTHORIZED'].includes(issue.code)) {
         releaseLease(id, token);
         leaseRef.current = null;
         setLease(null);
       }
+      if (['FORBIDDEN', 'NOT_FOUND', 'UNAUTHORIZED'].includes(issue.code)) window.dispatchEvent(new Event('account-updated'));
       setSaveStatus('error');
       setSaveError(issue.message);
       setDirty(true);
@@ -371,6 +424,53 @@ export default function DataPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [active, lease, access.access, save]);
 
+  const releaseEditing = async () => {
+    const id = openedId.current;
+    const token = leaseRef.current?.token;
+    if (!id || !token || saving.current || releasingRef.current || busy || opening) return;
+    releasingRef.current = true;
+    try {
+      if (editor.current && !await editor.current.finishCellEdit()) {
+        setNotice({ message: '请先提交当前单元格，再释放编辑权。', error: true });
+        return;
+      }
+      setReleasing(true);
+      await save();
+      if (openedId.current !== id || leaseRef.current?.token !== token || editSequence.current > savedSequence.current) return;
+      await request<{ released: boolean }>(workbookApi(id) + '/lock', json('DELETE', { lockToken: token }));
+      if (openedId.current !== id || leaseRef.current?.token !== token) return;
+      leaseRef.current = null;
+      setLease(null);
+      setDetail(current => current?.id === id ? { ...current, lock: null } : current);
+      setListVersion(current => current + 1);
+      setNotice({ message: '已释放编辑权，本页可继续查看。' });
+    } catch (error) {
+      setNotice({ message: error instanceof Error ? error.message : '释放编辑权失败，请重试。', error: true });
+    } finally {
+      releasingRef.current = false;
+      setReleasing(false);
+    }
+  };
+
+  const refreshVersion = async () => {
+    if (!detail || busy || opening || leaseRef.current || editSequence.current > savedSequence.current) return;
+    const id = detail.id;
+    setBusy(true);
+    try {
+      const updated = await request<WorkbookDetail>(workbookApi(id));
+      if (!alive.current || openedId.current !== id || leaseRef.current || editSequence.current > savedSequence.current) return;
+      if (updated.version !== versionRef.current) {
+        draft.current = updated.snapshot;
+        versionRef.current = updated.version;
+        setEditorKey(current => current + 1);
+      }
+      setAvailableVersion(updated.version);
+      setDetail(updated);
+    } catch (error) {
+      setNotice({ message: error instanceof Error ? error.message : '更新工作簿失败，请重试。', error: true });
+    } finally { setBusy(false); }
+  };
+
   const regainLease = async () => {
     if (!detail || access.access !== 'edit' || acquiring.current || opening || busy) return;
     acquiring.current = true;
@@ -389,9 +489,10 @@ export default function DataPage() {
         if (hasDraft) throw new RequestError('已有新版本。当前修改仍保留，可下载副本后返回列表重新打开。');
         draft.current = latest.snapshot;
         versionRef.current = latest.version;
-        setDetail(latest);
         setEditorKey(current => current + 1);
       }
+      setDetail(latest);
+      setAvailableVersion(latest.version);
       leaseRef.current = acquired;
       setLease(acquired);
       setSaveStatus(hasDraft ? 'dirty' : 'saved');
@@ -404,6 +505,27 @@ export default function DataPage() {
       acquiring.current = false;
       setBusy(false);
     }
+  };
+
+  const openPersonalFilter = () => {
+    const context = editor.current?.getPersonalFilterContext();
+    if (context) setPersonalFilter(context);
+    else setNotice({ message: '表格还在准备，请稍后再试。', error: true });
+  };
+  const applyPersonalFilter = (filter: WorkbookPersonalFilter | null) => {
+    if (!personalFilter || editor.current?.setPersonalFilter(filter) !== true) return false;
+    if (filter) personalFilters.current.set(filter.sheetId, filter);
+    else personalFilters.current.delete(personalFilter.sheetId);
+    setPersonalFilterCount(personalFilters.current.size);
+    return true;
+  };
+  const onEditorReady = (handle: WorkbookEditorHandle | null) => {
+    editor.current = handle;
+    if (!handle || !personalFilters.current.size) return;
+    for (const [sheetId, filter] of personalFilters.current) {
+      if (!handle.setPersonalFilter(filter)) personalFilters.current.delete(sheetId);
+    }
+    setPersonalFilterCount(personalFilters.current.size);
   };
   const submitName = async () => {
     if (!dialog || !name.trim() || busy) return;
@@ -525,13 +647,15 @@ export default function DataPage() {
       <button type="button" className="btn-ghost mt-2 inline-flex items-center gap-2" onClick={() => guard(returnToList)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>
     </div> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-1" aria-label={`${detail.name}工作簿`}>
       <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
-        canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy} toolsVisible={visibleTools} fullscreen={fullscreen}
+        canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy || releasing} toolsVisible={visibleTools} fullscreen={fullscreen}
+        newerVersion={availableVersion > detail.version} onRefreshVersion={() => void refreshVersion()} onReleaseEdit={() => void releaseEditing()}
+        personalFilterCount={personalFilterCount} onPersonalFilter={openPersonalFilter}
         newTabHref={standalone ? undefined : workbookTabHref(detail.id)} onBack={() => guard(returnToList)} onSave={() => void save()} onRequestEdit={() => void regainLease()}
         onToggleTools={() => fullscreen ? setFullscreenToolsVisible(visible => !visible) : setToolsVisible(visible => !visible)} onToggleFullscreen={standalone ? undefined : toggleFullscreen} onHistory={() => void loadHistory()}
         onExport={() => void download(dirty ? 'draft' : 'export')} onOriginal={() => void download('original')} />
       {saveError && <div role="alert" className="shrink-0 rounded-md border border-danger/25 bg-danger/5 px-2.5 py-1.5 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
-      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} toolsVisible={visibleTools}
-        onChange={onChanged} onReady={handle => { editor.current = handle; }} />
+      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={releasing || !lease || access.access !== 'edit'} toolsVisible={visibleTools}
+        onChange={onChanged} onReady={onEditorReady} />
       {history && <BusinessDialog title="历史版本" description="恢复会生成一个新版本，原有版本仍可查看。" onClose={() => setHistory(null)} size="default">
         <div className="space-y-2">{history.map(item => <div key={item.version} className="flex items-center justify-between gap-3 rounded-lg border border-line/70 p-3 text-xs">
           <div><p className="font-medium text-ink-deep">版本 {item.version} · {item.reason === 'restore' ? '恢复' : item.reason === 'import' ? '导入' : item.reason === 'create' ? '创建' : '保存'}</p><p className="mt-1 text-ink-soft">{formatDisplayDateTime(item.createdAt)} · {item.createdByName}</p></div>
@@ -557,7 +681,7 @@ export default function DataPage() {
             <span className="flex items-center gap-2 text-sm font-medium text-ink-deep"><FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />{row.name}</span>
             <span className="mt-1 block pl-6 text-[11px] text-ink-soft">版本 {row.version} · {row.updatedByName} · {formatDisplayDateTime(row.updatedAt)}</span>
           </button>
-          {row.lock && <span className="text-xs text-warn"><LockKeyhole className="mr-1 inline h-3.5 w-3.5" />{row.lock.editorName} 正在编辑</span>}
+          {row.lock && <span className="text-xs text-warn"><LockKeyhole className="mr-1 inline h-3.5 w-3.5" />{workbookLockText(row.lock)}</span>}
           {!recycle && <button type="button" className="btn-ghost text-xs" disabled={opening} onClick={() => guard(() => void openDocument(row.id))}>打开</button>}
           {!recycle && <a href={workbookTabHref(row.id)} target="_blank" rel="noopener noreferrer" className="btn-ghost inline-flex items-center p-2" title="在新标签页打开" aria-label={`在新标签页打开 ${row.name}`}><ExternalLink className="h-3.5 w-3.5" aria-hidden="true" /></a>}
           {!recycle && permission.access === 'edit' && <button type="button" className="btn-ghost text-xs" onClick={() => { setName(row.name); setDialog({ mode: 'rename', row }); }}>重命名</button>}
@@ -573,6 +697,8 @@ export default function DataPage() {
     {dialog && <BusinessDialog title={dialog.mode === 'create' ? '新建工作簿' : '重命名工作簿'} onClose={() => !busy && setDialog(null)} footer={<><button type="button" className="btn-ghost" disabled={busy} onClick={() => setDialog(null)}>取消</button><button type="button" className="btn-primary" disabled={busy || !name.trim()} onClick={() => void submitName()}>{busy ? '处理中…' : '确定'}</button></>}>
       <label className="block text-xs font-medium text-ink-deep">文档名称<input autoFocus className="input mt-2 w-full" maxLength={120} value={name} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void submitName(); }} /></label>
     </BusinessDialog>}
+    {personalFilter && detail && access.access !== 'none' && <WorkbookPersonalFilterDialog context={personalFilter}
+      onApply={applyPersonalFilter} onClose={() => setPersonalFilter(null)} />}
     {compatWarnings && <BusinessDialog title="Excel 兼容提示" description="请核对以下内容。导入文件的原件可在工作簿中下载。" onClose={() => setCompatWarnings(null)}
       footer={<button type="button" className="btn-primary" onClick={() => setCompatWarnings(null)}>我知道了</button>}>
       <ul className="list-disc space-y-2 pl-5 text-sm text-ink-deep">{compatWarnings.map((warning, index) => <li key={`${index}:${warning}`}>{warning}</li>)}</ul>

@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { ArrowLeft, Check, Clock3, Download, Ellipsis, ExternalLink, History, LoaderCircle, LockKeyhole, Maximize2, Minimize2, PanelTopClose, PanelTopOpen, Save } from 'lucide-react';
+import { ArrowLeft, Check, Clock3, Download, Ellipsis, ExternalLink, Funnel, History, LoaderCircle, LockKeyhole, Maximize2, Minimize2, PanelTopClose, PanelTopOpen, Save } from 'lucide-react';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
-import type { WorkbookSummary } from '@/lib/workbook-contract';
+import type { WorkbookLock, WorkbookSummary } from '@/lib/workbook-contract';
 
 export type WorkbookSaveStatus = 'saved' | 'dirty' | 'saving' | 'error';
 
@@ -16,9 +16,15 @@ const statusText: Record<WorkbookSaveStatus, string> = {
 const iconButton = 'inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md text-ink hover:bg-primary/8 hover:text-primary focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45';
 const menuButton = 'flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-ink-deep hover:bg-primary/8 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45';
 
+export function workbookLockText(lock: WorkbookLock): string {
+  if (lock.owner === 'same-session') return '你在另一个标签页持有编辑权';
+  if (lock.owner === 'same-account') return '你的账号在其他窗口或设备持有编辑权';
+  return lock.editorName + ' 持有编辑权';
+}
+
 export default function WorkbookHeader({
-  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible, fullscreen, newTabHref,
-  onBack, onSave, onRequestEdit, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
+  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, personalFilterCount = 0,
+  onBack, onSave, onRequestEdit, onReleaseEdit, onRefreshVersion, onPersonalFilter, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
 }: {
   workbook: WorkbookSummary;
   status: WorkbookSaveStatus;
@@ -30,9 +36,14 @@ export default function WorkbookHeader({
   toolsVisible: boolean;
   fullscreen: boolean;
   newTabHref?: string;
+  newerVersion?: boolean;
+  personalFilterCount?: number;
   onBack(): void;
   onSave(): void;
   onRequestEdit(): void;
+  onReleaseEdit?(): void;
+  onRefreshVersion?(): void;
+  onPersonalFilter?(): void;
   onToggleTools(): void;
   onToggleFullscreen?(): void;
   onHistory(): void;
@@ -56,10 +67,10 @@ export default function WorkbookHeader({
     trigger.current?.focus();
     action();
   };
-  const editorName = workbook.lock?.editorName;
+  const lockText = !editing && workbook.lock ? workbookLockText(workbook.lock) : null;
   const readOnly = !editing && status === 'saved';
   const stateLabel = readOnly ? '只读' : statusText[status];
-  const stateTitle = !editing && editorName ? `只读 · ${editorName} 正在编辑` : stateLabel;
+  const stateTitle = lockText ? stateLabel + ' · ' + lockText : stateLabel;
   const StatusIcon = readOnly ? LockKeyhole : status === 'saving' ? LoaderCircle : status === 'saved' ? Check : Clock3;
   const statusColor = readOnly ? 'text-ink-soft' : status === 'error' ? 'text-danger' : status === 'saved' ? 'text-success' : 'text-warn';
   const toolsLabel = toolsVisible ? '收起表格工具栏' : '展开表格工具栏';
@@ -73,12 +84,16 @@ export default function WorkbookHeader({
       <span role="status" aria-live="polite" title={stateTitle} className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs ${statusColor}`}>
         <StatusIcon className={`h-3.5 w-3.5 ${status === 'saving' ? 'animate-spin' : ''}`} aria-hidden="true" />
         <span className={status === 'saved' && !readOnly ? 'sr-only sm:not-sr-only' : undefined}>{stateLabel}</span>
-        {readOnly && editorName && <span className="hidden max-w-32 truncate lg:inline">· {editorName} 正在编辑</span>}
+        {readOnly && lockText && <span className="sr-only xl:not-sr-only xl:max-w-56 xl:truncate">· {lockText}</span>}
       </span>
       {editing && <button type="button" className={`${iconButton} gap-1 px-1.5 sm:px-2`} disabled={!dirty || status === 'saving'} onClick={onSave} title="保存（Ctrl+S）" aria-label="保存">
         <Save className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">保存</span>
       </button>}
       {canEdit && !editing && <button type="button" className={`${iconButton} px-1.5 text-xs sm:px-2`} disabled={busy} onClick={onRequestEdit}>取得编辑权</button>}
+      {newerVersion && !editing && !dirty && <button type="button" className={iconButton + ' px-1.5 text-xs text-primary sm:px-2'} disabled={busy} onClick={onRefreshVersion}>查看新版</button>}
+      {onPersonalFilter && <button type="button" className={iconButton + (personalFilterCount ? ' bg-primary/8 text-primary' : '') + ' gap-1 px-1.5 sm:px-2'} disabled={busy} aria-label="个人筛选" title={personalFilterCount ? '个人筛选已启用 · 仅自己可见' : '个人筛选 · 仅自己可见'} onClick={onPersonalFilter}>
+        <Funnel className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">个人筛选</span>
+      </button>}
       {newTabHref && <a href={newTabHref} target="_blank" rel="noopener noreferrer" className={`${iconButton} gap-1 px-1.5 no-underline sm:px-2`} title="在新标签页打开" aria-label="在新标签页打开">
         <ExternalLink className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">新标签页</span>
       </a>}
@@ -102,8 +117,9 @@ export default function WorkbookHeader({
           <div className="mb-1 border-b border-line px-2.5 py-2 text-xs leading-5 text-ink-soft">
             <p>版本 {workbook.version} · {formatDisplayDateTime(workbook.updatedAt)}</p>
             <p className="break-words">{workbook.updatedByName}</p>
-            {!editing && editorName && <p className="break-words">{editorName} 正在编辑</p>}
+            {lockText && <p className="break-words">{lockText}</p>}
           </div>
+          {editing && onReleaseEdit && <button type="button" className={menuButton} disabled={busy || status === 'saving'} onClick={() => closeOptions(onReleaseEdit)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />{dirty ? '保存并释放编辑权' : '释放编辑权'}</button>}
           <button type="button" className={menuButton} onClick={() => closeOptions(onHistory)}><History className="h-4 w-4" aria-hidden="true" />历史版本</button>
           {canDownload && <button type="button" className={menuButton} disabled={busy} onClick={() => closeOptions(onExport)}><Download className="h-4 w-4" aria-hidden="true" />{dirty ? '下载当前内容' : '导出 Excel'}</button>}
           {canDownload && workbook.originalFileName && <button type="button" className={menuButton} disabled={busy} onClick={() => closeOptions(onOriginal)}><Download className="h-4 w-4" aria-hidden="true" />下载原文件</button>}

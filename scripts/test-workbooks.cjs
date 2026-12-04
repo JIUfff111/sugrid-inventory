@@ -78,6 +78,7 @@ async function main() {
     // Authentication is checked before content or identifiers can expose data.
     cookie = undefined;
     await call(routes.list, 'GET', '/api/workbooks?category=daily', undefined, 401);
+    await call(routes.lock, 'GET', '/api/workbooks/unknown/lock', undefined, 401, 'unknown');
     cookie = token;
     const created = (await call(routes.list, 'POST', '/api/workbooks', { category: 'after-sales', name: '自由售后登记' }, 201)).data;
     const id = created.id;
@@ -103,11 +104,29 @@ async function main() {
     cookie = token;
     const lease = (await call(routes.lock, 'POST', `/api/workbooks/${id}/lock`, {}, 200, id)).data;
     assert.equal(lease.editorName, 'QA 管理员');
+    const firstStatus = (await call(routes.lock, 'GET', `/api/workbooks/${id}/lock`, undefined, 200, id)).data;
+    assert.deepEqual(firstStatus, {
+      version: 1, lock: { editorName: 'QA 管理员', expiresAt: lease.expiresAt, owner: 'same-session' },
+    });
+    assert.equal((await call(routes.detail, 'GET', `/api/workbooks/${id}`, undefined, 200, id)).data.lock.owner, 'same-session');
+    assert.equal((await call(routes.list, 'GET', '/api/workbooks?category=after-sales', undefined, 200)).data.items[0].lock.owner, 'same-session');
     await call(routes.lock, 'POST', `/api/workbooks/${id}/lock`, {}, 409, id);
     const secondSession = auth.createSession(adminId);
     cookie = secondSession;
-    await call(routes.lock, 'POST', `/api/workbooks/${id}/lock`, {}, 409, id);
+    const sameAccount = (await call(routes.lock, 'GET', `/api/workbooks/${id}/lock`, undefined, 200, id)).data;
+    assert.equal(sameAccount.lock.owner, 'same-account');
+    const occupied = await call(routes.lock, 'POST', `/api/workbooks/${id}/lock`, {}, 409, id);
+    assert.deepEqual(occupied.error.details, sameAccount.lock);
     await call(routes.detail, 'PUT', `/api/workbooks/${id}`, { snapshot: initial, version: 1, lockToken: lease.token }, 409, id);
+    cookie = readerToken;
+    assert.equal((await call(routes.lock, 'GET', `/api/workbooks/${id}/lock`, undefined, 200, id)).data.lock.owner, 'other');
+    auth.assignUserWorkbookPermissions('qa-reader', {
+      'after-sales': { access: 'none', canDownload: false }, daily: { access: 'read', canDownload: false },
+    });
+    await call(routes.lock, 'GET', `/api/workbooks/${id}/lock`, undefined, 404, id);
+    auth.assignUserWorkbookPermissions('qa-reader', {
+      'after-sales': { access: 'read', canDownload: false }, daily: { access: 'none', canDownload: false },
+    });
     cookie = token;
     await call(routes.lock, 'POST', `/api/workbooks/${id}/lock`, { lockToken: lease.token }, 200, id);
     await call(routes.detail, 'PATCH', `/api/workbooks/${id}`, { name: '编辑中不可改名' }, 409, id);
@@ -132,6 +151,7 @@ async function main() {
     await call(routes.detail, 'PUT', `/api/workbooks/${id}`, { snapshot: initial, version: 3, lockToken: lease.token }, 409, id);
     const newLease = (await call(routes.lock, 'POST', `/api/workbooks/${id}/lock`, {}, 200, id)).data;
     await call(routes.lock, 'DELETE', `/api/workbooks/${id}/lock`, { lockToken: newLease.token }, 200, id);
+    assert.deepEqual((await call(routes.lock, 'GET', `/api/workbooks/${id}/lock`, undefined, 200, id)).data, { version: 3, lock: null });
     const renamed = (await call(routes.detail, 'PATCH', `/api/workbooks/${id}`, { name: '重命名成功' }, 200, id)).data;
     assert.equal(renamed.name, '重命名成功');
     await call(routes.detail, 'DELETE', `/api/workbooks/${id}`, undefined, 200, id);

@@ -1,32 +1,41 @@
-/* Session permission resources must never enter a durable workbook snapshot. */
+/* Local editor state must never enter a durable workbook snapshot. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
 const ts = require('typescript');
+const { ICommandService, Univer, UniverInstanceType } = require('@univerjs/core');
+const { FUniver } = require('@univerjs/core/facade');
+const { SetRangeValuesMutation, SheetInterceptorService, UniverSheetsPlugin } = require('@univerjs/sheets');
+const { SHEET_FILTER_SNAPSHOT_ID, UniverSheetsFilterPlugin } = require('@univerjs/sheets-filter');
+require('@univerjs/sheets/facade');
 
 const root = path.resolve(__dirname, '..');
-const filename = path.join(root, 'src/app/data/WorkbookEditor.tsx');
-const code = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
-  fileName: filename,
-}).outputText;
+function load(file, overrides = {}) {
+  const filename = path.join(root, 'src/app/data', file);
+  const code = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    fileName: filename,
+  }).outputText;
+  const target = new Module(filename, module);
+  target.filename = filename;
+  target.paths = Module._nodeModulePaths(path.dirname(filename));
+  const native = target.require.bind(target);
+  target.require = name => name.endsWith('.css') || name.includes('/locales/zh-CN') ? {} : Object.hasOwn(overrides, name) ? overrides[name] : native(name);
+  target._compile(code, filename);
+  return target.exports;
+}
+const personalFilter = load('workbook-personal-filter.ts');
 const preset = () => ({});
-const overrides = {
+const { durableWorkbookSnapshot } = load('WorkbookEditor.tsx', {
   '@univerjs/presets': { CommandType: { MUTATION: 2 }, LocaleType: { ZH_CN: 'zhCN' }, mergeLocales: () => ({}), defaultTheme: {} },
+  '@univerjs/sheets-ui': {},
   '@univerjs/preset-sheets-core': { UniverSheetsCorePreset: preset },
   '@univerjs/preset-sheets-filter': { UniverSheetsFilterPreset: preset },
   '@univerjs/preset-sheets-sort': { UniverSheetsSortPreset: preset },
   '@univerjs/preset-sheets-conditional-formatting': { UniverSheetsConditionalFormattingPreset: preset },
-};
-const target = new Module(filename, module);
-target.filename = filename;
-target.paths = Module._nodeModulePaths(path.dirname(filename));
-const native = target.require.bind(target);
-target.require = name => name.endsWith('.css') ? {} : name.includes('/locales/zh-CN') ? { default: {} }
-  : Object.hasOwn(overrides, name) ? overrides[name] : native(name);
-target._compile(code, filename);
-const { durableWorkbookSnapshot } = target.exports;
+  './workbook-personal-filter': personalFilter,
+});
 
 const source = {
   id: 'workbook',
@@ -40,4 +49,71 @@ assert.notEqual(durable, source);
 assert.deepEqual(durable.resources, [source.resources[1]], 'filter state survives while session permission state is removed');
 assert.equal(source.resources.length, 2, 'live Univer state is not mutated');
 assert.equal(durableWorkbookSnapshot(durable), durable, 'clean snapshots do not receive unnecessary copies');
-console.log('Workbook editor durable snapshot checks passed');
+
+function openFixture(initial) {
+  const univer = new Univer();
+  univer.registerPlugin(UniverSheetsPlugin);
+  univer.registerPlugin(UniverSheetsFilterPlugin);
+  const workbook = univer.createUnit(UniverInstanceType.UNIVER_SHEET, structuredClone(initial));
+  const facade = FUniver.newAPI(univer).getWorkbook(workbook.getUnitId());
+  const injector = univer.__getInjector();
+  const filters = personalFilter.attachPersonalWorkbookFilters(injector.get(SheetInterceptorService), workbook);
+  return { workbook, filters, commands: injector.get(ICommandService), save: () => durableWorkbookSnapshot(facade.save()), dispose() { filters.dispose(); univer.dispose(); } };
+}
+
+const fixture = {
+  id: 'local-view', name: 'Local view', sheetOrder: ['sheet', 'sheet2'],
+  sheets: {
+    sheet: { id: 'sheet', name: 'Shared sheet', rowCount: 10, columnCount: 4, cellData: {
+      0: { 0: { v: 'Status' }, 1: { v: 'Name' } },
+      1: { 0: { v: 'open' }, 1: { v: 'Apple' } },
+      2: { 0: { v: 'open' }, 1: { v: 'Pear' } },
+      3: { 0: { v: 'closed' }, 1: { v: 'Apple' } },
+    } },
+    sheet2: { id: 'sheet2', name: 'Second sheet', rowCount: 10, columnCount: 4, cellData: {
+      0: { 1: { v: 'Name' } }, 1: { 1: { v: 'Pear' } },
+    } },
+  },
+  resources: [{ name: SHEET_FILTER_SNAPSHOT_ID, data: JSON.stringify({ sheet: {
+    ref: { startRow: 0, endRow: 3, startColumn: 0, endColumn: 1 },
+    filterColumns: [{ colId: 0, filters: { filters: ['open'] } }], cachedFilteredOut: [3],
+  } }) }],
+};
+const first = openFixture(fixture);
+const second = openFixture(fixture);
+try {
+  const sheet = first.workbook.getSheetBySheetId('sheet');
+  const other = second.workbook.getSheetBySheetId('sheet');
+  const baseline = first.save();
+  assert.equal(sheet.getRowVisible(3), false, 'the imported shared filter is active');
+  assert.equal(first.filters.set('sheet', { sheetId: 'sheet', column: 1, query: ' ＡＰＰＬＥ ' }), true);
+  assert.equal(sheet.getRowVisible(0), true, 'the heading stays visible');
+  assert.equal(sheet.getRowVisible(1), true, 'matching text stays visible');
+  assert.equal(sheet.getRowVisible(2), false, 'a non-matching row is hidden in the personal view');
+  assert.equal(other.getRowVisible(2), true, 'a second editor session still sees the row');
+  assert.equal(first.workbook.getSheetBySheetId('sheet2').getRowVisible(1), true, 'the filter does not spill into another sheet');
+  assert.equal(sheet.getRowVisible(3), false, 'a local match does not reveal a shared-hidden row');
+  assert.equal(sheet.getRowVisible(4), true, 'unused rows remain available');
+  assert.deepEqual(first.save(), baseline, 'the filter alone leaves the durable snapshot identical');
+
+  assert.equal(first.commands.syncExecuteCommand(SetRangeValuesMutation.id, {
+    unitId: fixture.id, subUnitId: 'sheet', cellValue: { 2: { 1: { v: 'Apple pie' } } },
+  }), true);
+  assert.equal(first.filters.recalculate('sheet'), true);
+  assert.equal(sheet.getRowVisible(2), true, 'saved edits can change the personal filter result');
+  const saved = first.save();
+  assert.equal(saved.sheets.sheet.cellData[2][1].v, 'Apple pie', 'a normal cell edit still saves');
+  assert.deepEqual(saved.resources, baseline.resources, 'saving the edit cannot leak the personal filter conditions');
+  assert.deepEqual(saved.sheets.sheet.rowData, baseline.sheets.sheet.rowData, 'no personal hidden rows enter the snapshot');
+
+  first.filters.set('sheet', { sheetId: 'sheet', column: 1, query: 'pear' });
+  assert.equal(sheet.getRowVisible(1), false);
+  first.filters.set('sheet', null);
+  assert.equal(sheet.getRowVisible(1), true, 'clearing a personal filter restores normal visibility');
+  assert.equal(sheet.getRowVisible(3), false, 'clearing a personal filter keeps the shared filter');
+  assert.deepEqual(first.save(), saved);
+} finally {
+  first.dispose();
+  second.dispose();
+}
+console.log('Workbook editor durable snapshot and isolated personal filter checks passed');

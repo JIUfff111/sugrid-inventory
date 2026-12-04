@@ -40,6 +40,7 @@ const DataPage = load('src/app/data/page.tsx', {
   '@/lib/display-date-time': displayDateTime,
   '@/lib/workbook-access': access,
   './WorkbookHeader': headerModule,
+  './WorkbookPersonalFilterDialog': { __esModule: true, default: noop },
 }).default;
 
 function render(account, search = '') {
@@ -100,6 +101,21 @@ assert.match(readHeader, /只读/);
 assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
 assert.doesNotMatch(readHeader, /aria-label="保存"|取得编辑权|导出 Excel|下载原文件/);
 assert.match(renderHeader({ editing: false }), /取得编辑权/);
+const lockInfo = { editorName: '同名测试用户', expiresAt: '2026-12-04T09:30:00Z' };
+const lockedHeader = owner => renderHeader({
+  editing: false,
+  workbook: { name: 'QA 日常记录', version: 4, updatedAt: '2026-12-04 14:45:00', updatedByName: 'QA', lock: { ...lockInfo, owner } },
+  onPersonalFilter: noop,
+  onReleaseEdit: noop,
+});
+assert.match(lockedHeader('same-session'), /你在另一个标签页持有编辑权/);
+assert.match(lockedHeader('same-account'), /你的账号在其他窗口或设备持有编辑权/);
+assert.match(lockedHeader('other'), /同名测试用户 持有编辑权/);
+assert.match(lockedHeader('other'), /aria-label="个人筛选"/);
+assert.doesNotMatch(lockedHeader('other'), /释放编辑权|正在编辑/);
+assert.match(renderHeader({ onReleaseEdit: noop, dirty: true }), /保存并释放编辑权/);
+assert.match(renderHeader({ editing: false, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
+assert.doesNotMatch(renderHeader({ editing: false, dirty: true, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
 assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);
 assert.doesNotMatch(fullscreenHeader.split('<details')[0], /aria-label="全屏"/);

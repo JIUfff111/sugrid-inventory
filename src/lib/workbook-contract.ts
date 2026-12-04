@@ -6,6 +6,12 @@ export type WorkbookSnapshot = IWorkbookData;
 export type WorkbookLock = {
   editorName: string;
   expiresAt: string;
+  owner: 'same-session' | 'same-account' | 'other';
+};
+
+export type WorkbookLockStatus = {
+  version: number;
+  lock: WorkbookLock | null;
 };
 
 export type WorkbookSummary = {
@@ -35,4 +41,4 @@ export type WorkbookVersion = {
   restoredFromVersion: number | null;
 };
 
-export type WorkbookLease = WorkbookLock & { token: string };
+export type WorkbookLease = Pick<WorkbookLock, 'editorName' | 'expiresAt'> & { token: string };

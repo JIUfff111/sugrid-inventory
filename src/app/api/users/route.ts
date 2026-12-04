@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import db from '@/lib/db';
 import { errorResponse, ErrorCode, generateId, parsePaginationParams, successResponse } from '@/lib/api-helpers';
 import { assignUserWorkbookPermissions, AuthError, authErrorResponse, getUserById, hashPassword, parseUserWorkbookPermissions, publicUser, requireRole, USER_ROLES, UserValidationError, verifyPassword } from '@/lib/auth';
+import { WORKBOOK_CATEGORIES } from '@/lib/workbook-access';
 
 function warehouseIds(body: Record<string, unknown>) {
   const raw = body.warehouseIds ?? body.warehouses ?? (body.warehouseId ? [body.warehouseId] : undefined);
@@ -132,8 +133,8 @@ export async function PATCH(request: NextRequest) {
     const workbookPermissions = parseUserWorkbookPermissions(body.workbookPermissions);
     const workbookPermissionsChanged = role !== 'admin' && workbookPermissions !== undefined &&
       JSON.stringify(workbookPermissions) !== JSON.stringify(existing.workbookPermissions);
-    const permissionsChanged = role !== existing.role || status !== existing.status || assignmentsChanged || inventoryPermissionsChanged || workbookPermissionsChanged;
-    const changed = permissionsChanged || passwordChanged || realName !== existing.realName;
+    const sessionsRevoked = role !== existing.role || status !== existing.status || assignmentsChanged || inventoryPermissionsChanged || passwordChanged;
+    const changed = sessionsRevoked || workbookPermissionsChanged || realName !== existing.realName;
     db.transaction(() => {
       if (existing.role === 'admin' && existing.status === 'active' && (role !== 'admin' || status !== 'active')) {
         const count = db.prepare("SELECT COUNT(*) AS total FROM users WHERE role = 'admin' AND status = 'active'").get() as {total:number};
@@ -142,10 +143,20 @@ export async function PATCH(request: NextRequest) {
       if (changed) db.prepare('UPDATE users SET realName = ?, role = ?, status = ?, canViewInventory = ?, canEditInventory = ?, updatedAt = ? WHERE id = ?').run(realName, role, status, Number(canViewInventory), Number(canEditInventory), now, id);
       if (passwordChanged) db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashPassword(password as string), id);
       if (assignmentsChanged) assign(id, ids, actor.id, now);
-      if (workbookPermissionsChanged) assignUserWorkbookPermissions(id, workbookPermissions);
-      if (permissionsChanged || passwordChanged) db.prepare('UPDATE sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL').run(now, id);
+      if (workbookPermissionsChanged) {
+        // Workbook requests read the current grants on each call, so a grant
+        // change can take effect without closing the user's open workspaces.
+        assignUserWorkbookPermissions(id, workbookPermissions);
+        const deleteLease = db.prepare('DELETE FROM workbook_edit_leases WHERE userId = ? AND workbookId IN (SELECT id FROM workbooks WHERE category = ?)');
+        for (const category of WORKBOOK_CATEGORIES) {
+          if (existing.workbookPermissions[category].access === 'edit' && workbookPermissions[category].access !== 'edit') {
+            deleteLease.run(id, category);
+          }
+        }
+      }
+      if (sessionsRevoked) db.prepare('UPDATE sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL').run(now, id);
     })();
-    return NextResponse.json(successResponse({ user: publicUser(getUserById(id)!), sessionsRevoked: permissionsChanged || passwordChanged, message: passwordChanged ? '密码已重置，原登录会话已退出' : changed ? '用户已更新' : '没有需要更新的内容' }));
+    return NextResponse.json(successResponse({ user: publicUser(getUserById(id)!), sessionsRevoked, message: passwordChanged ? '密码已重置，原登录会话已退出' : changed ? '用户已更新' : '没有需要更新的内容' }));
   } catch (error) { return failure(error); }
 }
 

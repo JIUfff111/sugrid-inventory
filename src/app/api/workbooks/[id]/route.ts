@@ -6,8 +6,8 @@ import { getWorkbook, recycleWorkbook, renameWorkbook, saveWorkbook, workbookNam
 type Context = { params: Promise<{ id: string }> };
 export async function GET(_request: NextRequest, context: Context) {
   try {
-    const { actor } = await workbookActor();
-    return NextResponse.json(successResponse(getWorkbook(actor, (await context.params).id)));
+    const { actor, sessionId } = await workbookActor();
+    return NextResponse.json(successResponse(getWorkbook(actor, (await context.params).id, sessionId)));
   } catch (error) { return workbookFailure(error); }
 }
 export async function PUT(request: NextRequest, context: Context) {

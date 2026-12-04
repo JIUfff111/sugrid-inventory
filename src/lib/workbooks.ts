@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import db from '@/lib/db';
 import { getWorkbookPermission, WORKBOOK_CATEGORIES, type WorkbookCategory } from '@/lib/workbook-access';
 import type { AuthUser } from '@/lib/auth';
-import type { WorkbookDetail, WorkbookLease, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
+import type { WorkbookDetail, WorkbookLease, WorkbookLock, WorkbookLockStatus, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
 
 export const MAX_WORKBOOK_BYTES = 12 * 1024 * 1024;
 export const WORKBOOK_LEASE_MS = 60_000;
@@ -12,6 +12,7 @@ type Row = {
   createdAt: string; updatedAt: string; deletedAt: string | null;
   createdByName: string; updatedByName: string; originalFileName: string | null;
   editorName: string | null; leaseExpiresAt: string | null;
+  leaseUserId: string | null; leaseSessionId: string | null;
 };
 type LeaseRow = { userId: string; sessionId: string; tokenHash: string; expiresAt: string };
 
@@ -30,7 +31,8 @@ const selectSummary = `
   SELECT w.id,w.category,w.name,w.version,w.createdAt,w.updatedAt,w.deletedAt,w.originalFileName,
     COALESCE(c.realName,c.username,'已删除用户') AS createdByName,
     COALESCE(u.realName,u.username,'已删除用户') AS updatedByName,
-    COALESCE(e.realName,e.username) AS editorName, l.expiresAt AS leaseExpiresAt
+    COALESCE(e.realName,e.username) AS editorName, l.expiresAt AS leaseExpiresAt,
+    l.userId AS leaseUserId, l.sessionId AS leaseSessionId
   FROM workbooks w
   LEFT JOIN users c ON c.id=w.createdBy LEFT JOIN users u ON u.id=w.updatedBy
   LEFT JOIN workbook_edit_leases l ON l.workbookId=w.id AND l.expiresAt > ?
@@ -38,12 +40,18 @@ const selectSummary = `
       WHERE s.id=l.sessionId AND s.revokedAt IS NULL AND s.expiresAt > ? AND a.status='active')
   LEFT JOIN users e ON e.id=l.userId`;
 
-function summary(row: Row): WorkbookSummary {
+function summarizeLock(row: Row, actor: Actor, sessionId?: string): WorkbookLock | null {
+  if (!row.leaseUserId || !row.editorName || !row.leaseExpiresAt) return null;
+  const owner = row.leaseUserId !== actor.id ? 'other' : row.leaseSessionId === sessionId ? 'same-session' : 'same-account';
+  return { editorName: row.editorName, expiresAt: row.leaseExpiresAt, owner };
+}
+
+function summary(row: Row, actor: Actor, sessionId?: string): WorkbookSummary {
   return {
     id: row.id, category: row.category, name: row.name, version: row.version,
     createdAt: row.createdAt, updatedAt: row.updatedAt, deletedAt: row.deletedAt,
     createdByName: row.createdByName, updatedByName: row.updatedByName, originalFileName: row.originalFileName,
-    lock: row.editorName && row.leaseExpiresAt ? { editorName: row.editorName, expiresAt: row.leaseExpiresAt } : null,
+    lock: summarizeLock(row, actor, sessionId),
   };
 }
 export function workbookCategory(value: unknown): WorkbookCategory {
@@ -136,19 +144,24 @@ function getRow(actor: Actor, id: string, includeDeleted = false): Row {
   if (row.deletedAt) assertAdmin(actor);
   return row;
 }
-export function getWorkbook(actor: Actor, id: string): WorkbookDetail {
+export function getWorkbookLockStatus(actor: Actor, id: string, sessionId: string): WorkbookLockStatus {
+  const row = getRow(actor, id);
+  return { version: row.version, lock: summarizeLock(row, actor, sessionId) };
+}
+export function getWorkbook(actor: Actor, id: string, sessionId?: string): WorkbookDetail {
   const row = getRow(actor, id);
   const version = db.prepare('SELECT snapshot FROM workbook_versions WHERE workbookId=? AND version=?').get(id, row.version) as { snapshot: string };
-  return { ...summary(row), snapshot: JSON.parse(version.snapshot), permissions: getWorkbookPermission(actor, row.category) };
+  return { ...summary(row, actor, sessionId), snapshot: JSON.parse(version.snapshot), permissions: getWorkbookPermission(actor, row.category) };
 }
-export function listWorkbooks(actor: Actor, category: WorkbookCategory, query: string, page: number, deleted = false) {
+export function listWorkbooks(actor: Actor, category: WorkbookCategory, query: string, page: number, deleted = false, sessionId?: string) {
   assertCategory(actor, category);
   if (deleted) assertAdmin(actor);
   const time = now(), pageSize = 30;
   const where = `w.category=? AND w.deletedAt IS ${deleted ? 'NOT ' : ''}NULL AND instr(lower(w.name),lower(?)) > 0`;
   const total = (db.prepare(`SELECT COUNT(*) AS total FROM workbooks w WHERE ${where}`).get(category, query.slice(0, 120)) as { total: number }).total;
   const items = (db.prepare(`${selectSummary} WHERE ${where} ORDER BY w.updatedAt DESC,w.id LIMIT ? OFFSET ?`)
-    .all(time, time, category, query.slice(0, 120), pageSize, (page - 1) * pageSize) as Row[]).map(summary);
+    .all(time, time, category, query.slice(0, 120), pageSize, (page - 1) * pageSize) as Row[])
+    .map(row => summary(row, actor, sessionId));
   return { items, total, page, pageSize };
 }
 function addVersion(id: string, version: number, snapshot: WorkbookSnapshot, actor: Actor, reason: WorkbookVersion['reason'], restoredFrom: number | null = null) {
@@ -195,7 +208,7 @@ export function acquireWorkbookLease(actor: Actor, id: string, sessionId: string
       db.prepare('UPDATE workbook_edit_leases SET expiresAt=? WHERE workbookId=?').run(expiresAt, id);
       return { token: token as string, editorName: actor.realName || actor.username, expiresAt };
     }
-    if (lease) fail('WORKBOOK_LOCKED', '已有其他页面正在编辑，可先只读查看', 409, summary(row).lock);
+    if (lease) fail('WORKBOOK_LOCKED', '已有页面持有编辑权，可先只读查看', 409, summarizeLock(row, actor, sessionId));
     const next = randomBytes(32).toString('base64url');
     db.prepare(`INSERT INTO workbook_edit_leases (workbookId,userId,sessionId,tokenHash,expiresAt) VALUES (?,?,?,?,?)
       ON CONFLICT(workbookId) DO UPDATE SET userId=excluded.userId,sessionId=excluded.sessionId,tokenHash=excluded.tokenHash,expiresAt=excluded.expiresAt`)
@@ -220,7 +233,7 @@ export function saveWorkbook(actor: Actor, id: string, sessionId: string, body: 
     addVersion(id, nextVersion, snapshot, actor, 'save');
     db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=? AND version=?').run(nextVersion, actor.id, now(), id, version);
   })();
-  return getWorkbook(actor, id);
+  return getWorkbook(actor, id, sessionId);
 }
 export function renameWorkbook(actor: Actor, id: string, name: string) {
   db.transaction(() => {
@@ -270,7 +283,7 @@ export function restoreWorkbookVersion(actor: Actor, id: string, sessionId: stri
     addVersion(id, expected + 1, JSON.parse(version!.snapshot), actor, 'restore', target);
     db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=?').run(expected + 1, actor.id, now(), id);
   })();
-  return getWorkbook(actor, id);
+  return getWorkbook(actor, id, sessionId);
 }
 export function downloadWorkbook(actor: Actor, id: string) {
   const detail = getWorkbook(actor, id);
