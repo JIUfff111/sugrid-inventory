@@ -22,6 +22,7 @@ export interface WorkbookEditorHandle {
 interface Props {
   initial: IWorkbookData;
   readonly: boolean;
+  toolsVisible: boolean;
   onChange(): void;
   onReady(editor: WorkbookEditorHandle | null): void;
 }
@@ -35,11 +36,12 @@ export function durableWorkbookSnapshot(snapshot: IWorkbookData): IWorkbookData 
   return { ...snapshot, resources: snapshot.resources.filter(resource => resource.name !== localPermissionResource) };
 }
 
-export default function WorkbookEditor({ initial, readonly, onChange, onReady }: Props) {
+export default function WorkbookEditor({ initial, readonly, toolsVisible, onChange, onReady }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const initialData = useRef(initial);
   const workbookRef = useRef<ReturnType<ReturnType<typeof createUniver>['univerAPI']['createWorkbook']> | null>(null);
   const callbacks = useRef({ onChange, onReady });
+  const setToolsVisibility = useRef<((visible: boolean) => void) | null>(null);
   const modeQueue = useRef<Promise<void>>(Promise.resolve());
   const modeVersion = useRef(0);
   const alive = useRef(false);
@@ -68,6 +70,10 @@ export default function WorkbookEditor({ initial, readonly, onChange, onReady }:
         ],
       });
       dispose = () => univer.dispose();
+      setToolsVisibility.current = visible => {
+        const parts = univerAPI.Enum.BuiltInUIPart;
+        univerAPI.setUIVisible(parts.TOOLBAR, visible).setUIVisible(parts.HEADER, visible);
+      };
       const workbook = univerAPI.createWorkbook(durableWorkbookSnapshot(structuredClone(initialData.current)));
       workbookRef.current = workbook;
       alive.current = true;
@@ -96,9 +102,14 @@ export default function WorkbookEditor({ initial, readonly, onChange, onReady }:
       modeVersion.current += 1;
       callbacks.current.onReady(null);
       workbookRef.current = null;
+      setToolsVisibility.current = null;
       dispose?.();
     };
   }, []);
+
+  useEffect(() => {
+    setToolsVisibility.current?.(toolsVisible);
+  }, [toolsVisible]);
 
   useEffect(() => {
     const workbook = workbookRef.current;
@@ -121,7 +132,7 @@ export default function WorkbookEditor({ initial, readonly, onChange, onReady }:
   }, [readonly]);
 
   return (
-    <div className="relative min-h-[320px] flex-1 overflow-hidden rounded-xl border border-line bg-white">
+    <div className="relative min-h-0 flex-1 overflow-hidden rounded-md border border-line bg-white">
       {error && <div role="alert" className="absolute inset-0 z-10 grid place-content-center bg-white p-6 text-sm text-danger">表格编辑器无法载入，请返回列表后重新打开。</div>}
       {switchingMode && !error && <div role="status" className="absolute inset-0 z-10 grid place-content-center bg-white/75 p-6 text-sm text-ink-soft">正在设置表格权限…</div>}
       <div ref={container} data-readonly={readonly} className="absolute inset-0" aria-label={readonly ? '只读工作表' : '工作表编辑器'} />

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { ArrowLeft, Clock3, Download, FileSpreadsheet, History, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Save, Search, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from 'lucide-react';
 import BusinessDialog from '@/components/BusinessDialog';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
@@ -10,10 +10,11 @@ import { formatDisplayDateTime } from '@/lib/display-date-time';
 import { getWorkbookPermission, WORKBOOK_CATEGORIES, WORKBOOK_CATEGORY_LABELS, type WorkbookCategory } from '@/lib/workbook-access';
 import type { WorkbookDetail, WorkbookLease, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
 import type { WorkbookEditorHandle } from './WorkbookEditor';
+import WorkbookHeader, { type WorkbookSaveStatus } from './WorkbookHeader';
 
 const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
   ssr: false,
-  loading: () => <div className="grid min-h-[320px] flex-1 place-items-center text-sm text-ink-soft"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />正在打开表格…</div>,
+  loading: () => <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-ink-soft"><LoaderCircle className="h-4 w-4 animate-spin" />正在打开表格…</div>,
 });
 
 type ApiResult<T> = { success: boolean; data?: T; error?: { code: string; message: string; details?: unknown } };
@@ -53,9 +54,10 @@ export default function DataPage() {
   const [lease, setLease] = useState<WorkbookLease | null>(null);
   const [dirty, setDirty] = useState(false);
   const [editTick, setEditTick] = useState(0);
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'dirty' | 'saving' | 'error'>('saved');
+  const [saveStatus, setSaveStatus] = useState<WorkbookSaveStatus>('saved');
   const [saveError, setSaveError] = useState('');
   const [editorKey, setEditorKey] = useState(0);
+  const [toolsVisible, setToolsVisible] = useState(true);
   const [history, setHistory] = useState<WorkbookVersion[] | null>(null);
   const [dialog, setDialog] = useState<{ mode: 'create' | 'rename'; row?: WorkbookSummary } | null>(null);
   const [name, setName] = useState('');
@@ -181,6 +183,7 @@ export default function DataPage() {
       setDirty(false);
       setSaveStatus('saved');
       setSaveError('');
+      setToolsVisible(true);
       setEditorKey(current => current + 1);
       setDetail(next);
       if (next.permissions.access === 'edit') {
@@ -409,40 +412,34 @@ export default function DataPage() {
   };
 
   if (!allowed.length) return <div className="glass mx-auto max-w-xl p-8 text-center text-sm text-ink-soft">当前账号没有数据工作簿权限，请联系管理员授权。</div>;
-  return <div className="mx-auto flex h-full min-h-[520px] max-w-[1800px] flex-col gap-4">
-    <header className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-      <div><h1 className="text-xl font-semibold text-ink-deep">数据</h1><p className="mt-1 text-xs text-ink-soft">按分类管理独立工作簿，可像表格一样录入和整理信息。</p></div>
-      {detail && <button type="button" className="btn-ghost inline-flex items-center gap-2" onClick={() => guard(closeDocument)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>}
-    </header>
-    <nav aria-label="数据分类" className="flex shrink-0 gap-1 border-b border-line/70">
-      {allowed.map(item => <button key={item} type="button" role="tab" aria-selected={category === item} onClick={() => switchCategory(item)}
-        className={`border-b-2 px-4 py-2.5 text-sm font-medium ${category === item ? 'border-primary text-primary' : 'border-transparent text-ink-soft hover:text-ink-deep'}`}>{WORKBOOK_CATEGORY_LABELS[item]}</button>)}
-    </nav>
-    {detail && access.access === 'none' ? <p role="alert" className="glass p-5 text-sm text-ink-soft">当前账号已无法访问此工作簿，请返回文档列表。</p> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-3" aria-label={`${detail.name}工作簿`}>
-      <div className="glass flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 p-3">
-        <div className="min-w-40 flex-1"><h2 className="truncate text-base font-semibold text-ink-deep" title={detail.name}>{detail.name}</h2>
-          <p className="mt-0.5 text-[11px] text-ink-soft">版本 {detail.version} · {formatDisplayDateTime(detail.updatedAt)} · {detail.updatedByName}</p></div>
-        <span role="status" aria-live="polite" className={`inline-flex items-center gap-1.5 text-xs ${saveStatus === 'error' ? 'text-danger' : saveStatus === 'saved' ? 'text-success' : 'text-warn'}`}>
-          {saveStatus === 'saving' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : saveStatus === 'saved' ? <Save className="h-3.5 w-3.5" /> : <Clock3 className="h-3.5 w-3.5" />}
-          {saveStatus === 'error' ? '保存失败' : saveStatus === 'saving' ? '正在保存' : saveStatus === 'dirty' ? '有未保存修改' : '已保存'}
-        </span>
-        {lease ? <span className="text-xs text-success">编辑中</span> : <span className="inline-flex items-center gap-1 text-xs text-ink-soft"><LockKeyhole className="h-3.5 w-3.5" />只读{detail.lock?.editorName ? ` · ${detail.lock.editorName} 正在编辑` : ''}</span>}
-        {access.access === 'edit' && !lease && <button type="button" className="btn-ghost text-xs" disabled={opening || busy} onClick={() => void regainLease()}>取得编辑权</button>}
-        {lease && <button type="button" className="btn-primary inline-flex items-center gap-1.5 text-xs" disabled={!dirty || saveStatus === 'saving'} onClick={() => void save()}><Save className="h-3.5 w-3.5" />保存</button>}
-        <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" onClick={() => void loadHistory()}><History className="h-3.5 w-3.5" />历史版本</button>
-        {access.canDownload && <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => void download(dirty ? 'draft' : 'export')}><Download className="h-3.5 w-3.5" />{dirty ? '下载当前内容' : '导出 Excel'}</button>}
-        {access.canDownload && detail.originalFileName && <button type="button" className="btn-ghost text-xs" disabled={busy} onClick={() => void download('original')}>下载原文件</button>}
-      </div>
-      {saveError && <div role="alert" className="shrink-0 rounded-xl border border-danger/25 bg-danger/5 p-3 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
-      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} onChange={onChanged} onReady={handle => { editor.current = handle; }} />
+  return <div className={detail ? 'flex h-full min-h-0 flex-col' : 'mx-auto flex h-full min-h-[420px] max-w-[1800px] flex-col gap-3 px-2 py-3 sm:px-4 sm:py-4 lg:px-6 lg:py-5'}>
+    {!detail && <>
+      <h1 className="shrink-0 text-xl font-semibold text-ink-deep">数据</h1>
+      <nav aria-label="数据分类" className="flex shrink-0 gap-1 border-b border-line/70">
+        {allowed.map(item => <button key={item} type="button" role="tab" aria-selected={category === item} onClick={() => switchCategory(item)}
+          className={`border-b-2 px-4 py-2.5 text-sm font-medium ${category === item ? 'border-primary text-primary' : 'border-transparent text-ink-soft hover:text-ink-deep'}`}>{WORKBOOK_CATEGORY_LABELS[item]}</button>)}
+      </nav>
+    </>}
+    {detail && access.access === 'none' ? <div className="glass p-5">
+      <p role="alert" className="text-sm text-ink-soft">当前账号已无法访问此工作簿。</p>
+      <button type="button" className="btn-ghost mt-2 inline-flex items-center gap-2" onClick={() => guard(closeDocument)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>
+    </div> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-1" aria-label={`${detail.name}工作簿`}>
+      <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
+        canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy} toolsVisible={toolsVisible}
+        onBack={() => guard(closeDocument)} onSave={() => void save()} onRequestEdit={() => void regainLease()}
+        onToggleTools={() => setToolsVisible(visible => !visible)} onHistory={() => void loadHistory()}
+        onExport={() => void download(dirty ? 'draft' : 'export')} onOriginal={() => void download('original')} />
+      {saveError && <div role="alert" className="shrink-0 rounded-md border border-danger/25 bg-danger/5 px-2.5 py-1.5 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
+      <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} toolsVisible={toolsVisible}
+        onChange={onChanged} onReady={handle => { editor.current = handle; }} />
       {history && <BusinessDialog title="历史版本" description="恢复会生成一个新版本，原有版本仍可查看。" onClose={() => setHistory(null)} size="default">
         <div className="space-y-2">{history.map(item => <div key={item.version} className="flex items-center justify-between gap-3 rounded-lg border border-line/70 p-3 text-xs">
           <div><p className="font-medium text-ink-deep">版本 {item.version} · {item.reason === 'restore' ? '恢复' : item.reason === 'import' ? '导入' : item.reason === 'create' ? '创建' : '保存'}</p><p className="mt-1 text-ink-soft">{formatDisplayDateTime(item.createdAt)} · {item.createdByName}</p></div>
           {user?.role === 'admin' && lease && item.version !== detail.version && <button type="button" className="btn-ghost" disabled={busy || dirty} onClick={() => setConfirmAction({ title: `恢复版本 ${item.version}？`, message: '恢复后会生成新版本。请先保存当前修改。', action: () => void restoreVersion(item.version) })}>恢复</button>}
         </div>)}{!history.length && <p className="py-5 text-center text-ink-soft">暂无历史版本</p>}{dirty && <p className="text-warn">请先保存当前修改，再恢复历史版本。</p>}</div>
       </BusinessDialog>}
-    </section> : <section className="glass min-h-0 flex-1 overflow-hidden">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line/70 p-4">
+    </section> : <section className="glass flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line/70 p-4">
         <div className="relative min-w-48 flex-1"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-soft" />
           <input value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} aria-label="搜索工作簿名称" placeholder="搜索工作簿名称" className="input w-full pl-9" /></div>
         {user?.role === 'admin' && <button type="button" className={`btn-ghost text-xs ${recycle ? 'text-primary' : ''}`} onClick={() => { setRecycle(current => !current); setPage(1); }}>{recycle ? '返回工作簿' : '回收站'}</button>}
@@ -451,7 +448,7 @@ export default function DataPage() {
           <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => fileInput.current?.click()}><Upload className="h-4 w-4" />导入 Excel</button>
           <input ref={fileInput} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" aria-label="选择 Excel 工作簿" onChange={event => void importFile(event.target.files?.[0])} /></>}
       </div>
-      <div className="h-[calc(100%-73px)] overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {listError && <p role="alert" className="m-4 rounded-lg bg-danger/5 p-3 text-sm text-danger">{listError}</p>}
         {listLoading && <p className="p-8 text-center text-sm text-ink-soft">正在加载工作簿…</p>}
         {!listLoading && !list.items.length && !listError && <div className="grid min-h-60 place-content-center gap-2 text-center text-sm text-ink-soft"><FileSpreadsheet className="mx-auto h-8 w-8 text-primary/50" />{recycle ? '回收站为空' : query ? '没有找到匹配的工作簿' : permission.access === 'edit' ? '还没有工作簿，可新建或导入 Excel 文件' : '暂无工作簿'}</div>}

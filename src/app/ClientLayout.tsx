@@ -47,7 +47,8 @@ function WorkspaceSlot({ tab, active, user, onDirtyChange }: { tab: Tab; active:
   if (!route) return null;
   const Component = route.Component;
   const section = (
-    <section data-workspace-id={tab.id} data-workspace-active={active} hidden={tab.id === 'data' && !active} className="h-full overflow-y-auto overscroll-contain px-3 py-4 sm:px-6 lg:px-8 lg:py-6" aria-label={tab.label}>
+    <section data-workspace-id={tab.id} data-workspace-active={active} hidden={tab.id === 'data' && !active}
+      className={`h-full overflow-y-auto overscroll-contain ${tab.id === 'data' ? 'p-1 sm:p-1.5' : 'px-3 py-4 sm:px-6 lg:px-8 lg:py-6'}`} aria-label={tab.label}>
       <Component />
     </section>
   );

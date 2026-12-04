@@ -25,6 +25,8 @@ function load(relative, overrides) {
 const access = load('src/lib/workbook-access.ts', {});
 let user;
 const noop = () => null;
+const displayDateTime = { formatDisplayDateTime: value => value };
+const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
 const DataPage = load('src/app/data/page.tsx', {
   'next/dynamic': { __esModule: true, default: () => noop },
   '@/components/BusinessDialog': { __esModule: true, default: noop },
@@ -33,8 +35,9 @@ const DataPage = load('src/app/data/page.tsx', {
     useWorkspace: () => ({ user, searchParams: new URLSearchParams() }),
     useWorkspaceDirty: () => {},
   },
-  '@/lib/display-date-time': { formatDisplayDateTime: value => value },
+  '@/lib/display-date-time': displayDateTime,
   '@/lib/workbook-access': access,
+  './WorkbookHeader': headerModule,
 }).default;
 
 function render(account) {
@@ -61,7 +64,33 @@ assert.match(editor, /每日工单|新建文档|导入 Excel/);
 assert.doesNotMatch(editor, /售后工单|回收站/);
 assert.match(render({ role: 'viewer' }), /没有数据工作簿权限/);
 
+function renderHeader(overrides) {
+  return renderToStaticMarkup(React.createElement(headerModule.default, {
+    workbook: { name: 'QA 日常记录', version: 4, updatedAt: '2026-12-04 14:45:00', updatedByName: 'QA', originalFileName: 'QA.xlsx' },
+    status: 'saved', dirty: false, editing: true, canEdit: true, canDownload: true, busy: false, toolsVisible: true,
+    onBack: noop, onSave: noop, onRequestEdit: noop, onToggleTools: noop, onHistory: noop, onExport: noop, onOriginal: noop,
+    ...overrides,
+  }));
+}
+const openHeader = renderHeader({ dirty: true, status: 'dirty' });
+const beforeOptions = openHeader.split('<details')[0];
+assert.match(beforeOptions, /返回文档列表/);
+assert.match(beforeOptions, /QA 日常记录/);
+assert.match(beforeOptions, /未保存/);
+assert.match(beforeOptions, /aria-label="保存"/);
+assert.match(beforeOptions, /aria-label="收起表格工具栏"/);
+assert.doesNotMatch(beforeOptions, /版本 4|历史版本|下载原文件/);
+assert.match(openHeader, /<details [^>]*><summary [^>]*aria-label="更多工作簿操作"/);
+assert.match(openHeader, /历史版本/);
+assert.match(openHeader, /下载当前内容/);
+assert.match(openHeader, /下载原文件/);
+const readHeader = renderHeader({ editing: false, canEdit: false, canDownload: false, toolsVisible: false });
+assert.match(readHeader, /只读/);
+assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
+assert.doesNotMatch(readHeader, /aria-label="保存"|取得编辑权|导出 Excel|下载原文件/);
+assert.match(renderHeader({ editing: false }), /取得编辑权/);
+
 const afterSalesPage = fs.readFileSync(path.join(root, 'src/app/after-sales/page.tsx'), 'utf8');
 assert.doesNotMatch(afterSalesPage, /流程教程|AfterSalesTutorial|after-sales-tutorial-preference/,
   'after-sales page must not show the retired tutorial entry points');
-console.log('Data page grants, category tabs and retired tutorial checks passed');
+console.log('Data page grants, compact workbook toolbar, and retired tutorial checks passed');
