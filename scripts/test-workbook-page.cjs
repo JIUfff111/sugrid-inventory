@@ -24,15 +24,17 @@ function load(relative, overrides) {
 }
 const access = load('src/lib/workbook-access.ts', {});
 let user;
+let workspaceSearch;
 const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
 const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
 const DataPage = load('src/app/data/page.tsx', {
   'next/dynamic': { __esModule: true, default: () => noop },
+  'next/navigation': { useRouter: () => ({ push: noop, replace: noop }) },
   '@/components/BusinessDialog': { __esModule: true, default: noop },
   '@/components/ConfirmDialog': { __esModule: true, default: noop },
   '@/components/WorkspaceContext': {
-    useWorkspace: () => ({ user, searchParams: new URLSearchParams() }),
+    useWorkspace: () => ({ user, active: true, searchParams: workspaceSearch }),
     useWorkspaceDirty: () => {},
   },
   '@/lib/display-date-time': displayDateTime,
@@ -40,8 +42,9 @@ const DataPage = load('src/app/data/page.tsx', {
   './WorkbookHeader': headerModule,
 }).default;
 
-function render(account) {
+function render(account, search = '') {
   user = { id: account.role, username: account.role, realName: null, ...account };
+  workspaceSearch = new URLSearchParams(search);
   return renderToStaticMarkup(React.createElement(DataPage));
 }
 const admin = render({ role: 'admin' });
@@ -63,6 +66,13 @@ const editor = render({ role: 'viewer', workbookPermissions: {
 assert.match(editor, /每日工单|新建文档|导入 Excel/);
 assert.doesNotMatch(editor, /售后工单|回收站/);
 assert.match(render({ role: 'viewer' }), /没有数据工作簿权限/);
+
+const openingInNewTab = render({ role: 'admin' }, 'workbook=qa-workbook-1');
+assert.match(openingInNewTab, /正在打开表格…/);
+assert.doesNotMatch(openingInNewTab, /数据分类|新建文档|导入 Excel|回收站/);
+const missingWorkbook = render({ role: 'admin' }, 'workbook=');
+assert.match(missingWorkbook, /返回文档列表/);
+assert.doesNotMatch(missingWorkbook, /正在打开表格…|新建文档/);
 
 function renderHeader(overrides) {
   return renderToStaticMarkup(React.createElement(headerModule.default, {
@@ -94,6 +104,19 @@ const fullscreenHeader = renderHeader({ fullscreen: true });
 assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);
 assert.doesNotMatch(fullscreenHeader.split('<details')[0], /aria-label="全屏"/);
 
+const occupiedHeader = renderHeader({ newTabHref: '/data?workbook=qa-workbook-1' });
+const newTabLink = occupiedHeader.match(/<a\b[^>]*aria-label="在新标签页打开"[^>]*>/)?.[0];
+assert.ok(newTabLink, 'The workbook header needs a directly accessible new-tab link');
+assert.match(newTabLink, /href="\/data\?workbook=qa-workbook-1"/);
+assert.match(newTabLink, /target="_blank"/);
+assert.match(newTabLink, /rel="[^"]*\bnoopener\b[^"]*"/);
+assert.match(newTabLink, /rel="[^"]*\bnoreferrer\b[^"]*"/);
+const detachedHeader = renderHeader({ onToggleFullscreen: undefined });
+assert.doesNotMatch(detachedHeader, /在新标签页打开|aria-label="(?:退出)?全屏"/);
+assert.match(detachedHeader, /QA 日常记录/);
+assert.match(detachedHeader, /aria-label="保存"/);
+assert.match(detachedHeader, /aria-label="收起表格工具栏"/);
+
 const dataPageSource = fs.readFileSync(path.join(root, 'src/app/data/page.tsx'), 'utf8');
 const layoutSource = fs.readFileSync(path.join(root, 'src/app/ClientLayout.tsx'), 'utf8');
 assert.match(dataPageSource, /onToggleFullscreen=\{/);
@@ -104,4 +127,4 @@ assert.match(layoutSource, /fullscreen/i, 'workspace layout must respond to full
 const afterSalesPage = fs.readFileSync(path.join(root, 'src/app/after-sales/page.tsx'), 'utf8');
 assert.doesNotMatch(afterSalesPage, /流程教程|AfterSalesTutorial|after-sales-tutorial-preference/,
   'after-sales page must not show the retired tutorial entry points');
-console.log('Data page grants, compact and fullscreen workbook toolbar, and retired tutorial checks passed');
+console.log('Data page grants, new-tab workbook views, workbook toolbar, and retired tutorial checks passed');

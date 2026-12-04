@@ -58,6 +58,24 @@ function WorkspaceSlot({ tab, active, user, onDirtyChange }: { tab: Tab; active:
   </WorkspaceProvider>;
 }
 
+function useWarnBeforeUnload(dirty: boolean) {
+  useEffect(() => {
+    if (!dirty) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [dirty]);
+}
+
+function StandaloneWorkbookHost({ user, href }: { user: SessionUser; href: string }) {
+  const [dirty, setDirty] = useState(false);
+  useWarnBeforeUnload(dirty);
+  const onDirtyChange = useCallback((_id: string, _source: string, next: boolean) => setDirty(next), []);
+  return <main data-workbook-standalone className="h-dvh overflow-hidden bg-white">
+    <WorkspaceSlot tab={{ id: 'data', label: '数据', href }} active user={user} onDirtyChange={onDirtyChange} />
+  </main>;
+}
+
 function WorkspaceHost({ user, pathname, href, testMode, children }: { user: SessionUser; pathname: string; href: string; testMode: boolean; children: ReactNode }) {
   const router = useRouter();
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -78,6 +96,7 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
     return { ...current, [id]: { ...current[id], [source]: dirty } };
   }), []);
   const dirtyIds = useMemo(() => new Set(Object.entries(dirtyTabs).filter(([, entries]) => Object.values(entries).some(Boolean)).map(([id]) => id)), [dirtyTabs]);
+  useWarnBeforeUnload(dirtyIds.size > 0);
 
   useEffect(() => {
     if (restoredStorage.current === storageKey) return;
@@ -115,12 +134,6 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   useEffect(() => {
     if (hydrated) { try { sessionStorage.setItem(storageKey, JSON.stringify(tabs)); } catch {} }
   }, [hydrated, storageKey, tabs]);
-  useEffect(() => {
-    if (!dirtyIds.size) return;
-    const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
-    window.addEventListener('beforeunload', beforeUnload);
-    return () => window.removeEventListener('beforeunload', beforeUnload);
-  }, [dirtyIds]);
   useEffect(() => {
     setTabs(current => current.filter(tab => canVisit(user.role, new URL(tab.href, 'http://workspace.local').pathname, user.canViewInventory ?? true, hasWorkbookAccess)));
   }, [user.role, user.canViewInventory, hasWorkbookAccess]);
@@ -228,7 +241,13 @@ function AuthenticatedLayout({ children }: { children: ReactNode }) {
   if (!user) return <div className="flex min-h-screen flex-col items-center justify-center gap-4 px-6 text-center text-ink-soft"><WifiOff className="h-8 w-8 text-primary" /><p>{authError || '正在连接登录服务…'}</p><button type="button" onClick={() => { setChecking(true); setRetryKey(key => key + 1); }} className="btn-primary inline-flex items-center gap-2"><RefreshCw className="h-4 w-4" />重新验证</button></div>;
   if (!canVisit(user.role, pathname, user.canViewInventory ?? true, canAccessWorkbooks(user)) || aliases[pathname]) return <Loading />;
   const permissionKey = workspaceIdentityKey(user, testMode);
-  return <>{authError && <div role="alert" className="fixed bottom-4 left-1/2 z-[9999] flex w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-warn/25 bg-white/95 p-4 text-xs shadow-lg"><WifiOff className="h-4 w-4 shrink-0 text-warn" /><span className="flex-1">{authError}</span><button type="button" onClick={() => setRetryKey(key => key + 1)} className="shrink-0 text-primary">重试</button></div>}<WorkspaceHost key={permissionKey} user={user} pathname={pathname} href={href} testMode={testMode}>{children}</WorkspaceHost></>;
+  const standaloneWorkbookId = pathname === '/data' ? searchParams.get('workbook') : null;
+  return <>
+    {authError && <div role="alert" className="fixed bottom-4 left-1/2 z-[9999] flex w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-warn/25 bg-white/95 p-4 text-xs shadow-lg"><WifiOff className="h-4 w-4 shrink-0 text-warn" /><span className="flex-1">{authError}</span><button type="button" onClick={() => setRetryKey(key => key + 1)} className="shrink-0 text-primary">重试</button></div>}
+    {standaloneWorkbookId !== null
+      ? <StandaloneWorkbookHost key={JSON.stringify([permissionKey, standaloneWorkbookId])} user={user} href={href} />
+      : <WorkspaceHost key={permissionKey} user={user} pathname={pathname} href={href} testMode={testMode}>{children}</WorkspaceHost>}
+  </>;
 }
 
 export default function ClientLayout({ children }: { children: ReactNode }) {

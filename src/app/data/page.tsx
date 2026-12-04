@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { ArrowLeft, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { ArrowLeft, ExternalLink, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from 'lucide-react';
 import BusinessDialog from '@/components/BusinessDialog';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
@@ -29,13 +30,17 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 const json = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const fileName = (value: string) => value.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100) || '工作簿';
+const workbookTabHref = (id: string) => `/data?workbook=${encodeURIComponent(id)}`;
 function releaseLease(id: string | null, token: string | null) {
   if (!id || !token) return;
   void fetch(`/api/workbooks/${encodeURIComponent(id)}/lock`, { ...json('DELETE', { lockToken: token }), keepalive: true }).catch(() => {});
 }
 
 export default function DataPage() {
+  const router = useRouter();
   const { user, searchParams, active } = useWorkspace();
+  const standaloneId = searchParams.get('workbook');
+  const standalone = standaloneId !== null;
   const allowed = WORKBOOK_CATEGORIES.filter(item => user && getWorkbookPermission(user, item).access !== 'none');
   const initial = searchParams.get('category');
   const [category, setCategory] = useState<WorkbookCategory>(allowed.includes(initial as WorkbookCategory) ? initial as WorkbookCategory : allowed[0] || 'after-sales');
@@ -51,6 +56,7 @@ export default function DataPage() {
   const [detail, setDetail] = useState<WorkbookDetail | null>(null);
   const access = user && detail ? getWorkbookPermission(user, detail.category) : permission;
   const [opening, setOpening] = useState(false);
+  const [openError, setOpenError] = useState('');
   const [lease, setLease] = useState<WorkbookLease | null>(null);
   const [dirty, setDirty] = useState(false);
   const [editTick, setEditTick] = useState(0);
@@ -145,7 +151,7 @@ export default function DataPage() {
     if (!allowed.includes(category)) setCategory(allowed[0] || 'after-sales');
   }, [allowed.join('|'), category]);
   useEffect(() => {
-    if (permission.access === 'none') return;
+    if (standalone || permission.access === 'none') return;
     const controller = new AbortController();
     setListLoading(true);
     setListError('');
@@ -155,7 +161,7 @@ export default function DataPage() {
     ).then(next => { if (!controller.signal.aborted) setList(next); }).catch(error => { if (!controller.signal.aborted) setListError(error instanceof Error ? error.message : '列表加载失败'); })
       .finally(() => { if (!controller.signal.aborted) setListLoading(false); });
     return () => controller.abort();
-  }, [category, debouncedQuery, page, recycle, listVersion, permission.access]);
+  }, [category, debouncedQuery, page, recycle, listVersion, permission.access, standalone]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), notice.error ? 7000 : 5000);
@@ -225,12 +231,18 @@ export default function DataPage() {
       setConfirmAction({ title: '离开未保存的工作簿？', message: '当前修改尚未保存。可以先取消并重试保存；继续离开会放弃这些修改。', action, danger: true });
     } else action();
   };
-  const openDocument = async (id: string, supplied?: WorkbookDetail) => {
+  const returnToList = () => {
+    closeDocument();
+    if (standalone) router.push(`/data?category=${detail?.category || category}`);
+  };
+  const openDocument = useCallback(async (id: string, supplied?: WorkbookDetail, signal?: AbortSignal) => {
     setOpening(true);
+    setOpenError('');
     setHistory(null);
     try {
-      const next = supplied || await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`);
-      if (!alive.current) return;
+      const url = `/api/workbooks/${encodeURIComponent(id)}`;
+      const next = supplied || await request<WorkbookDetail>(url, { signal });
+      if (!alive.current || signal?.aborted) return;
       releaseLease(openedId.current, leaseRef.current?.token || null);
       openedId.current = next.id;
       leaseRef.current = null;
@@ -249,9 +261,9 @@ export default function DataPage() {
       if (next.permissions.access === 'edit') {
         let acquired: WorkbookLease | undefined;
         try {
-          acquired = await request<WorkbookLease>(`/api/workbooks/${encodeURIComponent(id)}/lock`, json('POST', {}));
-          const latest = await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`);
-          if (!alive.current || openedId.current !== id || latest.permissions.access !== 'edit') {
+          acquired = await request<WorkbookLease>(`${url}/lock`, json('POST', {}));
+          const latest = await request<WorkbookDetail>(url, { signal });
+          if (!alive.current || signal?.aborted || openedId.current !== id || latest.permissions.access !== 'edit') {
             releaseLease(id, acquired.token);
             return;
           }
@@ -265,12 +277,33 @@ export default function DataPage() {
           setLease(acquired);
         } catch (error) {
           if (acquired) releaseLease(id, acquired.token);
-          if (openedId.current === id) setNotice({ message: error instanceof Error ? `${error.message}；已以只读方式打开` : '已以只读方式打开' });
+          if (alive.current && !signal?.aborted && openedId.current === id) {
+            setNotice({ message: error instanceof Error ? `${error.message}；已以只读方式打开` : '已以只读方式打开' });
+          }
         }
       }
-    } catch (error) { setNotice({ message: error instanceof Error ? error.message : '打开失败', error: true }); }
-    finally { setOpening(false); }
-  };
+    } catch (error) {
+      if (!alive.current || signal?.aborted) return;
+      const message = error instanceof Error ? error.message : '打开失败';
+      if (signal) setOpenError(message);
+      else setNotice({ message, error: true });
+    } finally {
+      if (alive.current && !signal?.aborted) setOpening(false);
+    }
+  }, [setDetail, setDirty, setEditorKey, setHistory, setLease, setNotice, setOpenError, setOpening, setSaveError, setSaveStatus, setToolsVisible]);
+  useEffect(() => {
+    if (!standaloneId) return;
+    const controller = new AbortController();
+    void openDocument(standaloneId, undefined, controller.signal);
+    return () => controller.abort();
+  }, [standaloneId, openDocument]);
+  const documentName = detail?.name;
+  useEffect(() => {
+    if (!standalone || !documentName) return;
+    const previous = document.title;
+    document.title = `${documentName} · 溯格`;
+    return () => { document.title = previous; };
+  }, [standalone, documentName]);
   const switchCategory = (next: WorkbookCategory) => next !== category && guard(() => {
     closeDocument();
     setCategory(next);
@@ -472,6 +505,13 @@ export default function DataPage() {
   };
 
   if (!allowed.length) return <div className="glass mx-auto max-w-xl p-8 text-center text-sm text-ink-soft">当前账号没有数据工作簿权限，请联系管理员授权。</div>;
+  if (standalone && !detail) {
+    if (!standaloneId || openError) return <div className="grid h-full place-content-center justify-items-center gap-3 p-5 text-sm text-ink-soft">
+      <p role="alert">{openError || '链接中缺少工作簿编号。'}</p>
+      <button type="button" className="btn-ghost" onClick={returnToList}>返回文档列表</button>
+    </div>;
+    return <div role="status" className="flex h-full items-center justify-center gap-2 text-sm text-ink-soft"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />正在打开表格…</div>;
+  }
   return <div className={detail ? `flex h-full min-h-0 flex-col${fullscreen ? ' workbook-fullscreen' : ''}` : 'mx-auto flex h-full min-h-[420px] max-w-[1800px] flex-col gap-3 px-2 py-3 sm:px-4 sm:py-4 lg:px-6 lg:py-5'}>
     {!detail && <>
       <h1 className="shrink-0 text-xl font-semibold text-ink-deep">数据</h1>
@@ -482,12 +522,12 @@ export default function DataPage() {
     </>}
     {detail && access.access === 'none' ? <div className="glass p-5">
       <p role="alert" className="text-sm text-ink-soft">当前账号已无法访问此工作簿。</p>
-      <button type="button" className="btn-ghost mt-2 inline-flex items-center gap-2" onClick={() => guard(closeDocument)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>
+      <button type="button" className="btn-ghost mt-2 inline-flex items-center gap-2" onClick={() => guard(returnToList)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>
     </div> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-1" aria-label={`${detail.name}工作簿`}>
       <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
         canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy} toolsVisible={visibleTools} fullscreen={fullscreen}
-        onBack={() => guard(closeDocument)} onSave={() => void save()} onRequestEdit={() => void regainLease()}
-        onToggleTools={() => fullscreen ? setFullscreenToolsVisible(visible => !visible) : setToolsVisible(visible => !visible)} onToggleFullscreen={toggleFullscreen} onHistory={() => void loadHistory()}
+        newTabHref={standalone ? undefined : workbookTabHref(detail.id)} onBack={() => guard(returnToList)} onSave={() => void save()} onRequestEdit={() => void regainLease()}
+        onToggleTools={() => fullscreen ? setFullscreenToolsVisible(visible => !visible) : setToolsVisible(visible => !visible)} onToggleFullscreen={standalone ? undefined : toggleFullscreen} onHistory={() => void loadHistory()}
         onExport={() => void download(dirty ? 'draft' : 'export')} onOriginal={() => void download('original')} />
       {saveError && <div role="alert" className="shrink-0 rounded-md border border-danger/25 bg-danger/5 px-2.5 py-1.5 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
       <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={!lease || access.access !== 'edit'} toolsVisible={visibleTools}
@@ -519,6 +559,7 @@ export default function DataPage() {
           </button>
           {row.lock && <span className="text-xs text-warn"><LockKeyhole className="mr-1 inline h-3.5 w-3.5" />{row.lock.editorName} 正在编辑</span>}
           {!recycle && <button type="button" className="btn-ghost text-xs" disabled={opening} onClick={() => guard(() => void openDocument(row.id))}>打开</button>}
+          {!recycle && <a href={workbookTabHref(row.id)} target="_blank" rel="noopener noreferrer" className="btn-ghost inline-flex items-center p-2" title="在新标签页打开" aria-label={`在新标签页打开 ${row.name}`}><ExternalLink className="h-3.5 w-3.5" aria-hidden="true" /></a>}
           {!recycle && permission.access === 'edit' && <button type="button" className="btn-ghost text-xs" onClick={() => { setName(row.name); setDialog({ mode: 'rename', row }); }}>重命名</button>}
           {user?.role === 'admin' && <button type="button" className="btn-ghost inline-flex items-center gap-1 text-xs" onClick={() => setConfirmAction({
             title: recycle ? '恢复工作簿？' : '移入回收站？',
