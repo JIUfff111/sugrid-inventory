@@ -8,6 +8,7 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const ts = require('typescript');
 const { CellValueType, CustomCommandExecutionError, ICommandService, LocaleType, Univer, UniverInstanceType } = require('@univerjs/core');
 const { FUniver } = require('@univerjs/core/facade');
+const { SHEET_VIEWPORT_KEY } = require('@univerjs/engine-render');
 const { SetRangeValuesCommand, SetRangeValuesMutation, SheetInterceptorService, UniverSheetsPlugin } = require('@univerjs/sheets');
 const { SHEET_FILTER_SNAPSHOT_ID, UniverSheetsFilterPlugin } = require('@univerjs/sheets-filter');
 require('@univerjs/sheets/facade');
@@ -30,9 +31,13 @@ function load(file, overrides = {}) {
 const personalFilter = load('workbook-personal-filter.ts');
 const cellClient = load('workbook-cell-client.ts');
 const { applyCommittedCells, committedCellOption } = load('workbook-editor-collaboration.ts');
+const { createWorkbookStyleReplayer } = load('workbook-editor-style.ts', {
+  '@univerjs/sheets-ui': { SheetSkeletonManagerService: Symbol('sheet-skeleton') },
+});
 const preset = () => ({});
 const { CellPresenceLabel, durableWorkbookSnapshot, groupWorkbookPresence } = load('WorkbookEditor.tsx', {
   '@/components/BusinessDialog': { __esModule: true, default: () => null },
+  '@/lib/workbook-tool-operations': {},
   '@univerjs/presets': { CommandType: { MUTATION: 2 }, LocaleType: { ZH_CN: 'zhCN' }, mergeLocales: () => ({}), defaultTheme: {} },
   '@univerjs/sheets-ui': {},
   '@univerjs/preset-sheets-core': { UniverSheetsCorePreset: preset },
@@ -42,7 +47,10 @@ const { CellPresenceLabel, durableWorkbookSnapshot, groupWorkbookPresence } = lo
   './workbook-personal-filter': personalFilter,
   './workbook-cell-client': cellClient,
   './workbook-editor-collaboration': load('workbook-editor-collaboration.ts'),
-  './workbook-view-position': load('workbook-view-position.ts'),
+  './workbook-editor-style': { createWorkbookStyleReplayer },
+  './workbook-view-position': load('workbook-view-position.ts', {
+    '../../lib/workbook-tool-coordinates': require('../src/lib/workbook-tool-coordinates.ts'),
+  }),
 });
 
 const source = {
@@ -87,7 +95,7 @@ function openFixture(initial) {
   const facade = FUniver.newAPI(univer).getWorkbook(workbook.getUnitId());
   const injector = univer.__getInjector();
   const filters = personalFilter.attachPersonalWorkbookFilters(injector.get(SheetInterceptorService), workbook);
-  return { workbook, facade, filters, commands: injector.get(ICommandService), save: () => durableWorkbookSnapshot(facade.save()), dispose() { filters.dispose(); univer.dispose(); } };
+  return { workbook, facade, filters, injector, commands: injector.get(ICommandService), save: () => durableWorkbookSnapshot(facade.save()), dispose() { filters.dispose(); univer.dispose(); } };
 }
 
 const fixture = {
@@ -188,6 +196,43 @@ try {
   assert.equal(applyCommittedCells(second.commands, second.workbook, [{ ...booleanChange, version: 14, cell: null }]), true);
   assert.equal(second.save().sheets.sheet.cellData[1]?.[1], undefined);
   canceledRender.dispose();
+  const fill = { bg: { rgb: '#ef4444' } };
+  const painted = [];
+  const invalidated = [];
+  const target = { startRow: 1, endRow: 1, startColumn: 1, endColumn: 1 };
+  const skeleton = {
+    rowHeightAccumulation: [20, 40, 60], columnWidthAccumulation: [40, 80, 120], rowHeaderWidth: 20, columnHeaderHeight: 20,
+    expandRangeByMerge: range => range, resetRangeCache: ranges => invalidated.push(...ranges),
+  };
+  const makeViewport = (key, cacheBound) => ({ viewportKey: key, cacheBound, isActive: true, markDirty() { painted.push(key); } });
+  const scene = {
+    getViewports: () => [
+      makeViewport(SHEET_VIEWPORT_KEY.VIEW_MAIN, { left: 60, top: 40, right: 140, bottom: 100 }),
+      makeViewport(SHEET_VIEWPORT_KEY.VIEW_MAIN_TOP, { left: 20, top: 20, right: 140, bottom: 39 }),
+      makeViewport(SHEET_VIEWPORT_KEY.VIEW_COLUMN_RIGHT, { left: 60, top: 20, right: 140, bottom: 100 }),
+    ],
+    makeDirty: () => painted.push('scene'),
+  };
+  const replayStyle = createWorkbookStyleReplayer(second.injector, { getRenderUnitById: () => ({ with: () => ({ getSkeleton: () => skeleton }), scene }) }, second.workbook);
+  const drawingListener = second.commands.onCommandExecuted(command => {
+    assert.notEqual(command.id, SetRangeValuesMutation.id, 'style replay does not notify content-specific command listeners');
+  });
+  assert.equal(replayStyle({ unitId: fixture.id, subUnitId: 'sheet', cellValue: { 1: { 1: { s: fill } } } }, target), true);
+  drawingListener.dispose();
+  assert.deepEqual(painted, [SHEET_VIEWPORT_KEY.VIEW_MAIN, 'scene']);
+  assert.deepEqual(invalidated, [target]);
+  skeleton.resetRangeCache = () => { throw new Error('cache unavailable'); };
+  skeleton.resetCache = () => painted.push('reset');
+  assert.equal(replayStyle({ unitId: fixture.id, subUnitId: 'sheet', cellValue: { 1: { 1: { s: fill } } } }, target), true,
+    'a render failure cannot make callers replay a model operation that already applied');
+  assert.deepEqual(painted.slice(-2), ['reset', 'scene']);
+  assert.equal(applyCommittedCells(second.commands, second.workbook, [{ ...changes[0], version: 15, contentOnly: true }]), true);
+  assert.equal(other.getCellRaw(1, 1).v, 'Grape');
+  assert.deepEqual(second.workbook.getStyles().getStyleByCell(other.getCellRaw(1, 1)), fill);
+  assert.equal(applyCommittedCells(second.commands, second.workbook, [{ ...changes[0], version: 16, cell: null, contentOnly: true }]), true);
+  assert.equal(other.getCellRaw(1, 1).v, undefined);
+  assert.deepEqual(second.workbook.getStyles().getStyleByCell(other.getCellRaw(1, 1)), fill,
+    'clearing a value via the cell feed leaves the current format in place');
   assert.equal(cellClient.workbookCellAddress(10, 26), 'AA11');
   assert.equal(cellClient.inlineWorkbookCellValue('000123', false), '000123');
   assert.equal(cellClient.inlineWorkbookCellValue('1234567891234567', false), '1234567891234567');

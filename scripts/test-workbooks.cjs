@@ -35,7 +35,8 @@ async function main() {
     const adminId = db.prepare("SELECT id FROM users WHERE role='admin' LIMIT 1").get().id;
     db.prepare("UPDATE users SET username='experience-qa',realName='QA 管理员' WHERE id=?").run(adminId);
     const access = load('src/lib/workbook-access.ts');
-    const deps = { '@/lib/db': { __esModule: true, default: db }, '@/lib/workbook-access': access };
+    const toolbar = load('src/lib/workbook-tool-operations.ts', { './workbook-tool-coordinates': load('src/lib/workbook-tool-coordinates.ts') });
+    const deps = { '@/lib/db': { __esModule: true, default: db }, '@/lib/workbook-access': access, '@/lib/workbook-tool-operations': toolbar };
     const api = load('src/lib/api-helpers.ts');
     let cookie;
     const auth = load('src/lib/auth.ts', { ...deps, '@/lib/api-helpers': api, 'next/headers': {

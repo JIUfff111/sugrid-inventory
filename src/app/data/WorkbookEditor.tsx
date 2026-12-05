@@ -3,12 +3,13 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { flushSync } from 'react-dom';
 import BusinessDialog from '@/components/BusinessDialog';
-import type { WorkbookCellSaveResult, WorkbookCellState } from '@/lib/workbook-contract';
+import type { WorkbookCellSaveResult, WorkbookCellState, WorkbookToolMutation, WorkbookToolOperation } from '@/lib/workbook-contract';
+import { applyWorkbookToolMutations, captureWorkbookToolMutation, workbookToolAxisChanges, workbookToolContentSheets, workbookToolStyleId } from '@/lib/workbook-tool-operations';
 import { CommandType, LocaleType, createUniver, defaultTheme, mergeLocales, type IWorkbookData } from '@univerjs/presets';
-import { CanceledError, CellValueType, Direction, DOCS_NORMAL_EDITOR_UNIT_ID_KEY, ICommandService, IUndoRedoService, type ICellData, type IDisposable } from '@univerjs/core';
+import { CanceledError, CellValueType, Direction, DOCS_NORMAL_EDITOR_UNIT_ID_KEY, ICommandService, IUndoRedoService, RANGE_TYPE, Tools, type ICellData, type IDisposable, type Worksheet } from '@univerjs/core';
 import { IRenderManagerService } from '@univerjs/engine-render';
-import { SheetInterceptorService, SetRangeValuesMutation, type ISetRangeValuesMutationParams } from '@univerjs/sheets';
-import { IMarkSelectionService, MoveSelectionCommand, ScrollCommand, SetCellEditVisibleOperation, SheetSkeletonManagerService, getViewportByCell } from '@univerjs/sheets-ui';
+import { SheetInterceptorService, SheetsSelectionsService, SetRangeValuesMutation, SetSelectionsOperation, getPrimaryForRange, type ISelectionWithStyle, type ISetRangeValuesMutationParams } from '@univerjs/sheets';
+import { IMarkSelectionService, MoveSelectionCommand, ScrollCommand, SetCellEditVisibleOperation, SetZoomRatioOperation, SheetSkeletonManagerService, getViewportByCell } from '@univerjs/sheets-ui';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
 import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort';
@@ -24,7 +25,8 @@ import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
 import { attachPersonalWorkbookFilters, type WorkbookPersonalFilter, type WorkbookPersonalFilterContext } from './workbook-personal-filter';
 import { inlineWorkbookCellValue, newWorkbookOperationId, workbookCellAddress, workbookCellKey, type WorkbookCellValue, type WorkbookCollaborativeLockMarker, type WorkbookCellChange, type WorkbookCellCoordinate, type WorkbookCellInput, type WorkbookCellMove, type WorkbookCellSelection } from './workbook-cell-client';
 import { applyCommittedCells, committedCellOption, replacementCell } from './workbook-editor-collaboration';
-import { attachWorkbookViewPosition, type WorkbookViewPosition } from './workbook-view-position';
+import { createWorkbookStyleReplayer } from './workbook-editor-style';
+import { attachWorkbookViewPosition, mapWorkbookAxisRange, mapWorkbookCell, mapWorkbookToolIndex, type WorkbookViewPosition } from './workbook-view-position';
 
 export type { WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './workbook-personal-filter';
 export type { WorkbookCellChange, WorkbookCellInput, WorkbookCollaborativeLockMarker } from './workbook-cell-client';
@@ -35,6 +37,7 @@ export interface WorkbookEditorHandle {
   getPersonalFilterContext(): WorkbookPersonalFilterContext | null;
   setPersonalFilter(filter: WorkbookPersonalFilter | null): boolean;
   applyCollaborativeChanges(changes: readonly WorkbookCellChange[]): boolean;
+  applyCollaborativeToolOperations(operations: readonly WorkbookToolOperation[]): boolean;
 }
 
 export interface WorkbookEditorCollaboration {
@@ -43,7 +46,9 @@ export interface WorkbookEditorCollaboration {
   onSelection(location: WorkbookCellSelection | null): void;
   onBlocked?(message: string): void;
   getToolsBlockReason?(): string | undefined;
-  onToolsChange(snapshot: IWorkbookData): void;
+  onToolOperations(mutations: WorkbookToolMutation[]): void;
+  onUnsupportedToolOperation(): void;
+  onPersonalFilterRemapped?(sheetId: string, filter: WorkbookPersonalFilter | null): void;
   beginEdit(location: WorkbookCellInput): Promise<WorkbookCellState | null>;
   commitEdit(input: { location: WorkbookCellInput; baseVersion: number; operationId: string; value: WorkbookCellValue }): Promise<WorkbookCellSaveResult>;
   acceptCellVersion(location: WorkbookCellCoordinate, state: WorkbookCellState): void;
@@ -59,7 +64,7 @@ type CollaborativeDraft = {
   baseVersion?: number;
   operationId: string;
   retryValue?: WorkbookCellValue;
-  phase: 'reading' | 'editing' | 'saving' | 'unavailable' | 'conflict';
+  phase: 'reading' | 'editing' | 'saving' | 'unavailable' | 'conflict' | 'deleted';
   finish?: { move?: WorkbookCellMove };
   conflict?: WorkbookCellState;
   merging?: boolean;
@@ -98,6 +103,31 @@ function committedCellConflict(error: unknown): WorkbookCellState | undefined {
   const details = error.details as Partial<WorkbookCellState> | undefined;
   if (details && Number.isSafeInteger(details.baseVersion) && typeof details.editorName === 'string' &&
     (details.cell === null || (details.cell && typeof details.cell === 'object'))) return details as WorkbookCellState;
+}
+
+function mapToolSelection(selection: ISelectionWithStyle, sheet: Worksheet, changes: ReturnType<typeof workbookToolAxisChanges>[number][]): ISelectionWithStyle {
+  if (!changes.length) return selection;
+  const sheetId = sheet.getSheetId();
+  const maxRow = sheet.getMaxRows() - 1;
+  const maxCol = sheet.getMaxColumns() - 1;
+  const range = { ...selection.range };
+  for (const change of changes) {
+    if (change.axis === 'row' && range.rangeType !== RANGE_TYPE.COLUMN && range.rangeType !== RANGE_TYPE.ALL) {
+      [range.startRow, range.endRow] = mapWorkbookAxisRange(range.startRow, range.endRow, change);
+    }
+    if (change.axis === 'col' && range.rangeType !== RANGE_TYPE.ROW && range.rangeType !== RANGE_TYPE.ALL) {
+      [range.startColumn, range.endColumn] = mapWorkbookAxisRange(range.startColumn, range.endColumn, change);
+    }
+  }
+  range.startRow = Math.min(range.startRow, maxRow);
+  range.startColumn = Math.min(range.startColumn, maxCol);
+  range.endRow = range.rangeType === RANGE_TYPE.COLUMN || range.rangeType === RANGE_TYPE.ALL ? maxRow : Math.min(range.endRow, maxRow);
+  range.endColumn = range.rangeType === RANGE_TYPE.ROW || range.rangeType === RANGE_TYPE.ALL ? maxCol : Math.min(range.endColumn, maxCol);
+  const point = selection.primary && mapWorkbookCell({ sheetId, row: selection.primary.actualRow, col: selection.primary.actualColumn }, changes);
+  const row = Math.min(point?.row ?? range.startRow, maxRow);
+  const col = Math.min(point?.col ?? range.startColumn, maxCol);
+  const primary = selection.primary ? getPrimaryForRange({ startRow: row, endRow: row, startColumn: col, endColumn: col }, sheet) : selection.primary;
+  return { ...selection, range, primary };
 }
 
 function letClicksReachGrid(label: HTMLSpanElement | null) {
@@ -184,7 +214,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const modeQueue = useRef<Promise<void>>(Promise.resolve());
   const modeVersion = useRef(0);
   const alive = useRef(false);
-  const durableState = useRef('');
+  const durableState = useRef<string | undefined>(undefined);
   const [switchingMode, setSwitchingMode] = useState(true);
   const [error, setError] = useState(false);
   const [draft, setDraft] = useState<CollaborativeDraft | null>(null);
@@ -199,7 +229,10 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   }, [collaboration, onChange, onReady, onViewPosition]);
 
   const updateDraft = (value: CollaborativeDraft | null) => {
-    if (draftRef.current?.location !== value?.location) (draftController.current ?? collaborationRef.current)?.onDraftChange?.(value?.location ?? null);
+    const previous = draftRef.current;
+    const previousLocation = previous?.phase === 'deleted' ? null : previous?.location ?? null;
+    const location = value?.phase === 'deleted' ? null : value?.location ?? null;
+    if (previousLocation !== location) (draftController.current ?? collaborationRef.current)?.onDraftChange?.(location);
     draftRef.current = value;
     setDraft(value);
   };
@@ -289,7 +322,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const submitCollaborativeEdit = async (move?: WorkbookCellMove) => {
     const current = draftRef.current;
     const controller = draftController.current;
-    if (!current || current.phase === 'saving' || current.phase === 'unavailable' || current.phase === 'conflict') return;
+    if (!current || current.phase === 'saving' || current.phase === 'unavailable' || current.phase === 'conflict' || current.phase === 'deleted') return;
     if (current.phase === 'reading' || composing.current) {
       updateDraft({ ...current, finish: { move } });
       return;
@@ -331,12 +364,14 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       return;
     }
     if (!alive.current) return;
-    try {
-      if (applyChangesRef.current?.([committed.change])) recordCellUndo.current?.(committed);
+    const sameLocation = workbookCellKey(current.location) === workbookCellKey(committed.change);
+    if (sameLocation) {
+      try {
+        if (applyChangesRef.current?.([{ ...committed.change, contentOnly: true }])) recordCellUndo.current?.(committed);
+      } catch { /* The collaboration feed retries applying the saved change. */ }
     }
-    catch { /* The collaboration feed retries applying the saved change. */ }
     const stillFocused = returnFocus && document.activeElement === input.current;
-    closeDraft(stillFocused ? move : undefined, stillFocused);
+    closeDraft(stillFocused && sameLocation ? move : undefined, stillFocused);
     controller.afterCommit();
   };
 
@@ -433,16 +468,22 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       const injector = univer.__getInjector();
       const personalFilters = attachPersonalWorkbookFilters(injector.get(SheetInterceptorService), workbook.getWorkbook());
       const collaborationService = injector.get(ICommandService);
+      const selectionModel = injector.get(SheetsSelectionsService).getWorkbookSelections(workbook.id);
       const undoRedo = injector.get(IUndoRedoService);
       recordCellUndo.current = ({ change, previousCell }) => {
         if (previousCell === undefined || JSON.stringify(previousCell) === JSON.stringify(change.cell)) return;
         const { sheetId, row, col } = change;
-        const mutation = (cell: ICellData | null) => ({ id: SetRangeValuesMutation.id, params: {
-          unitId: workbook.id, subUnitId: sheetId, cellValue: { [row]: { [col]: replacementCell(cell) } }, isOverrideStyle: true,
-        } satisfies ISetRangeValuesMutationParams });
+        const mutation = (cell: ICellData | null) => {
+          const content = replacementCell(cell ?? {})!;
+          delete content.s;
+          return { id: SetRangeValuesMutation.id, params: {
+            unitId: workbook.id, subUnitId: sheetId, cellValue: { [row]: { [col]: content } },
+          } satisfies ISetRangeValuesMutationParams };
+        };
         undoRedo.pushUndoRedo({ unitID: workbook.id, undoMutations: [mutation(previousCell)], redoMutations: [mutation(change.cell)] });
       };
       const renders = injector.get(IRenderManagerService);
+      const replayStyle = createWorkbookStyleReplayer(injector, renders, workbook.getWorkbook());
       let editorFocus: HTMLElement | null = null;
       let selectionEngaged = false;
       let selectionFrame = 0;
@@ -489,7 +530,8 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         return { left, top, width, height, lineHeight: `${Math.max(12, height - 6)}px` };
       };
       const reposition = () => {
-        if (draftRef.current) setCellStyle(draftRect.current?.(draftRef.current.location));
+        const current = draftRef.current;
+        if (current && current.phase !== 'deleted') setCellStyle(draftRect.current?.(current.location));
       };
       const observer = new ResizeObserver(reposition);
       observer.observe(target);
@@ -648,26 +690,71 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
           if (personalFilters.recalculate(sheetId)) refreshRows(sheetId);
         });
       };
-      let nativeSnapshotQueued = false;
+      const refreshPersonalFilter = (sheetId: string) => {
+        if (personalFilters.recalculate(sheetId)) refreshRows(sheetId);
+      };
+      const mapPersonalFilters = (changes: ReturnType<typeof workbookToolAxisChanges>) => {
+        for (const sheetId of new Set(changes.map(change => change.sheetId))) {
+          const filter = personalFilters.get(sheetId);
+          if (!filter) continue;
+          let column: number | null = filter.column;
+          for (const change of changes) {
+            if (column === null) break;
+            if (change.sheetId === sheetId && change.axis === 'col') column = mapWorkbookToolIndex(column, change);
+          }
+          if (column === filter.column) {
+            refreshPersonalFilter(sheetId);
+            continue;
+          }
+          const updated = column === null ? null : { ...filter, column };
+          if (personalFilters.set(sheetId, updated)) {
+            collaborationRef.current?.onPersonalFilterRemapped?.(sheetId, updated);
+            refreshRows(sheetId);
+          }
+        }
+      };
+
+      let nativeChangesQueued = false;
+      let nativeTools: WorkbookToolMutation[] = [];
+      let unsupportedToolOperation = false;
       const subscription = univerAPI.addEvent(univerAPI.Event.CommandExecuted, event => {
         if (event.id === SetCellEditVisibleOperation.id) queueMicrotask(() => {
           // Univer clears temporary selection shapes when its native editor opens or closes.
           if (syncPresenceMarkers.current === updatePresenceMarkers) updatePresenceMarkers();
         });
-        if (event.type !== CommandType.MUTATION || event.options?.fromCollab || event.options?.onlyLocal || nativeSnapshotQueued) return;
-        if (collaborationRef.current && (!event.id.startsWith('sheet') || event.options?.[committedCellOption])) return;
-        nativeSnapshotQueued = true;
+        if (event.type !== CommandType.MUTATION || event.options?.fromCollab || event.options?.onlyLocal || event.options?.fromFormula) return;
+        if (collaborationRef.current) {
+          if (!event.id.startsWith('sheet') || event.options?.[committedCellOption]) return;
+          if (event.id === SetRangeValuesMutation.id && (event.params as ISetRangeValuesMutationParams | undefined)?.sourceFormulaData) return;
+          const captured = captureWorkbookToolMutation(event.id, event.params);
+          if (captured === null) unsupportedToolOperation = true;
+          else nativeTools.push(...captured);
+        }
+        if (nativeChangesQueued) return;
+        nativeChangesQueued = true;
         queueMicrotask(() => {
-          nativeSnapshotQueued = false;
+          nativeChangesQueued = false;
+          const mutations = nativeTools;
+          const unsupported = unsupportedToolOperation;
+          nativeTools = [];
+          unsupportedToolOperation = false;
           if (!alive.current) return;
+          const controller = collaborationRef.current;
+          if (controller) {
+            const axes = workbookToolAxisChanges(mutations);
+            if (axes.length) appliedVersions.clear();
+            mapPersonalFilters(axes);
+            for (const sheetId of workbookToolContentSheets(mutations)) refreshPersonalFilter(sheetId);
+            if (unsupported) controller.onUnsupportedToolOperation();
+            else if (mutations.length) controller.onToolOperations(mutations);
+            return;
+          }
           const snapshot = durableWorkbookSnapshot(workbook.save());
           const next = JSON.stringify(snapshot);
           if (next === durableState.current) return;
           durableState.current = next;
           recalculatePersonalFilter();
-          const controller = collaborationRef.current;
-          if (controller) controller.onToolsChange(snapshot);
-          else callbacks.current.onChange();
+          callbacks.current.onChange();
         });
       });
       const activateSheet = univerAPI.addEvent(univerAPI.Event.ActiveSheetChanged, () => {
@@ -692,14 +779,90 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         }
         for (const [key, change] of latest) appliedVersions.set(key, change.version);
         if ([...latest.values()].some(change => change.origin !== 'same-page')) undoRedo.clearUndoRedo(workbook.id);
-        if (latest.size) durableState.current = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
+        if (latest.size) durableState.current = undefined;
         for (const sheetId of new Set([...latest.values()].map(change => change.sheetId))) {
-          try { personalFilters.recalculate(sheetId); } catch { /* The saved value is already applied to the sheet. */ }
-          try { refreshRows(sheetId); } catch { /* The grid will redraw on its next render cycle. */ }
+          try { refreshPersonalFilter(sheetId); } catch { /* The saved value is already applied to the sheet. */ }
         }
         return true;
       };
       applyChangesRef.current = applyChanges;
+
+      let appliedToolVersion = 0;
+      const applyToolOperations: WorkbookEditorHandle['applyCollaborativeToolOperations'] = operations => {
+        const entries = operations.filter(operation => operation.version > appliedToolVersion);
+        if (!entries.length) return true;
+        const activeSheet = workbook.getActiveSheet()?.getSheet();
+        const activeId = activeSheet?.getSheetId();
+        const viewport = renders.getRenderUnitById(workbook.id)?.scene.getMainViewport();
+        const zoom = activeSheet?.getZoomRatio();
+        const scroll = viewport && { viewportScrollX: viewport.viewportScrollX, viewportScrollY: viewport.viewportScrollY };
+        const affectedSheets = new Set(entries.flatMap(entry => workbookToolAxisChanges(entry.mutations).map(change => change.sheetId)));
+        if (activeId) affectedSheets.add(activeId);
+        const selections = new Map([...affectedSheets].map(sheetId => [sheetId, selectionModel.getSelectionsOfWorksheet(sheetId).map(selection => ({
+          ...selection, range: { ...selection.range }, primary: selection.primary && { ...selection.primary },
+        }))]));
+        const applied: WorkbookToolMutation[] = [];
+        try {
+          for (const { version, mutations } of entries) {
+            if (!applyWorkbookToolMutations(collaborationService, workbook.getWorkbook(), mutations, replayStyle)) return false;
+            applied.push(...mutations);
+            appliedToolVersion = version;
+          }
+          return true;
+        } finally {
+          if (applied.length) {
+            durableState.current = undefined;
+            const axes = workbookToolAxisChanges(applied);
+            if (axes.length) {
+              appliedVersions.clear();
+              const cursor = cursorRef.current;
+              if (cursor) cursorRef.current = mapWorkbookCell(cursor, axes);
+              const current = draftRef.current;
+              if (current && current.phase !== 'deleted') {
+                const location = mapWorkbookCell(current.location, axes);
+                if (!location) {
+                  nextInput.current = null;
+                  setCellStyle(undefined);
+                  updateDraft({ ...current, phase: 'deleted', operationId: newWorkbookOperationId(), finish: undefined,
+                    conflict: undefined, error: '此单元格所在的行或列已被删除。输入已保留，可复制到其他单元格。' });
+                } else if (current.phase === 'reading') {
+                  const pending = { ...current, location, operationId: newWorkbookOperationId() };
+                  updateDraft(pending);
+                  // The parent advances the synchronization cursor after this batch returns.
+                  queueMicrotask(() => { if (draftRef.current?.operationId === pending.operationId) void readDraftBase(pending); });
+                } else if (location !== current.location) {
+                  updateDraft({ ...current, location });
+                }
+              }
+              const queued = nextInput.current;
+              if (queued?.location) {
+                const location = mapWorkbookCell(queued.location, axes);
+                nextInput.current = location ? { ...queued, location } : null;
+              }
+            }
+            mapPersonalFilters(axes);
+            const contentSheets = workbookToolContentSheets(applied);
+            for (const sheetId of contentSheets) refreshPersonalFilter(sheetId);
+            if (axes.length || contentSheets.length) undoRedo.clearUndoRedo(workbook.id);
+            for (const [sheetId, saved] of selections) {
+              const sheet = workbook.getWorkbook().getSheetBySheetId(sheetId);
+              if (!sheet) continue;
+              const changes = axes.filter(change => change.sheetId === sheetId);
+              const restored = saved.map(selection => mapToolSelection(selection, sheet, changes));
+              if (!Tools.diffValue(restored, selectionModel.getSelectionsOfWorksheet(sheetId))) {
+                collaborationService.syncExecuteCommand(SetSelectionsOperation.id, { unitId: workbook.id, subUnitId: sheetId, selections: restored, reveal: false, fromCurrentSelection: true });
+              }
+            }
+            if (activeSheet && zoom !== undefined && activeSheet.getZoomRatio() !== zoom) {
+              collaborationService.syncExecuteCommand(SetZoomRatioOperation.id, { unitId: workbook.id, subUnitId: activeId, zoomRatio: zoom });
+            }
+            if (viewport && scroll && (viewport.viewportScrollX !== scroll.viewportScrollX || viewport.viewportScrollY !== scroll.viewportScrollY)) {
+              viewport.scrollToViewportPos(scroll);
+            }
+            if (applied.some(mutation => mutation.id !== workbookToolStyleId)) reposition();
+          }
+        }
+      };
       dispose = () => {
         if (filterFrame) window.cancelAnimationFrame(filterFrame);
         if (selectionFrame) window.cancelAnimationFrame(selectionFrame);
@@ -729,6 +892,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         snapshot: () => durableWorkbookSnapshot(workbook.save()),
         finishCellEdit: () => workbook.isCellEditing() ? workbook.endEditingAsync(true) : Promise.resolve(true),
         applyCollaborativeChanges: applyChanges,
+        applyCollaborativeToolOperations: applyToolOperations,
         getPersonalFilterContext: () => {
           const sheet = workbook.getActiveSheet();
           if (!sheet) return null;
@@ -804,12 +968,11 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       {collaborationNotice && <div role="status" className="pointer-events-none absolute bottom-10 left-1/2 z-20 max-w-[90%] -translate-x-1/2 rounded-lg bg-ink-deep px-4 py-2 text-sm text-white shadow">{collaborationNotice}</div>}
       {draft && <>
         <textarea
-          ref={input} aria-label={'编辑 ' + workbookCellAddress(draft.location.row, draft.location.col)}
+          ref={input} aria-label={draft.phase === 'deleted' ? '已保留的输入' : '编辑 ' + workbookCellAddress(draft.location.row, draft.location.col)}
           aria-busy={draft.phase === 'reading' || draft.phase === 'saving'} aria-invalid={Boolean(draft.error)}
           className="absolute z-10 box-border min-h-5 resize-none overflow-hidden whitespace-pre rounded-none border-2 border-primary bg-white px-1 text-sm text-ink-deep outline-none"
           style={cellStyle ?? { left: '0.5rem', bottom: '2.5rem', width: '12rem' }}
-          key={JSON.stringify([draft.location.sheetId, draft.location.row, draft.location.col])}
-          value={draft.text} rows={1} maxLength={32767} spellCheck={false} readOnly={draft.phase === 'saving' || Boolean(draft.finish?.move)}
+          value={draft.text} rows={1} maxLength={32767} spellCheck={false} readOnly={draft.phase === 'saving' || draft.phase === 'deleted' || Boolean(draft.finish?.move)}
           onChange={event => {
             const current = draftRef.current;
             if (current) updateDraft({ ...current, text: event.currentTarget.value });
@@ -860,7 +1023,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
           }}
         />
         {(draft.error || draft.phase === 'conflict' || collaboration?.canEdit !== true) && <div className="absolute bottom-10 left-1/2 z-20 flex max-w-[90%] -translate-x-1/2 flex-wrap items-center gap-2 rounded-lg border border-line bg-white px-3 py-2 text-xs shadow">
-          {(draft.error || collaboration?.canEdit !== true) && <span role="alert" className="text-danger">{collaboration?.canEdit !== true ? '当前页面无法保存。可复制未保存的输入。' : draft.error}</span>}
+          {(draft.error || collaboration?.canEdit !== true) && <span role="alert" className="text-danger">{draft.phase === 'deleted' || collaboration?.canEdit === true ? draft.error : '当前页面无法保存。可复制未保存的输入。'}</span>}
           {draft.phase === 'unavailable' && <button type="button" className="btn-ghost py-1" disabled={collaboration?.canEdit !== true}
             onClick={retryRead}>重新读取</button>}
           {draft.phase === 'conflict' && <button type="button" className="btn-ghost py-1"

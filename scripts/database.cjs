@@ -1350,6 +1350,25 @@ function applyVersionedMigrations(db) {
       ALTER TABLE workbook_cell_changes ADD COLUMN operationHash TEXT NOT NULL DEFAULT '';
     `);
   });
+  migrate(40, 'log workbook toolbar operations', () => {
+    db.exec(`
+      ALTER TABLE workbook_collaboration_state ADD COLUMN snapshotVersion INTEGER NOT NULL DEFAULT 1 CHECK(snapshotVersion > 0);
+      UPDATE workbook_collaboration_state SET snapshotVersion = structuralVersion;
+      CREATE TABLE workbook_tool_operations (
+        workbookId TEXT NOT NULL REFERENCES workbooks(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version > 1),
+        mutations TEXT NOT NULL,
+        operationId TEXT NOT NULL,
+        operationHash TEXT NOT NULL,
+        pageId TEXT NOT NULL,
+        sessionId TEXT NOT NULL,
+        createdBy TEXT NOT NULL REFERENCES users(id),
+        createdAt TEXT NOT NULL,
+        PRIMARY KEY (workbookId, version),
+        UNIQUE (workbookId, operationId)
+      );
+    `);
+  });
 }
 
 module.exports = { initDatabase, seedDatabase };

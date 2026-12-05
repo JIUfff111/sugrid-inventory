@@ -1,6 +1,30 @@
 import type { FUniver } from '@univerjs/core/facade';
 import type { FWorkbook } from '@univerjs/sheets/facade';
 import type { IScrollCommandParams } from '@univerjs/sheets-ui';
+import { mapWorkbookToolIndex, type WorkbookToolAxisChange } from '../../lib/workbook-tool-coordinates';
+
+export { mapWorkbookToolIndex };
+
+export function mapWorkbookCell<T extends { sheetId: string; row: number; col: number }>(
+  location: T, changes: readonly WorkbookToolAxisChange[],
+): T | null {
+  for (const change of changes) {
+    if (change.sheetId !== location.sheetId) continue;
+    const index = mapWorkbookToolIndex(location[change.axis], change);
+    if (index === null) return null;
+    if (index !== location[change.axis]) location = { ...location, [change.axis]: index };
+  }
+  return location;
+}
+
+export function mapWorkbookAxisRange(first: number, last: number, change: WorkbookToolAxisChange): [number, number] {
+  if (last < change.start) return [first, last];
+  if (change.insert) return [first >= change.start ? first + change.count : first, last + change.count];
+  const after = change.start + change.count;
+  const nextFirst = first < change.start ? first : Math.max(first, after) - change.count;
+  const nextLast = last >= after ? last - change.count : Math.max(nextFirst, change.start - 1);
+  return [nextFirst, nextLast];
+}
 
 export interface WorkbookViewPosition {
   sheetId: string;

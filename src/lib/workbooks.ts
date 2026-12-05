@@ -1,15 +1,19 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import db from '@/lib/db';
 import { getWorkbookPermission, WORKBOOK_CATEGORIES, type WorkbookCategory } from '@/lib/workbook-access';
 import { getUserById, type AuthUser } from '@/lib/auth';
-import type { WorkbookCellChange, WorkbookCellClaim, WorkbookCellLock, WorkbookCellState, WorkbookCellValue, WorkbookCollaborationState, WorkbookCollaboratorPresence, WorkbookDetail, WorkbookLease, WorkbookLock, WorkbookLockStatus, WorkbookPresenceSelection, WorkbookSnapshot, WorkbookSummary, WorkbookToolsSave, WorkbookVersion } from '@/lib/workbook-contract';
-import type { ICellData } from '@univerjs/core';
+import type { WorkbookCellChange, WorkbookCellClaim, WorkbookCellLock, WorkbookCellState, WorkbookCellValue, WorkbookCollaborationState, WorkbookCollaboratorPresence, WorkbookDetail, WorkbookLease, WorkbookLock, WorkbookLockStatus, WorkbookPresenceSelection, WorkbookSnapshot, WorkbookSummary, WorkbookToolMutation, WorkbookToolOperation, WorkbookToolSaveResult, WorkbookVersion } from '@/lib/workbook-contract';
+import { ICommandService, IResourceManagerService, LocaleType, Univer, UniverInstanceType, type ICellData, type Workbook } from '@univerjs/core';
+import { UniverSheetsPlugin } from '@univerjs/sheets';
+import { UniverSheetsFilterPlugin } from '@univerjs/sheets-filter';
+import { UniverSheetsConditionalFormattingPlugin } from '@univerjs/sheets-conditional-formatting';
+import { applyWorkbookToolMutations, parseWorkbookToolMutations, rebaseWorkbookToolMutations, workbookToolAxisChanges } from '@/lib/workbook-tool-operations';
 
 export const MAX_WORKBOOK_BYTES = 12 * 1024 * 1024;
 export const WORKBOOK_LEASE_MS = 60_000;
 export const WORKBOOK_CELL_LEASE_MS = 30_000;
 const WORKBOOK_COLLABORATION_MAX_CHANGES = 500;
+const WORKBOOK_COLLABORATION_PAGE_BYTES = 1024 * 1024;
 const WORKBOOK_SNAPSHOT_INTERVAL = 32;
 const WORKBOOK_PRESENCE_MS = 15_000;
 const WORKBOOK_PRESENCE_REVISION_MS = 60_000;
@@ -33,7 +37,8 @@ type ChangeRow = {
   cell: string; baseVersion: number; operationId: string; operationHash: string; pageId: string;
   sessionId: string; createdBy: string; createdAt: string;
 };
-type CollaborationRow = { structuralVersion: number; historyFloor: number };
+type ToolOperationRow = Pick<ChangeRow, 'version' | 'operationHash' | 'pageId' | 'sessionId' | 'createdBy'> & { mutations: string };
+type CollaborationRow = { structuralVersion: number; historyFloor: number; snapshotVersion: number };
 type CellCoordinate = { sheetId: string; row: number; col: number };
 type StoredCellData = Record<string, Record<string, ICellData>>;
 type CellLeaseIdentity = CellCoordinate & { pageId: string };
@@ -182,14 +187,14 @@ function getRow(actor: Actor, id: string, includeDeleted = false): Row {
   if (row.deletedAt) assertAdmin(actor);
   return row;
 }
-const collaborationState = db.prepare('SELECT structuralVersion,historyFloor FROM workbook_collaboration_state WHERE workbookId=?');
+const collaborationState = db.prepare('SELECT structuralVersion,historyFloor,snapshotVersion FROM workbook_collaboration_state WHERE workbookId=?');
 function getCollaborationRow(id: string): CollaborationRow {
   const row = collaborationState.get(id) as CollaborationRow | undefined;
   if (row) return row;
   const book = db.prepare('SELECT version FROM workbooks WHERE id=?').get(id) as { version: number } | undefined;
   if (!book) return fail('NOT_FOUND', '工作簿不存在或已移入回收站', 404);
-  db.prepare('INSERT OR IGNORE INTO workbook_collaboration_state (workbookId,structuralVersion,historyFloor) VALUES (?,?,?)').run(id, book.version, book.version);
-  return { structuralVersion: book.version, historyFloor: book.version };
+  db.prepare('INSERT OR IGNORE INTO workbook_collaboration_state (workbookId,structuralVersion,historyFloor,snapshotVersion) VALUES (?,?,?,?)').run(id, book.version, book.version, book.version);
+  return { structuralVersion: book.version, historyFloor: book.version, snapshotVersion: book.version };
 }
 function removeExpiredCellLeases(workbookId: string) {
   const time = now();
@@ -361,7 +366,10 @@ export function getWorkbookCollaborationState(requestActor: Actor, id: string, s
   return db.transaction(() => {
     const actor = currentWorkbookActor(requestActor, sessionId);
     const summaryRow = getRow(actor,id), state = getCollaborationRow(id), since = Number(sinceValue);
-    const requiresReload = since < state.historyFloor || since < state.structuralVersion || since > summaryRow.version;
+    let reloadReason: WorkbookCollaborationState['reloadReason'];
+    if (since < state.historyFloor) reloadReason = 'history-unavailable';
+    else if (since > summaryRow.version) reloadReason = 'future-version';
+    else if (since < state.snapshotVersion) reloadReason = 'snapshot-change';
     const time = now();
     const leases = db.prepare(`SELECT l.*,COALESCE(u.realName,u.username,'已删除用户') AS editorName FROM workbook_cell_leases l
     JOIN sessions s ON s.id=l.sessionId JOIN users u ON u.id=l.userId
@@ -371,11 +379,33 @@ export function getWorkbookCollaborationState(requestActor: Actor, id: string, s
     const exclusiveLock = summarizeLock(summaryRow,actor,sessionId);
     const locks = leases.filter(lease => lease.userId !== actor.id || lease.sessionId !== sessionId || lease.pageId !== pageId)
       .map(lease => collaborationCellLock(id,lease,actor,sessionId,pageId));
-    const changes = requiresReload ? null : readCellChanges(id,since,summaryRow.version,actor.id,sessionId,pageId);
+    const throughVersion = reloadReason ? since : workbookReplayBoundary(id, since, summaryRow.version);
+    if (throughVersion === null) reloadReason = 'history-unavailable';
+    const changes = reloadReason ? [] : readCellChanges(id, since, throughVersion!, actor.id, sessionId, pageId);
+    const toolOperations = reloadReason ? [] : readToolOperations(id, since, throughVersion!, actor.id, sessionId, pageId);
     const presence = readWorkbookPresence(actor, summaryRow, sessionId, pageId, state.structuralVersion);
-    const reloadOrigin = changes === null ? workbookReloadOrigin(id, since, summaryRow.version, state.historyFloor, actor.id) : undefined;
-    return {version:summaryRow.version,structuralVersion:state.structuralVersion,locks,presence,changes:changes ?? [],requiresReload:changes === null,reloadOrigin,exclusiveLock};
+    const reloadOrigin = reloadReason ? workbookReloadOrigin(id, since, summaryRow.version, state.historyFloor, actor.id) : undefined;
+    return { version: summaryRow.version, throughVersion: throughVersion ?? since, structuralVersion: state.structuralVersion,
+      locks, presence, changes, toolOperations, requiresReload: !!reloadReason, reloadReason, reloadOrigin, exclusiveLock };
   })();
+}
+
+function workbookReplayBoundary(id: string, since: number, version: number): number | null {
+  const limit = Math.min(version, since + WORKBOOK_COLLABORATION_MAX_CHANGES);
+  const entries = db.prepare(`SELECT version,length(CAST(cell AS BLOB)) AS bytes FROM workbook_cell_changes
+    WHERE workbookId=? AND version>? AND version<=?
+    UNION ALL SELECT version,length(CAST(mutations AS BLOB)) AS bytes FROM workbook_tool_operations
+    WHERE workbookId=? AND version>? AND version<=? ORDER BY version`).all(id, since, limit, id, since, limit) as { version: number; bytes: number }[];
+  if (entries.length !== limit - since) return null;
+  let bytes = 0;
+  let through = since;
+  for (const entry of entries) {
+    if (entry.version !== through + 1) return null;
+    if (through > since && bytes + entry.bytes > WORKBOOK_COLLABORATION_PAGE_BYTES) break;
+    bytes += entry.bytes;
+    through = entry.version;
+  }
+  return through;
 }
 
 function workbookReloadOrigin(id: string, since: number, version: number, floor: number, actorId: string): NonNullable<WorkbookCollaborationState['reloadOrigin']> {
@@ -385,18 +415,26 @@ function workbookReloadOrigin(id: string, since: number, version: number, floor:
     .get(id, since, version, actorId, id, since, version, actorId);
   return otherAuthor ? 'other-account' : 'same-account';
 }
-function readCellChanges(workbookId: string, since: number, through: number, actorId: string, sessionId: string, pageId: string): WorkbookCellChange[] | null {
+function workbookOperationOrigin(row: Pick<ToolOperationRow, 'createdBy' | 'sessionId' | 'pageId'>, actorId: string, sessionId: string, pageId: string): WorkbookCellChange['origin'] {
+  return row.createdBy !== actorId ? 'other-account' : row.sessionId === sessionId && row.pageId === pageId ? 'same-page' : 'same-account';
+}
+function readCellChanges(workbookId: string, since: number, through: number, actorId: string, sessionId: string, pageId: string): WorkbookCellChange[] {
   const rows = db.prepare(`SELECT version,sheetId,rowIndex,columnIndex,cell,pageId,sessionId,createdBy FROM workbook_cell_changes
-    WHERE workbookId=? AND version>? AND version<=? ORDER BY version LIMIT ?`).all(workbookId, since, through, WORKBOOK_COLLABORATION_MAX_CHANGES + 1) as Pick<ChangeRow,'version'|'sheetId'|'rowIndex'|'columnIndex'|'cell'|'pageId'|'sessionId'|'createdBy'>[];
-  if (rows.length > WORKBOOK_COLLABORATION_MAX_CHANGES || rows.length !== through-since) return null;
+    WHERE workbookId=? AND version>? AND version<=? ORDER BY version`).all(workbookId, since, through) as Pick<ChangeRow,'version'|'sheetId'|'rowIndex'|'columnIndex'|'cell'|'pageId'|'sessionId'|'createdBy'>[];
   return rows.map(row => ({
     sheetId:row.sheetId,
     row:row.rowIndex,
     col:row.columnIndex,
     version:row.version,
     cell:JSON.parse(row.cell) as ICellData|null,
-    origin:row.createdBy !== actorId ? 'other-account' : row.sessionId === sessionId && row.pageId === pageId ? 'same-page' : 'same-account',
+    contentOnly: true,
+    origin: workbookOperationOrigin(row, actorId, sessionId, pageId),
   }));
+}
+function readToolOperations(workbookId: string, since: number, through: number, actorId: string, sessionId: string, pageId: string): WorkbookToolOperation[] {
+  const rows = db.prepare(`SELECT version,mutations,pageId,sessionId,createdBy FROM workbook_tool_operations
+    WHERE workbookId=? AND version>? AND version<=? ORDER BY version`).all(workbookId, since, through) as ToolOperationRow[];
+  return rows.map(row => ({ version: row.version, mutations: JSON.parse(row.mutations) as WorkbookToolMutation[], origin: workbookOperationOrigin(row, actorId, sessionId, pageId) }));
 }
 function validatePageId(value: unknown): string {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/u.test(value)) return fail('VALIDATION_ERROR', '页面标识无效');
@@ -417,6 +455,21 @@ function validateStructureVersion(row: Row, structuralVersion: number, version: 
   if (observed < structuralVersion || observed > row.version) {
     fail('WORKBOOK_STRUCTURE_CHANGED', '工作簿结构有变化，请查看新版后再编辑', 409, { version: row.version, structuralVersion });
   }
+}
+function cellAcrossToolbarOperations<T extends CellCoordinate>(workbookId: string, key: T, from: number, to: number): T | null {
+  if (from === to) return key;
+  const forward = from < to;
+  const rows = db.prepare(`SELECT mutations FROM workbook_tool_operations WHERE workbookId=? AND version>? AND version<=? ORDER BY version`)
+    .all(workbookId, Math.min(from, to), Math.max(from, to)) as Pick<ToolOperationRow, 'mutations'>[];
+  const axes = rows.flatMap(row => workbookToolAxisChanges(JSON.parse(row.mutations) as WorkbookToolMutation[]));
+  const mapped = { ...key };
+  for (const axis of forward ? axes : axes.reverse()) {
+    if (axis.sheetId !== key.sheetId || mapped[axis.axis] < axis.start) continue;
+    if (axis.insert === forward) mapped[axis.axis] += axis.count;
+    else if (mapped[axis.axis] < axis.start + axis.count) return null;
+    else mapped[axis.axis] -= axis.count;
+  }
+  return mapped;
 }
 function parsePresenceSelection(body: Record<string, unknown>, row: Row, structuralVersion: number): WorkbookPresenceSelection | null {
   if ([body.sheetId, body.row, body.col, body.endRow, body.endCol].every(value => value == null)) return null;
@@ -551,9 +604,15 @@ function activeCellCount(id: string) {
 function assertNoCellLeases(id: string) {
   if (activeCellCount(id)) fail('WORKBOOK_CELLS_LOCKED', '有单元格正在编辑，请待占位释放后再进行整表操作', 409);
 }
-function setStructuralVersion(id: string, version: number) {
-  db.prepare(`INSERT INTO workbook_collaboration_state (workbookId,structuralVersion,historyFloor) VALUES (?,?,?)
-    ON CONFLICT(workbookId) DO UPDATE SET structuralVersion=excluded.structuralVersion`).run(id,version,version);
+function setStructuralVersion(id: string, version: number, snapshotReplacement = true) {
+  db.prepare(`INSERT INTO workbook_collaboration_state (workbookId,structuralVersion,historyFloor,snapshotVersion) VALUES (?,?,?,?)
+    ON CONFLICT(workbookId) DO UPDATE SET structuralVersion=excluded.structuralVersion,
+    snapshotVersion=CASE WHEN ? THEN excluded.snapshotVersion ELSE workbook_collaboration_state.snapshotVersion END`)
+    .run(id, version, version, version, snapshotReplacement ? 1 : 0);
+}
+function portableCell(snapshot: WorkbookSnapshot, cell: ICellData | null): ICellData | null {
+  if (!cell || typeof cell.s !== 'string') return cell;
+  return { ...cell, s: snapshot.styles && Object.hasOwn(snapshot.styles, cell.s) ? snapshot.styles[cell.s] ?? null : null };
 }
 function readCurrentCell(row: Row, key: CellCoordinate, structuralVersion: number, snapshot: WorkbookSnapshot): WorkbookCellState {
   const latest = db.prepare(`SELECT c.version,COALESCE(u.realName,u.username,'已删除用户') AS editorName
@@ -563,7 +622,7 @@ function readCurrentCell(row: Row, key: CellCoordinate, structuralVersion: numbe
   const structuralAuthor = latest ? undefined : db.prepare(`SELECT COALESCE(u.realName,u.username,'已删除用户') AS editorName
     FROM workbook_versions v LEFT JOIN users u ON u.id=v.createdBy WHERE v.workbookId=? AND v.version=?`)
     .get(row.id,structuralVersion) as { editorName: string } | undefined;
-  const cell = dataCell(snapshot,key.sheetId,key.row,key.col);
+  const cell = portableCell(snapshot, dataCell(snapshot, key.sheetId, key.row, key.col));
   assertPlainCollaborationCell(cell);
   return { baseVersion: latest?.version ?? structuralVersion, cell, editorName: latest?.editorName ?? structuralAuthor?.editorName ?? row.updatedByName };
 }
@@ -573,6 +632,7 @@ function workbookCellValue(cell: ICellData | null): WorkbookCellValue {
 }
 function recordWorkbookCellChange(row: Row, key: CellLeaseIdentity, snapshot: WorkbookSnapshot, cell: ICellData | null,
   value: WorkbookCellValue, baseVersion: number, operationId: string, operationHash: string, sessionId: string, actor: Actor) {
+  cell = portableCell(snapshot, cell);
   applyStoredCell(snapshot,key,cell);
   invalidateFormulaCaches(snapshot);
   const next = row.version + 1, changedAt = now();
@@ -587,7 +647,7 @@ function recordWorkbookCellChange(row: Row, key: CellLeaseIdentity, snapshot: Wo
       AND NOT EXISTS (SELECT 1 FROM workbook_versions WHERE workbookId=? AND restoredFromVersion=?)`)
       .run(row.id,row.version,row.id,row.version,row.id,row.version);
   }
-  return {change:{sheetId:key.sheetId,row:key.row,col:key.col,version:next,cell,origin:'same-page'} satisfies WorkbookCellChange};
+  return {change:{sheetId:key.sheetId,row:key.row,col:key.col,version:next,cell,contentOnly:true,origin:'same-page'} satisfies WorkbookCellChange};
 }
 export function applyWorkbookCollaborationAction(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
   const {action} = body;
@@ -609,7 +669,7 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
       if (typeof body.lockToken === 'string' && body.lockToken.length <= 200) removeCellLease(id,key,actor,sessionId,body.lockToken);
       return { released: true };
     }
-    const {structuralVersion} = getCollaborationRow(id);
+    const { structuralVersion, snapshotVersion } = getCollaborationRow(id);
     const committing = action === 'commit' || action === 'save-cell';
     const version = action === 'select' || action === 'claim' || committing ? validateVersion(body.baseVersion) : null;
     const value = committing ? validateCellValue(body.value) : null;
@@ -622,24 +682,34 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
         if (prior.createdBy !== actor.id || prior.sessionId !== sessionId || prior.pageId !== key.pageId || prior.operationHash !== operationHash) {
           fail('WORKBOOK_OPERATION_CONFLICT','此操作编号已用于其他提交',409);
         }
-        return {change:{sheetId:prior.sheetId,row:prior.rowIndex,col:prior.columnIndex,version:prior.version,cell:JSON.parse(prior.cell) as ICellData|null,origin:'same-page'}};
+        return {change:{sheetId:prior.sheetId,row:prior.rowIndex,col:prior.columnIndex,version:prior.version,cell:JSON.parse(prior.cell) as ICellData|null,contentOnly:true,origin:'same-page'}};
       }
     }
     if (activeLease(id)) fail('WORKBOOK_LOCKED','当前有页面正在进行整表编辑',409,summarizeLock(row,actor,sessionId));
     if (action === 'read-cell' || action === 'save-cell') {
-      validateStructureVersion(row, structuralVersion, action === 'read-cell' ? body.workbookVersion : version);
+      const coordinatesVersion = action === 'save-cell' && body.workbookVersion !== undefined ? validateVersion(body.workbookVersion) : null;
+      validateStructureVersion(row, coordinatesVersion === null ? structuralVersion : snapshotVersion,
+        action === 'read-cell' ? body.workbookVersion : coordinatesVersion ?? version);
+      if (coordinatesVersion !== null) validateStructureVersion(row, snapshotVersion, version);
+      const target = coordinatesVersion !== null && coordinatesVersion < structuralVersion
+        ? cellAcrossToolbarOperations(id, key, coordinatesVersion, structuralVersion)
+        : key;
+      if (!target) return fail('WORKBOOK_STRUCTURE_CHANGED', '正在编辑的单元格已被删除，输入仍保留在当前页面。', 409, { version: row.version, structuralVersion });
       const snapshot = versionSnapshot(id,row.version);
-      sheetForCollaboration(snapshot,key.sheetId,key.row,key.col);
-      const current = readCurrentCell(row, key, structuralVersion, snapshot);
+      sheetForCollaboration(snapshot,target.sheetId,target.row,target.col);
+      const current = readCurrentCell(row, target, structuralVersion, snapshot);
       if (action === 'read-cell') return current;
       if (version !== current.baseVersion) {
         const currentValue = workbookCellValue(current.cell);
-        if (version! > current.baseVersion || (currentValue !== value &&
-          currentValue !== workbookCellValue(dataCell(versionSnapshot(id,version!),key.sheetId,key.row,key.col)))) {
+        const original = coordinatesVersion !== null && version! < structuralVersion
+          ? cellAcrossToolbarOperations(id, target, structuralVersion, version!)
+          : target;
+        if (version! > current.baseVersion || (currentValue !== value && (!original ||
+          currentValue !== workbookCellValue(dataCell(versionSnapshot(id,version!),original.sheetId,original.row,original.col))))) {
           return fail('WORKBOOK_CELL_CONFLICT','该单元格已有新内容，请核对双方内容后再保存',409,current);
         }
       }
-      const saved = recordWorkbookCellChange(row,key,snapshot,cellWithValue(current.cell,value),value,version!,operationId!,operationHash,sessionId,actor);
+      const saved = recordWorkbookCellChange(row,target,snapshot,cellWithValue(current.cell,value),value,version!,operationId!,operationHash,sessionId,actor);
       return { ...saved, previousCell: current.cell };
     }
     removeExpiredCellLeases(id);
@@ -817,99 +887,87 @@ export function saveWorkbook(requestActor: Actor, id: string, sessionId: string,
   }).immediate();
 }
 
-function workbookGridMatches(first: WorkbookSnapshot, second: WorkbookSnapshot): boolean {
-  return isDeepStrictEqual(first.sheetOrder, second.sheetOrder) && first.sheetOrder.every(id => {
-    const a = first.sheets[id], b = second.sheets[id];
-    return a.rowCount === b.rowCount && a.columnCount === b.columnCount &&
-      isDeepStrictEqual(a.mergeData ?? [], b.mergeData ?? []);
-  });
+function hasWorkbookProtection(snapshot: WorkbookSnapshot): boolean {
+  return snapshot.resources?.some(resource => {
+    if (!protectionResourceNames.has(resource.name)) return false;
+    try { return protectionResourceHasRules(readProtectionResource(resource.data)); }
+    catch { return true; }
+  }) ?? false;
 }
 
-function mergeWorkbookValue<T>(base: T, current: T, proposed: T, conflict: () => never): T {
-  if (isDeepStrictEqual(base, proposed)) return current;
-  if (isDeepStrictEqual(base, current) || isDeepStrictEqual(current, proposed)) return proposed;
-  return conflict();
-}
-
-function mergeWorkbookRecord<T>(base: Record<string, T> | undefined, current: Record<string, T> | undefined,
-  proposed: Record<string, T> | undefined, merge: (base: T | undefined, current: T | undefined, proposed: T | undefined) => T | undefined): Record<string, T> {
-  const keys = new Set([...Object.keys(base ?? {}), ...Object.keys(current ?? {}), ...Object.keys(proposed ?? {})]);
-  const own = (record: Record<string, T> | undefined, key: string) => record && Object.hasOwn(record, key) ? record[key] : undefined;
-  const entries: [string, T][] = [];
-  for (const key of keys) {
-    const merged = merge(own(base, key), own(current, key), own(proposed, key));
-    if (merged !== undefined) entries.push([key, merged]);
+function applyToolbarOperations(snapshot: WorkbookSnapshot, mutations: WorkbookToolMutation[]): WorkbookSnapshot {
+  const univer = new Univer({ locale: LocaleType.ZH_CN, locales: { [LocaleType.ZH_CN]: {} } });
+  try {
+    univer.registerPlugin(UniverSheetsPlugin);
+    univer.registerPlugin(UniverSheetsFilterPlugin);
+    univer.registerPlugin(UniverSheetsConditionalFormattingPlugin);
+    const workbook = univer.createUnit<WorkbookSnapshot, Workbook>(UniverInstanceType.UNIVER_SHEET, structuredClone(snapshot));
+    const injector = univer.__getInjector();
+    const commands = injector.get(ICommandService);
+    const resources = injector.get(IResourceManagerService);
+    const before = new Map(resources.getResources(snapshot.id, UniverInstanceType.UNIVER_SHEET).map(resource => [resource.name, resource.data]));
+    if (!applyWorkbookToolMutations(commands, workbook, mutations)) {
+      return fail('WORKBOOK_TOOL_UNSUPPORTED', '当前工具栏操作无法应用到工作簿，请检查区域后重试', 422);
+    }
+    const next = workbook.save();
+    const savedResources = new Map((snapshot.resources ?? []).map(resource => [resource.name, resource]));
+    for (const resource of resources.getResources(snapshot.id, UniverInstanceType.UNIVER_SHEET)) {
+      if (resource.name !== 'SHEET_AuthzIoMockService_PLUGIN' && (savedResources.has(resource.name) || before.get(resource.name) !== resource.data)) {
+        savedResources.set(resource.name, resource);
+      }
+    }
+    if (savedResources.size) next.resources = [...savedResources.values()];
+    return next;
+  } finally {
+    univer.dispose();
   }
-  return Object.fromEntries(entries);
 }
 
-function mergeToolCell(base: ICellData | undefined, current: ICellData | undefined, proposed: ICellData | undefined,
-  conflict: () => never): ICellData | undefined {
-  const { s: baseStyle = null, ...baseContent } = base ?? {};
-  const { s: currentStyle = null, ...currentContent } = current ?? {};
-  const { s: proposedStyle = null, ...proposedContent } = proposed ?? {};
-  const style = mergeWorkbookValue(baseStyle, currentStyle, proposedStyle, conflict);
-  const content = mergeWorkbookValue(baseContent, currentContent, proposedContent, conflict);
-  return style ? { ...content, s: style } : Object.keys(content).length ? content : undefined;
-}
+const dataChangingToolbarMutations = new Set(['sheet.mutation.set-range-values', 'sheet.mutation.reorder-range']);
 
-function mergeToolsSnapshot(base: WorkbookSnapshot, current: WorkbookSnapshot, proposed: WorkbookSnapshot, conflict: () => never): WorkbookSnapshot {
-  if (!workbookGridMatches(base, current) || !workbookGridMatches(base, proposed)) return conflict();
-  const { sheets: baseSheets, styles: baseStyles, ...baseMetadata } = base;
-  const { sheets: currentSheets, styles: currentStyles, ...currentMetadata } = current;
-  const { sheets: proposedSheets, styles: proposedStyles, ...proposedMetadata } = proposed;
-  const sheets = Object.fromEntries(base.sheetOrder.map(id => {
-    const { cellData: before, ...baseSheet } = baseSheets[id];
-    const { cellData: actual, ...currentSheet } = currentSheets[id];
-    const { cellData: draft, ...proposedSheet } = proposedSheets[id];
-    const cellData = mergeWorkbookRecord<StoredCellData[number]>(before as StoredCellData | undefined,
-      actual as StoredCellData | undefined, draft as StoredCellData | undefined, (baseRow, currentRow, proposedRow) => {
-      const cells = mergeWorkbookRecord<ICellData>(baseRow, currentRow, proposedRow, (a, b, c) => mergeToolCell(a, b, c, conflict));
-      return Object.keys(cells).length ? cells : undefined;
-    });
-    return [id, { ...mergeWorkbookValue(baseSheet, currentSheet, proposedSheet, conflict), cellData }];
-  }));
-  const styles = mergeWorkbookRecord(baseStyles, currentStyles, proposedStyles, (before, actual, draft) => {
-    // A shared style ID also affects other cells that reference it.
-    if (before !== undefined && (!isDeepStrictEqual(before, actual) || !isDeepStrictEqual(before, draft))) return conflict();
-    return mergeWorkbookValue(before, actual, draft, conflict);
-  });
-  return { ...mergeWorkbookValue(baseMetadata, currentMetadata, proposedMetadata, conflict), sheets, styles };
-}
-
-export function saveWorkbookTools(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>): WorkbookToolsSave {
-  const proposed = validateWorkbookSnapshot(body.snapshot), baseVersion = validateVersion(body.baseVersion);
+export function saveWorkbookToolOperations(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>): WorkbookToolSaveResult {
+  const baseVersion = validateVersion(body.baseVersion);
+  const pageId = validatePageId(body.pageId);
+  const operationId = validatePageId(body.operationId);
+  const requested = parseWorkbookToolMutations(body.mutations);
+  if (!requested?.length) return fail('VALIDATION_ERROR', '工具栏操作格式不正确');
+  const operationHash = hash(JSON.stringify([baseVersion, requested]));
+  const structural = workbookToolAxisChanges(requested).length > 0;
+  const changesData = requested.some(mutation => dataChangingToolbarMutations.has(mutation.id));
   return db.transaction(() => {
     const actor = currentWorkbookActor(requestActor, sessionId);
     const row = getRow(actor, id);
     assertCategory(actor, row.category, true);
-    if (activeLease(id)) fail('WORKBOOK_LOCKED', '当前有页面正在进行整表编辑', 409, summarizeLock(row, actor, sessionId));
-    const conflict = () => fail('WORKBOOK_VERSION_CONFLICT', '工作簿有并发修改，当前操作已保留。请查看最新内容后重试', 409, { version: row.version });
-    if (baseVersion > row.version) return conflict();
-    const current = versionSnapshot(id, row.version);
-    if (proposed.id !== current.id) fail('VALIDATION_ERROR', '工作簿标识无效');
-    invalidateFormulaCaches(proposed);
-    invalidateFormulaCaches(current);
-    if (isDeepStrictEqual(proposed, current)) return { workbook: readWorkbook(actor, id, sessionId), merged: false };
-    if (current.resources?.some(resource => {
-      if (!protectionResourceNames.has(resource.name)) return false;
-      try { return protectionResourceHasRules(readProtectionResource(resource.data)); }
-      catch { return true; }
-    })) fail('WORKBOOK_CELL_UNSUPPORTED', '包含保护区域的工作簿请使用「整表操作」修改格式或批量内容', 422);
-    const { historyFloor } = getCollaborationRow(id);
-    if (baseVersion < historyFloor) return conflict();
-    const base = baseVersion === row.version ? current : versionSnapshot(id, baseVersion);
-    invalidateFormulaCaches(base);
-    const snapshot = baseVersion === row.version ? proposed : mergeToolsSnapshot(base, current, proposed, conflict);
-    const merged = !isDeepStrictEqual(proposed, snapshot);
-    if (!isDeepStrictEqual(current, snapshot)) {
-      validateWorkbookSnapshot(snapshot);
-      const version = row.version + 1;
-      addVersion(id, version, snapshot, actor, 'save');
-      db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=?').run(version, actor.id, now(), id);
-      setStructuralVersion(id, version);
+    const prior = db.prepare('SELECT * FROM workbook_tool_operations WHERE workbookId=? AND operationId=?').get(id, operationId) as ToolOperationRow | undefined;
+    if (prior) {
+      if (prior.createdBy !== actor.id || prior.sessionId !== sessionId || prior.pageId !== pageId || prior.operationHash !== operationHash) {
+        return fail('WORKBOOK_OPERATION_CONFLICT', '此操作编号已用于其他提交', 409);
+      }
+      return { version: prior.version };
     }
-    return { workbook: readWorkbook(actor, id, sessionId), merged };
+    if (activeLease(id)) fail('WORKBOOK_LOCKED', '当前有页面正在进行整表编辑', 409, summarizeLock(row, actor, sessionId));
+    if (structural || changesData) assertNoCellLeases(id);
+    const state = getCollaborationRow(id);
+    const conflict = () => fail('WORKBOOK_VERSION_CONFLICT', '工作簿有并发修改，当前操作已保留。请查看最新内容后重试', 409, { version: row.version });
+    if (baseVersion > row.version || baseVersion < Math.max(state.historyFloor, state.snapshotVersion) ||
+        ((structural || changesData) && baseVersion !== row.version)) return conflict();
+    const intervening = baseVersion < state.structuralVersion
+      ? readToolOperations(id, baseVersion, state.structuralVersion, actor.id, sessionId, pageId).flatMap(operation => operation.mutations)
+      : [];
+    const mutations = intervening.length ? rebaseWorkbookToolMutations(requested, intervening) : requested;
+    if (!mutations?.length) return conflict();
+    const current = versionSnapshot(id, row.version);
+    if (hasWorkbookProtection(current)) fail('WORKBOOK_CELL_UNSUPPORTED', '包含保护区域的工作簿请使用「整表操作」修改格式或批量内容', 422);
+    const snapshot = applyToolbarOperations(current, mutations);
+    if (structural || changesData) invalidateFormulaCaches(snapshot);
+    validateWorkbookSnapshot(snapshot);
+    const version = row.version + 1, changedAt = now();
+    db.prepare(`INSERT INTO workbook_tool_operations (workbookId,version,mutations,operationId,operationHash,pageId,sessionId,createdBy,createdAt)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(id, version, JSON.stringify(mutations), operationId, operationHash, pageId, sessionId, actor.id, changedAt);
+    addVersion(id, version, snapshot, actor, 'save');
+    db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=?').run(version, actor.id, changedAt, id);
+    if (structural || changesData) setStructuralVersion(id, version, false);
+    return { version };
   }).immediate();
 }
 

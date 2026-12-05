@@ -28,7 +28,8 @@ let workspaceSearch;
 let workspaceHref;
 const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
-const { planWorkbookCellSync, workbookCellKey, workbookCollaboratorColor } = load('src/app/data/workbook-cell-client.ts', {});
+const { groupWorkbookReplay, planWorkbookCellSync, workbookCellKey, workbookCollaboratorColor } = load('src/app/data/workbook-cell-client.ts', {});
+const toolCoordinates = load('src/lib/workbook-tool-coordinates.ts', {});
 const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
 const DataPage = load('src/app/data/page.tsx', {
   'next/dynamic': { __esModule: true, default: () => noop },
@@ -41,11 +42,32 @@ const DataPage = load('src/app/data/page.tsx', {
   },
   '@/lib/display-date-time': displayDateTime,
   '@/lib/workbook-access': access,
+  '@/lib/workbook-tool-coordinates': toolCoordinates,
   './WorkbookHeader': headerModule,
   './workbook-cell-client': load('src/app/data/workbook-cell-client.ts', {}),
-  './workbook-view-position': load('src/app/data/workbook-view-position.ts', {}),
+  './workbook-view-position': load('src/app/data/workbook-view-position.ts', { '../../lib/workbook-tool-coordinates': toolCoordinates }),
   './WorkbookPersonalFilterDialog': { __esModule: true, default: noop },
 }).default;
+
+const insertedRow = {
+  id: 'sheet.mutation.insert-row', params: { subUnitId: 'sheet1', range: { startRow: 4, endRow: 5, startColumn: 0, endColumn: 9 } },
+};
+const removedCol = {
+  id: 'sheet.mutation.remove-col', params: { subUnitId: 'sheet1', range: { startRow: 0, endRow: 9, startColumn: 2, endColumn: 2 } },
+};
+const [insert, remove] = toolCoordinates.workbookToolAxisChanges([insertedRow, removedCol]);
+assert.equal(toolCoordinates.mapWorkbookToolIndex(3, insert), 3);
+assert.equal(toolCoordinates.mapWorkbookToolIndex(4, insert), 6);
+assert.equal(toolCoordinates.mapWorkbookToolIndex(2, remove), null);
+assert.equal(toolCoordinates.mapWorkbookToolIndex(3, remove), 2);
+const firstTool = { version: 4, origin: 'other-account', mutations: [insertedRow] };
+const secondTool = { version: 6, origin: 'same-page', mutations: [removedCol] };
+const replayCells = [2, 3, 5, 7].map(version => ({ version, sheetId: 'sheet1', row: 0, col: 0, cell: null, origin: 'other-account' }));
+assert.deepEqual(groupWorkbookReplay(replayCells, [firstTool, secondTool]), [
+  { cells: replayCells.slice(0, 2), throughVersion: 3 }, { tool: firstTool, throughVersion: 4 },
+  { cells: replayCells.slice(2, 3), throughVersion: 5 }, { tool: secondTool, throughVersion: 6 },
+  { cells: replayCells.slice(3), throughVersion: 7 },
+]);
 
 function render(account, search = '') {
   user = { id: account.role, username: account.role, realName: null, ...account };

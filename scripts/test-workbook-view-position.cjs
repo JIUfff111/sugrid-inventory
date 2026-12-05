@@ -10,9 +10,12 @@ const { outputText } = ts.transpileModule(fs.readFileSync(source, 'utf8'), {
   fileName: source,
 });
 const compiled = { exports: {} };
-new Function('exports', outputText)(compiled.exports);
+new Function('exports', 'require', outputText)(compiled.exports, name => {
+  assert.equal(name, '../../lib/workbook-tool-coordinates');
+  return require('../src/lib/workbook-tool-coordinates.ts');
+});
 const {
-  attachWorkbookViewPosition, clearWorkbookView, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition,
+  attachWorkbookViewPosition, clearWorkbookView, mapWorkbookAxisRange, mapWorkbookCell, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition,
 } = compiled.exports;
 
 const user = 'experience-qa';
@@ -22,6 +25,21 @@ const position = {
   selection: { row: 71, col: 9 },
   scroll: { sheetViewStartRow: 24, sheetViewStartColumn: 2, offsetX: 11.25, offsetY: 8.5 },
 };
+
+test('axis changes map selected ranges and retain an edit only while its original cell survives', () => {
+  const insert = { sheetId: 'december', axis: 'row', start: 6, count: 2, insert: true };
+  const remove = { sheetId: 'december', axis: 'col', start: 3, count: 2, insert: false };
+  const cell = { sheetId: 'december', row: 7, col: 6, input: 'draft' };
+  assert.deepEqual(mapWorkbookCell(cell, [insert, remove]), { ...cell, row: 9, col: 4 });
+  assert.equal(mapWorkbookCell({ ...cell, col: 4 }, [insert, remove]), null);
+  const otherSheet = { ...cell, sheetId: 'january' };
+  assert.equal(mapWorkbookCell(otherSheet, [insert, remove]), otherSheet);
+  assert.deepEqual(mapWorkbookAxisRange(6, 8, insert), [8, 10]);
+  assert.deepEqual(mapWorkbookAxisRange(4, 8, insert), [4, 10]);
+  assert.deepEqual(mapWorkbookAxisRange(1, 6, remove), [1, 4]);
+  assert.deepEqual(mapWorkbookAxisRange(1, 4, remove), [1, 2]);
+  assert.deepEqual(mapWorkbookAxisRange(3, 4, remove), [3, 3]);
+});
 
 function sessionStorage(entries) {
   const values = new Map(entries);

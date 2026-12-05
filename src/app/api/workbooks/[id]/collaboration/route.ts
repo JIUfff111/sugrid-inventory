@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { successResponse } from '@/lib/api-helpers';
 import { workbookActor, workbookBody, workbookFailure, workbookJson } from '@/lib/workbook-http';
-import { applyWorkbookCollaborationAction, getWorkbookCollaborationState, saveWorkbookTools, WorkbookError } from '@/lib/workbooks';
+import { applyWorkbookCollaborationAction, getWorkbookCollaborationState, saveWorkbookToolOperations, WorkbookError } from '@/lib/workbooks';
 
 type Context = { params: Promise<{ id: string }> };
 const noStore = { headers: { 'Cache-Control': 'private, no-store' } };
@@ -31,6 +31,8 @@ export async function PUT(request: NextRequest, context: Context) {
   try {
     const { actor, sessionId } = await workbookActor();
     const { id } = await context.params;
-    return NextResponse.json(successResponse(saveWorkbookTools(actor, id, sessionId, await workbookJson(request))), noStore);
+    const body = await workbookJson(request);
+    if (Object.hasOwn(body, 'snapshot')) throw new WorkbookError('VALIDATION_ERROR', '请刷新页面后重新提交工具栏操作。');
+    return NextResponse.json(successResponse(saveWorkbookToolOperations(actor, id, sessionId, body)), noStore);
   } catch (error) { return workbookFailure(error); }
 }

@@ -37,7 +37,8 @@ function fixture(t, editorRole = 'viewer') {
   const auth = load('src/lib/auth.ts', {
     ...deps, 'next/headers': { cookies: async () => ({ get: () => cookie ? { value: cookie } : undefined }) },
   });
-  const workbooks = load('src/lib/workbooks.ts', { ...deps, '@/lib/auth': auth });
+  const toolbar = load('src/lib/workbook-tool-operations.ts', { './workbook-tool-coordinates': load('src/lib/workbook-tool-coordinates.ts') });
+  const workbooks = load('src/lib/workbooks.ts', { ...deps, '@/lib/auth': auth, '@/lib/workbook-tool-operations': toolbar });
   const users = load('src/app/api/users/route.ts', { ...deps, '@/lib/auth': auth });
   const me = load('src/app/api/auth/me/route.ts', { ...deps, '@/lib/auth': auth });
   const adminId = 'experience-qa';

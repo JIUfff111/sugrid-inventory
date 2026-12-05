@@ -1,4 +1,4 @@
-import type { WorkbookCellChange, WorkbookCellValue } from '@/lib/workbook-contract';
+import type { WorkbookCellChange, WorkbookCellValue, WorkbookToolOperation } from '@/lib/workbook-contract';
 export type { WorkbookCellChange, WorkbookCellValue } from '@/lib/workbook-contract';
 
 export type WorkbookCellCoordinate = {
@@ -61,6 +61,19 @@ export function planWorkbookCellSync(
     }
   }
   return { pending, apply };
+}
+
+export function groupWorkbookReplay(cells: readonly WorkbookCellChange[], tools: readonly WorkbookToolOperation[]) {
+  const batches: Array<{ cells: WorkbookCellChange[]; throughVersion: number } | { tool: WorkbookToolOperation; throughVersion: number }> = [];
+  let nextCell = 0;
+  for (const tool of tools) {
+    const start = nextCell;
+    while (nextCell < cells.length && cells[nextCell].version < tool.version) nextCell++;
+    if (nextCell > start) batches.push({ cells: cells.slice(start, nextCell), throughVersion: cells[nextCell - 1].version });
+    batches.push({ tool, throughVersion: tool.version });
+  }
+  if (nextCell < cells.length) batches.push({ cells: cells.slice(nextCell), throughVersion: cells[cells.length - 1].version });
+  return batches;
 }
 
 export function workbookCellAddress(row: number, col: number): string {

@@ -9,6 +9,7 @@ const { test } = require('node:test');
 const ts = require('typescript');
 const Database = require('better-sqlite3');
 const { NextRequest } = require('next/server');
+const { InsertRowMutation, RemoveRowMutation, SetRangeValuesMutation } = require('@univerjs/sheets');
 const { initDatabase, seedDatabase } = require('./database.cjs');
 
 const root = path.resolve(__dirname, '..');
@@ -33,7 +34,7 @@ function setup(db) {
   seedDatabase(db);
   const cookies = new AsyncLocalStorage();
   const access = load('src/lib/workbook-access.ts');
-  const deps = { '@/lib/db': { __esModule: true, default: db }, '@/lib/workbook-access': access };
+  const deps = { '@/lib/db': { __esModule: true, default: db }, '@/lib/workbook-access': access, '@/lib/workbook-tool-operations': toolbar };
   const api = load('src/lib/api-helpers.ts');
   const auth = load('src/lib/auth.ts', { ...deps, '@/lib/api-helpers': api, 'next/headers': {
     cookies: async () => ({ get: () => cookies.getStore() ? { value: cookies.getStore() } : undefined }),
@@ -114,47 +115,138 @@ function setup(db) {
   const readChanges = (page, doc, since, status, code) => call(page, doc, 'collaboration', 'GET', {
     query: { since, pageId: page?.pageId ?? randomUUID() }, status, code,
   });
+  const submitOperations = (page, doc, baseVersion, mutations, options = {}) => call(page, doc, 'collaboration', 'PUT', {
+    body: { baseVersion, pageId: page.pageId, operationId: options.operationId ?? randomUUID(), mutations }, status: options.status, code: options.code,
+  });
   return {
-    admin: newPage(adminId), editors, newPage, setAccess, workbook, call, act, claim, select, readChanges, xlsx,
+    admin: newPage(adminId), editors, newPage, setAccess, workbook, call, act, claim, select, readChanges, submitOperations, xlsx,
     reader: newPage('qa-collaboration-13'), denied: newPage('qa-collaboration-14'),
   };
+}
+
+const toolbar = load('src/lib/workbook-tool-operations.ts', { './workbook-tool-coordinates': load('src/lib/workbook-tool-coordinates.ts') });
+function toolStyle(doc, row, col, style) {
+  const mutations = toolbar.captureWorkbookToolMutation(SetRangeValuesMutation.id, { unitId: doc.snapshot.id, subUnitId: doc.sheetId, cellValue: { [row]: { [col]: { s: style } } } });
+  assert.ok(mutations?.length);
+  return mutations;
+}
+function toolRow(doc, id, row) {
+  const mutations = toolbar.captureWorkbookToolMutation(id, {
+    unitId: doc.snapshot.id, subUnitId: doc.sheetId, range: { startRow: row, endRow: row, startColumn: 0, endColumn: 25 },
+  });
+  assert.ok(mutations?.length);
+  return mutations;
 }
 
 test('workbook cell collaboration', async t => {
   const db = new Database(':memory:');
   t.after(() => db.close());
-  const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, select, readChanges, xlsx } = setup(db);
+  const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, select, readChanges, submitOperations, xlsx } = setup(db);
   const [first, second] = editors;
 
-  await t.test('shared toolbar saves preserve independent changes, retain history and fence conflicting writes', async () => {
-    const doc = workbook('共享工具栏', (sheet, snapshot) => {
-      sheet.cellData = { 0: { 0: { v: '原内容', t: 4 } } };
-      snapshot.resources = [{ name: 'SHEET_RANGE_PROTECTION_PLUGIN', data: '' }];
+  await t.test('collaboration rejects workbook snapshots without changing the workbook or writing history', async () => {
+    const doc = workbook('共享工具栏', sheet => { sheet.cellData = { 0: { 0: { v: '原内容', t: 4 } } }; });
+    const snapshot = structuredClone(doc.snapshot);
+    snapshot.sheets[doc.sheetId].cellData[0][0].s = { bl: 1 };
+    const legacy = await call(first, doc, 'collaboration', 'PUT', {
+      body: { baseVersion: doc.version, snapshot }, status: 400, code: 'VALIDATION_ERROR',
     });
-    const submit = (page, snapshot, status, code) => call(page, doc, 'collaboration', 'PUT', { body: { baseVersion: doc.version, snapshot }, status, code });
-    const styled = structuredClone(doc.snapshot);
-    styled.sheets[doc.sheetId].cellData[0][0].s = { bl: 1 };
-    const pasted = structuredClone(doc.snapshot);
-    pasted.sheets[doc.sheetId].cellData[0][0].v = '更新内容';
-    pasted.sheets[doc.sheetId].cellData[1] = { 0: { v: '第二行', t: 4 }, 1: { v: '第二列', t: 4 } };
-    await submit(reader, styled, 403, 'FORBIDDEN');
-    const firstSave = await submit(first, styled);
-    assert.equal(firstSave.merged, false);
-    assert.equal((await readChanges(newPage(first.id), doc, doc.version)).reloadOrigin, 'same-account');
-    assert.equal((await readChanges(second, doc, doc.version)).reloadOrigin, 'other-account');
-    assert.equal((await act(second, doc, 'read-cell', 0, 0, { workbookVersion: firstSave.workbook.version })).cell.v, '原内容');
-    const both = await submit(second, pasted);
-    assert.equal(both.merged, true);
-    assert.deepEqual(both.workbook.snapshot.sheets[doc.sheetId].cellData[0][0], { v: '更新内容', t: 4, s: { bl: 1 } });
-    assert.deepEqual(both.workbook.snapshot.sheets[doc.sheetId].cellData[1], pasted.sheets[doc.sheetId].cellData[1]);
-    const conflicting = structuredClone(doc.snapshot);
-    conflicting.sheets[doc.sheetId].cellData[0][0].v = '另一修改';
-    await submit(first, conflicting, 409, 'WORKBOOK_VERSION_CONFLICT');
+    assert.match(legacy.message, /刷新页面/);
+    const current = await call(second, doc, 'detail', 'GET');
+    assert.equal(current.version, doc.version);
+    assert.deepEqual(current.snapshot, doc.snapshot);
+    const feed = await readChanges(second, doc, doc.version);
+    assert.equal(feed.requiresReload, false);
+    assert.deepEqual(feed.toolOperations, []);
     const history = await call(admin, doc, 'history', 'GET');
-    assert.deepEqual(history.items.map(item => item.version), [3, 2, 1]);
+    assert.deepEqual(history.items.map(item => item.version), [doc.version]);
+  });
+
+  await t.test('style operations compose across accounts without invalidating drafts or returning workbook data', async () => {
+    const doc = workbook('局部格式', sheet => { sheet.cellData = { 0: { 0: { v: '原内容', t: 4 } } }; });
+    const bold = toolStyle(doc, 0, 0, { bl: 1 });
+    const fill = toolStyle(doc, 0, 0, { bg: { rgb: '#ff0000' } });
+    const operationId = randomUUID();
+    const locked = await claim(second, doc, 0, 0);
+    await submitOperations(reader, doc, doc.version, bold, { status: 403, code: 'FORBIDDEN' });
+    const firstSave = await submitOperations(first, doc, doc.version, bold, { operationId });
+    assert.deepEqual(firstSave, { version: doc.version + 1 });
+    assert.deepEqual(await submitOperations(first, doc, doc.version, bold, { operationId }), firstSave);
+    await submitOperations(first, doc, doc.version, fill, { operationId, status: 409, code: 'WORKBOOK_OPERATION_CONFLICT' });
+    const secondSave = await submitOperations(second, doc, doc.version, fill);
+    const written = await act(second, doc, 'commit', 0, 0, {
+      lockToken: locked.lockToken, baseVersion: locked.baseVersion, operationId: randomUUID(), value: '正在输入的内容',
+    });
+    assert.deepEqual(written.change.cell.s, { bl: 1, bg: { rgb: '#ff0000' } });
+    const replay = await readChanges(newPage(first.id), doc, doc.version);
+    assert.equal(replay.requiresReload, false);
+    assert.equal(replay.structuralVersion, doc.version);
+    assert.equal(replay.throughVersion, written.change.version);
+    assert.deepEqual(replay.toolOperations, [
+      { version: firstSave.version, origin: 'same-account', mutations: bold },
+      { version: secondSave.version, origin: 'other-account', mutations: fill },
+    ]);
+    assert.deepEqual(replay.changes, [{ ...written.change, origin: 'other-account' }]);
+    assert.equal(Object.hasOwn(replay, 'snapshot'), false);
+    assert.equal((await readChanges(first, doc, doc.version)).toolOperations[0].origin, 'same-page');
+    const history = await call(admin, doc, 'history', 'GET');
+    assert.deepEqual(history.items.map(item => item.version), [written.change.version, secondSave.version, firstSave.version, doc.version]);
     const lease = await call(first, doc, 'lock', 'POST', { body: {} });
-    await submit(second, pasted, 409, 'WORKBOOK_LOCKED');
+    await submitOperations(second, doc, written.change.version, bold, { status: 409, code: 'WORKBOOK_LOCKED' });
     await call(first, doc, 'lock', 'DELETE', { body: { lockToken: lease.token } });
+  });
+
+  await t.test('row operations replay, translate later format coordinates, and preserve the original edit target', async () => {
+    const doc = workbook('结构操作', sheet => { sheet.cellData = { 3: { 0: { v: '跟随原行', t: 4 } } }; });
+    const draft = await act(second, doc, 'read-cell', 3, 0, { workbookVersion: doc.version });
+    const inserted = await submitOperations(first, doc, doc.version, toolRow(doc, InsertRowMutation.id, 1));
+    await submitOperations(first, doc, doc.version, toolRow(doc, InsertRowMutation.id, 1), { status: 409, code: 'WORKBOOK_VERSION_CONFLICT' });
+    const styled = await submitOperations(second, doc, doc.version, toolStyle(doc, 3, 0, { bl: 1 }));
+    const saved = await act(second, doc, 'save-cell', 3, 0, {
+      workbookVersion: doc.version, baseVersion: draft.baseVersion, operationId: randomUUID(), value: '移动后继续输入',
+    });
+    assert.equal(saved.change.row, 4);
+    assert.equal(saved.change.cell.v, '移动后继续输入');
+    assert.deepEqual(saved.change.cell.s, { bl: 1 });
+    const replay = await readChanges(second, doc, doc.version);
+    assert.equal(replay.requiresReload, false);
+    assert.equal(replay.structuralVersion, inserted.version);
+    assert.deepEqual(replay.toolOperations.map(operation => operation.version), [inserted.version, styled.version]);
+    const detail = await call(second, doc, 'detail', 'GET');
+    assert.equal(detail.snapshot.sheets[doc.sheetId].rowCount, 1001);
+    assert.equal(detail.snapshot.sheets[doc.sheetId].cellData[4][0].v, '移动后继续输入');
+    const remove = toolRow(doc, RemoveRowMutation.id, 4);
+    const removed = await submitOperations(first, doc, detail.version, remove);
+    await act(second, doc, 'save-cell', 4, 0, {
+      workbookVersion: detail.version, baseVersion: saved.change.version, operationId: randomUUID(), value: '目标已被删除',
+    }, 409, 'WORKBOOK_STRUCTURE_CHANGED');
+    assert.equal((await readChanges(second, doc, detail.version)).toolOperations[0].version, removed.version);
+  });
+
+  await t.test('a long operation gap is replayed in pages and identifies an actual history gap', async () => {
+    const doc = workbook('长时间断线');
+    const fill = toolStyle(doc, 0, 0, { bg: { rgb: '#ff0000' } });
+    const insert = db.prepare(`INSERT INTO workbook_tool_operations (workbookId,version,mutations,operationId,operationHash,pageId,sessionId,createdBy,createdAt)
+      VALUES (?,?,?,?,?,?,?,?,?)`);
+    const numOperations = 510;
+    db.transaction(() => {
+      for (let version = doc.version + 1; version <= doc.version + numOperations; version++) {
+        insert.run(doc.id, version, JSON.stringify(fill), randomUUID(), 'qa', first.pageId, 'qa', first.id, new Date().toISOString());
+      }
+      db.prepare('UPDATE workbooks SET version=? WHERE id=?').run(doc.version + numOperations, doc.id);
+    })();
+    const firstBatch = await readChanges(second, doc, doc.version);
+    assert.equal(firstBatch.requiresReload, false);
+    assert.equal(firstBatch.toolOperations.length, 500);
+    const tail = await readChanges(second, doc, firstBatch.throughVersion);
+    assert.equal(tail.requiresReload, false);
+    assert.equal(tail.throughVersion, firstBatch.version);
+    assert.equal(tail.toolOperations.length, 10);
+    db.prepare('DELETE FROM workbook_tool_operations WHERE workbookId=? AND version=?').run(doc.id, 4);
+    const missing = await readChanges(second, doc, doc.version);
+    assert.equal(missing.requiresReload, true);
+    assert.equal(missing.reloadReason, 'history-unavailable');
+    assert.deepEqual(missing.toolOperations, []);
   });
 
   await t.test('selection and editing presence is shared before a write without creating an exclusive cell lease', async () => {
@@ -617,7 +709,7 @@ test('workbook cell collaboration', async t => {
       const copyAccess = load('src/lib/workbook-access.ts');
       const copyDeps = { '@/lib/db': { __esModule: true, default: clone }, '@/lib/workbook-access': copyAccess, '@/lib/api-helpers': load('src/lib/api-helpers.ts') };
       const copiedAuth = load('src/lib/auth.ts', copyDeps);
-      const copiedStore = load('src/lib/workbooks.ts', { ...copyDeps, '@/lib/auth': copiedAuth });
+      const copiedStore = load('src/lib/workbooks.ts', { ...copyDeps, '@/lib/auth': copiedAuth, '@/lib/workbook-tool-operations': toolbar });
       const copy = copiedStore.getWorkbook({ id: admin.id, role: 'admin' }, doc.id);
       assert.deepEqual(copy.snapshot, restored.snapshot);
     } finally { clone.close(); }
@@ -665,11 +757,11 @@ test('schema 37 workbooks and whole-sheet history are readable after the collabo
     body: { snapshot: secondSnapshot, version: doc.version, lockToken: whole.token },
   });
   await call(admin, doc, 'lock', 'DELETE', { body: { lockToken: whole.token } });
-  db.exec('DROP TABLE workbook_cell_changes; DROP TABLE workbook_cell_leases; DROP TABLE workbook_collaboration_state; DELETE FROM schema_migrations WHERE version IN (38,39)');
+  db.exec('DROP TABLE workbook_tool_operations; DROP TABLE workbook_cell_changes; DROP TABLE workbook_cell_leases; DROP TABLE workbook_collaboration_state; DELETE FROM schema_migrations WHERE version IN (38,39,40)');
   assert.equal(db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version, 37);
   initDatabase(db);
   initDatabase(db);
-  assert.equal(db.prepare('SELECT COUNT(*) AS copies FROM schema_migrations WHERE version IN (38,39)').get().copies, 2);
+  assert.equal(db.prepare('SELECT COUNT(*) AS copies FROM schema_migrations WHERE version IN (38,39,40)').get().copies, 3);
   const old = await call(editors[0], doc, 'detail', 'GET');
   assert.equal(old.version, secondVersion.version);
   assert.equal(old.snapshot.sheets[doc.sheetId].cellData[0][0].v, '旧库第二版');

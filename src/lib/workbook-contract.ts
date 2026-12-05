@@ -58,15 +58,26 @@ export type WorkbookCellChange = {
   col: number;
   version: number;
   cell: ICellData | null;
+  contentOnly?: boolean;
   origin: 'same-page' | 'same-account' | 'other-account';
 };
+export type WorkbookToolMutation = { id: string; params: Record<string, unknown> };
+export type WorkbookToolOperation = {
+  version: number;
+  origin: WorkbookCellChange['origin'];
+  mutations: WorkbookToolMutation[];
+};
+export type WorkbookToolSaveResult = { version: number };
 export type WorkbookCollaborationState = {
   version: number;
+  throughVersion: number;
   structuralVersion: number;
   locks: WorkbookCellLock[];
   presence: WorkbookCollaboratorPresence[];
   changes: WorkbookCellChange[];
+  toolOperations: WorkbookToolOperation[];
   requiresReload: boolean;
+  reloadReason?: 'history-unavailable' | 'future-version' | 'snapshot-change';
   reloadOrigin?: 'same-account' | 'other-account';
   exclusiveLock: WorkbookLock | null;
 };
@@ -88,8 +99,6 @@ export type WorkbookDetail = WorkbookSummary & {
   snapshot: WorkbookSnapshot;
   permissions: WorkbookPermission;
 };
-
-export type WorkbookToolsSave = { workbook: WorkbookDetail; merged: boolean };
 
 export type WorkbookVersion = {
   version: number;

@@ -42,7 +42,12 @@ export function applyCommittedCells(commands: ICommandService, workbook: Workboo
       batch = {};
       batches.set(sheetId, batch);
     }
-    (batch[row] ??= {})[col] = replacementCell(cell);
+    let replacement = cell;
+    if (change.contentOnly) {
+      const style = sheet.getCellRaw(row, col)?.s;
+      if (cell || style) replacement = { ...cell, s: style ?? null };
+    }
+    (batch[row] ??= {})[col] = replacementCell(replacement);
   }
   for (const [subUnitId, cellValue] of batches) {
     const params: ISetRangeValuesMutationParams = { unitId: workbook.getUnitId(), subUnitId, cellValue, isOverrideStyle: true };

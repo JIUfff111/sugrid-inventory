@@ -36,7 +36,9 @@ const { workspaceIdentityKey } = load('src/app/ClientLayout.tsx', {
   '@/components/WorkspaceContext': {},
   '@/lib/access': access,
   '@/lib/workbook-access': workbookAccess,
-  './data/workbook-view-position': load('src/app/data/workbook-view-position.ts'),
+  './data/workbook-view-position': load('src/app/data/workbook-view-position.ts', {
+    '../../lib/workbook-tool-coordinates': load('src/lib/workbook-tool-coordinates.ts'),
+  }),
 });
 const user = {
   id: 'experience-qa', username: 'experience-qa', role: 'warehouse_manager',
