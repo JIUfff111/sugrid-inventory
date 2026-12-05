@@ -1,10 +1,13 @@
-import type { WorkbookCellValue } from '@/lib/workbook-contract';
+import type { WorkbookCellChange, WorkbookCellValue } from '@/lib/workbook-contract';
 export type { WorkbookCellChange, WorkbookCellValue } from '@/lib/workbook-contract';
 
-export type WorkbookCellInput = {
+export type WorkbookCellCoordinate = {
   sheetId: string;
   row: number;
   col: number;
+};
+
+export type WorkbookCellInput = WorkbookCellCoordinate & {
   input?: string;
   clear?: boolean;
 };
@@ -17,6 +20,29 @@ export type WorkbookCollaborativeLockMarker = {
 };
 
 export type WorkbookCellMove = 'down' | 'up' | 'left' | 'right';
+
+export function workbookCellKey({ sheetId, row, col }: WorkbookCellCoordinate): string {
+  return JSON.stringify([sheetId, row, col]);
+}
+
+export function planWorkbookCellSync(
+  changes: readonly WorkbookCellChange[],
+  deferred: ReadonlyMap<string, WorkbookCellChange>,
+  hasDraft: boolean,
+) {
+  const pending = new Map(deferred);
+  const apply: WorkbookCellChange[] = [];
+  for (const change of changes) {
+    const key = workbookCellKey(change);
+    if (change.origin === 'same-account' && (!hasDraft || pending.has(key))) {
+      pending.set(key, change);
+    } else {
+      pending.delete(key);
+      apply.push(change);
+    }
+  }
+  return { pending, apply };
+}
 
 export function workbookCellAddress(row: number, col: number): string {
   let column = '';

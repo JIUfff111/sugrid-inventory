@@ -35,6 +35,7 @@ export type WorkbookCellChange = {
   col: number;
   version: number;
   cell: ICellData | null;
+  origin: 'same-page' | 'same-account' | 'other-account';
 };
 export type WorkbookCollaborationState = {
   version: number;

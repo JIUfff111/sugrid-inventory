@@ -28,6 +28,7 @@ let workspaceSearch;
 let workspaceHref;
 const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
+const { planWorkbookCellSync, workbookCellKey } = load('src/app/data/workbook-cell-client.ts', {});
 const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
 const DataPage = load('src/app/data/page.tsx', {
   'next/dynamic': { __esModule: true, default: () => noop },
@@ -118,11 +119,15 @@ assert.match(lockedHeader('other'), /aria-label="个人筛选"/);
 assert.doesNotMatch(lockedHeader('other'), /释放编辑权|正在编辑/);
 assert.match(renderHeader({ onReleaseEdit: noop, dirty: true }), /保存并释放编辑权/);
 assert.match(renderHeader({ editing: false, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
+const structuralUpdate = renderHeader({ editing: false, reloadRequired: true, onRefreshVersion: noop });
+assert.match(structuralUpdate, /更新表格/);
+assert.doesNotMatch(structuralUpdate, /查看新版/);
 assert.doesNotMatch(renderHeader({ editing: false, dirty: true, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
 const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, occupiedCells: ['每日记录 B7 · QA 同事'] });
 assert.match(viewingCollaboration, /协作编辑/);
 assert.match(viewingCollaboration, /整表操作/);
 assert.match(viewingCollaboration, /每日记录 B7 · QA 同事/);
+assert.match(viewingCollaboration, /1 格已占位/);
 assert.doesNotMatch(viewingCollaboration, /取得编辑权|开始编辑|退出协作/);
 assert.match(renderHeader({ editing: false, canEdit: true }), /可编辑/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
@@ -152,4 +157,18 @@ assert.match(layoutSource, /fullscreen/i, 'workspace layout must respond to full
 const afterSalesPage = fs.readFileSync(path.join(root, 'src/app/after-sales/page.tsx'), 'utf8');
 assert.doesNotMatch(afterSalesPage, /流程教程|AfterSalesTutorial|after-sales-tutorial-preference/,
   'after-sales page must not show the retired tutorial entry points');
+
+const sameAccount = { version: 2, sheetId: 'sheet', row: 0, col: 0, cell: { v: 'another device' }, origin: 'same-account' };
+const colleague = { ...sameAccount, version: 3, col: 1, cell: { v: 'colleague' }, origin: 'other-account' };
+const own = { ...colleague, version: 4, col: 2, cell: { v: 'this page' }, origin: 'same-page' };
+const idle = planWorkbookCellSync([sameAccount, colleague, own], new Map(), false);
+assert.deepEqual(idle.apply, [colleague, own]);
+assert.deepEqual([...idle.pending.values()], [sameAccount]);
+const laterColleague = { ...colleague, version: 5, col: 0 };
+const mixed = planWorkbookCellSync([laterColleague], idle.pending, false);
+assert.deepEqual(mixed.apply, [laterColleague]);
+assert.equal(mixed.pending.has(workbookCellKey(sameAccount)), false, 'viewing the newer version cannot undo a later visible change');
+assert.deepEqual(planWorkbookCellSync([sameAccount], new Map(), true).apply, [sameAccount]);
+const laterSameAccount = { ...sameAccount, version: 5 };
+assert.deepEqual([...planWorkbookCellSync([laterSameAccount], idle.pending, true).pending.values()], [laterSameAccount]);
 console.log('Data page grants, new-tab workbook views, workbook toolbar, and retired tutorial checks passed');

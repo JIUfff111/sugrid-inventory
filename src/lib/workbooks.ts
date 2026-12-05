@@ -335,15 +335,22 @@ export function getWorkbookCollaborationState(requestActor: Actor, id: string, s
     const exclusiveLock = summarizeLock(summaryRow,actor,sessionId);
     const locks = leases.filter(lease => lease.userId !== actor.id || lease.sessionId !== sessionId || lease.pageId !== pageId)
       .map(lease => collaborationCellLock(lease,actor,sessionId,pageId));
-    const changes = requiresReload ? null : readCellChanges(id,since,summaryRow.version);
+    const changes = requiresReload ? null : readCellChanges(id,since,summaryRow.version,actor.id,sessionId,pageId);
     return {version:summaryRow.version,structuralVersion:state.structuralVersion,locks,changes:changes ?? [],requiresReload:changes === null,exclusiveLock};
   })();
 }
-function readCellChanges(workbookId: string, since: number, through: number): WorkbookCellChange[] | null {
-  const rows = db.prepare(`SELECT version,sheetId,rowIndex,columnIndex,cell FROM workbook_cell_changes
-    WHERE workbookId=? AND version>? AND version<=? ORDER BY version LIMIT ?`).all(workbookId, since, through, WORKBOOK_COLLABORATION_MAX_CHANGES + 1) as Pick<ChangeRow,'version'|'sheetId'|'rowIndex'|'columnIndex'|'cell'>[];
+function readCellChanges(workbookId: string, since: number, through: number, actorId: string, sessionId: string, pageId: string): WorkbookCellChange[] | null {
+  const rows = db.prepare(`SELECT version,sheetId,rowIndex,columnIndex,cell,pageId,sessionId,createdBy FROM workbook_cell_changes
+    WHERE workbookId=? AND version>? AND version<=? ORDER BY version LIMIT ?`).all(workbookId, since, through, WORKBOOK_COLLABORATION_MAX_CHANGES + 1) as Pick<ChangeRow,'version'|'sheetId'|'rowIndex'|'columnIndex'|'cell'|'pageId'|'sessionId'|'createdBy'>[];
   if (rows.length > WORKBOOK_COLLABORATION_MAX_CHANGES || rows.length !== through-since) return null;
-  return rows.map(row => ({ sheetId:row.sheetId, row:row.rowIndex, col:row.columnIndex, version:row.version, cell:JSON.parse(row.cell) as ICellData|null }));
+  return rows.map(row => ({
+    sheetId:row.sheetId,
+    row:row.rowIndex,
+    col:row.columnIndex,
+    version:row.version,
+    cell:JSON.parse(row.cell) as ICellData|null,
+    origin:row.createdBy !== actorId ? 'other-account' : row.sessionId === sessionId && row.pageId === pageId ? 'same-page' : 'same-account',
+  }));
 }
 function validatePageId(value: unknown): string {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/u.test(value)) return fail('VALIDATION_ERROR', '页面标识无效');
@@ -367,6 +374,15 @@ function getCellLease(id: string, key: CellCoordinate) {
 function removeCellLease(id: string, key: CellLeaseIdentity, actor: Actor, sessionId: string, token: string) {
   db.prepare(`DELETE FROM workbook_cell_leases WHERE workbookId=? AND sheetId=? AND rowIndex=? AND columnIndex=?
     AND userId=? AND sessionId=? AND pageId=? AND tokenHash=?`).run(id,key.sheetId,key.row,key.col,actor.id,sessionId,key.pageId,hash(token));
+}
+function releasePreviousCellLease(id: string, key: CellLeaseIdentity, actor: Actor, sessionId: string, token: string) {
+  db.prepare(`DELETE FROM workbook_cell_leases WHERE workbookId=? AND userId=? AND sessionId=? AND pageId=? AND tokenHash=?
+    AND (sheetId<>? OR rowIndex<>? OR columnIndex<>?)`).run(id,actor.id,sessionId,key.pageId,hash(token),key.sheetId,key.row,key.col);
+}
+function validateOptionalCellLockToken(token: unknown): string | undefined {
+  if (token === undefined) return;
+  if (typeof token !== 'string' || !token.length || token.length > 200) return fail('VALIDATION_ERROR','编辑凭据无效');
+  return token;
 }
 function currentWorkbookActor(requestActor: Actor, sessionId?: string): Actor {
   // The route may have waited for a request body after loading the account.
@@ -392,11 +408,11 @@ function setStructuralVersion(id: string, version: number) {
 }
 export function applyWorkbookCollaborationAction(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
   const {action} = body;
-  if (action !== 'claim' && action !== 'renew' && action !== 'commit' && action !== 'release') {
+  if (action !== 'select' && action !== 'claim' && action !== 'renew' && action !== 'commit' && action !== 'release') {
     return fail('VALIDATION_ERROR','协作操作无效');
   }
   const key = parseCellLeaseIdentity(body);
-  return db.transaction(() => {
+  const result = db.transaction(() => {
     const actor = currentWorkbookActor(requestActor, sessionId);
     const row = getRow(actor,id);
     assertCategory(actor,row.category,true);
@@ -405,7 +421,7 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
       return { released: true };
     }
     const {structuralVersion} = getCollaborationRow(id);
-    const version = action === 'claim' || action === 'commit' ? validateVersion(body.baseVersion) : null;
+    const version = action === 'select' || action === 'claim' || action === 'commit' ? validateVersion(body.baseVersion) : null;
     const value = action === 'commit' ? validateCellValue(body.value) : null;
     const operationId = action === 'commit' ? validatePageId(body.operationId) : null;
     const operationHash = hash(JSON.stringify([key.sheetId,key.row,key.col,version,value]));
@@ -415,27 +431,48 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
         if (prior.createdBy !== actor.id || prior.sessionId !== sessionId || prior.pageId !== key.pageId || prior.operationHash !== operationHash) {
           fail('WORKBOOK_OPERATION_CONFLICT','此操作编号已用于其他提交',409);
         }
-        return {change:{sheetId:prior.sheetId,row:prior.rowIndex,col:prior.columnIndex,version:prior.version,cell:JSON.parse(prior.cell) as ICellData|null}};
+        return {change:{sheetId:prior.sheetId,row:prior.rowIndex,col:prior.columnIndex,version:prior.version,cell:JSON.parse(prior.cell) as ICellData|null,origin:'same-page'}};
       }
     }
     removeExpiredCellLeases(id);
     if (activeLease(id)) fail('WORKBOOK_LOCKED','当前有页面正在进行整表编辑',409,summarizeLock(row,actor,sessionId));
     const lease = getCellLease(id,key);
-    if (action === 'claim') {
-      if (lease) fail('WORKBOOK_CELL_LOCKED','该单元格正在编辑',409,collaborationCellLock(lease,actor,sessionId,key.pageId));
-      if (version! < structuralVersion || version! > row.version) fail('WORKBOOK_STRUCTURE_CHANGED','工作簿结构有变化，请查看新版后再编辑',409,{version:row.version,structuralVersion});
-      const cellVersion = latestCellVersion(id,key.sheetId,key.row,key.col,structuralVersion);
-      // Explicit recovery returns the value under the new lease for comparison before saving.
-      if (version! < cellVersion && body.reclaim !== true) fail('WORKBOOK_CELL_CONFLICT','该单元格已有新内容，请查看新版后再编辑',409,{version:row.version,cellVersion});
-      const snapshot = versionSnapshot(id,row.version);
-      sheetForCollaboration(snapshot,key.sheetId,key.row,key.col);
-      const cell = dataCell(snapshot,key.sheetId,key.row,key.col);
-      assertPlainCollaborationCell(cell);
-      const lockToken = randomBytes(32).toString('base64url');
-      const expiresAt = new Date(Date.now()+WORKBOOK_CELL_LEASE_MS).toISOString();
-      db.prepare(`INSERT INTO workbook_cell_leases (workbookId,sheetId,rowIndex,columnIndex,userId,sessionId,pageId,tokenHash,baseVersion,expiresAt)
-        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id,key.sheetId,key.row,key.col,actor.id,sessionId,key.pageId,hash(lockToken),cellVersion,expiresAt);
-      return {lockToken,expiresAt,baseVersion:cellVersion,cell} satisfies WorkbookCellClaim;
+    if (action === 'select' || action === 'claim') {
+      const selecting = action === 'select';
+      const currentToken = selecting ? validateOptionalCellLockToken(body.lockToken) : undefined;
+      const previousToken = selecting ? validateOptionalCellLockToken(body.previousLockToken) : undefined;
+      if (previousToken) releasePreviousCellLease(id,key,actor,sessionId,previousToken);
+      try {
+        const ownSelection = selecting && lease?.userId === actor.id && lease.sessionId === sessionId && lease.pageId === key.pageId;
+        if (lease && !ownSelection) fail('WORKBOOK_CELL_LOCKED','该单元格正在编辑',409,collaborationCellLock(lease,actor,sessionId,key.pageId));
+        if (selecting && db.prepare(`SELECT 1 FROM workbook_cell_leases WHERE workbookId=? AND userId=? AND sessionId=? AND pageId=?
+          AND (sheetId<>? OR rowIndex<>? OR columnIndex<>?)`).get(id,actor.id,sessionId,key.pageId,key.sheetId,key.row,key.col)) {
+          fail('WORKBOOK_CELL_LOCK_LOST','页面的单元格占位已更换，请重新选择',409);
+        }
+        if (ownSelection && currentToken && lease.tokenHash !== hash(currentToken)) {
+          fail('WORKBOOK_CELL_LOCK_LOST','页面的单元格占位已更换，请重新选择',409);
+        }
+        if (version! < structuralVersion || version! > row.version) fail('WORKBOOK_STRUCTURE_CHANGED','工作簿结构有变化，请查看新版后再编辑',409,{version:row.version,structuralVersion});
+        const cellVersion = latestCellVersion(id,key.sheetId,key.row,key.col,structuralVersion);
+        // Select returns the current value. An edit claim against an older value requires explicit recovery.
+        if (!selecting && version! < cellVersion && body.reclaim !== true) fail('WORKBOOK_CELL_CONFLICT','该单元格已有新内容，请查看新版后再编辑',409,{version:row.version,cellVersion});
+        const snapshot = versionSnapshot(id,row.version);
+        sheetForCollaboration(snapshot,key.sheetId,key.row,key.col);
+        const cell = dataCell(snapshot,key.sheetId,key.row,key.col);
+        assertPlainCollaborationCell(cell);
+        // With no current token, the same page can reissue it after a lost selection response.
+        const lockToken = ownSelection && currentToken ? currentToken : randomBytes(32).toString('base64url');
+        const expiresAt = new Date(Date.now()+WORKBOOK_CELL_LEASE_MS).toISOString();
+        db.prepare(`INSERT INTO workbook_cell_leases (workbookId,sheetId,rowIndex,columnIndex,userId,sessionId,pageId,tokenHash,baseVersion,expiresAt)
+          VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(workbookId,sheetId,rowIndex,columnIndex) DO UPDATE SET
+          tokenHash=excluded.tokenHash,baseVersion=excluded.baseVersion,expiresAt=excluded.expiresAt`)
+          .run(id,key.sheetId,key.row,key.col,actor.id,sessionId,key.pageId,hash(lockToken),cellVersion,expiresAt);
+        return {lockToken,expiresAt,baseVersion:cellVersion,cell} satisfies WorkbookCellClaim;
+      } catch (error) {
+        // Moving away releases the previous cell even if the newly selected cell cannot be reserved.
+        if (selecting && error instanceof WorkbookError) return error;
+        throw error;
+      }
     }
     const lockToken = body.lockToken;
     if (typeof lockToken !== 'string' || lockToken.length > 200 || !lease || lease.userId !== actor.id || lease.sessionId !== sessionId ||
@@ -470,8 +507,10 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
         .run(id,row.version,id,row.version,id,row.version);
     }
     removeCellLease(id,key,actor,sessionId,lockToken);
-    return {change:{sheetId:key.sheetId,row:key.row,col:key.col,version:next,cell} satisfies WorkbookCellChange};
+    return {change:{sheetId:key.sheetId,row:key.row,col:key.col,version:next,cell,origin:'same-page'} satisfies WorkbookCellChange};
   }).immediate();
+  if (result instanceof WorkbookError) throw result;
+  return result;
 }
 export function getWorkbookLockStatus(requestActor: Actor, id: string, sessionId: string): WorkbookLockStatus {
   return db.transaction(() => {

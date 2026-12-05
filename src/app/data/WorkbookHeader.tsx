@@ -23,7 +23,7 @@ export function workbookLockText(lock: WorkbookLock): string {
 }
 
 export default function WorkbookHeader({
-  workbook, status, dirty, editing, canEdit = false, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, personalFilterCount = 0, collaborativeMode = false, occupiedCells = [],
+  workbook, status, dirty, editing, canEdit = false, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, reloadRequired, personalFilterCount = 0, collaborativeMode = false, occupiedCells = [],
   onBack, onSave, onReleaseEdit, onRefreshVersion, onPersonalFilter, onEnterExclusive, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
 }: {
   workbook: WorkbookSummary;
@@ -37,6 +37,7 @@ export default function WorkbookHeader({
   fullscreen: boolean;
   newTabHref?: string;
   newerVersion?: boolean;
+  reloadRequired?: boolean;
   personalFilterCount?: number;
   collaborativeMode?: boolean;
   occupiedCells?: string[];
@@ -91,8 +92,8 @@ export default function WorkbookHeader({
       {editing && <button type="button" className={`${iconButton} gap-1 px-1.5 sm:px-2`} disabled={!dirty || status === 'saving'} onClick={onSave} title="保存（Ctrl+S）" aria-label="保存">
         <Save className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">保存</span>
       </button>}
-      {occupiedCells.length > 0 && <span role="status" className="hidden max-w-44 truncate text-xs text-primary lg:inline" title={occupiedCells.join('；')}>{occupiedCells.length} 格正在编辑</span>}
-      {newerVersion && !editing && !dirty && <button type="button" className={iconButton + ' px-1.5 text-xs text-primary sm:px-2'} disabled={busy} onClick={onRefreshVersion}>查看新版</button>}
+      {occupiedCells.length > 0 && <span role="status" className="hidden max-w-44 truncate text-xs text-primary lg:inline" title={occupiedCells.join('；')}>{occupiedCells.length} 格已占位</span>}
+      {(newerVersion || reloadRequired) && !editing && !dirty && <button type="button" className={iconButton + ' px-1.5 text-xs text-primary sm:px-2'} disabled={busy} onClick={onRefreshVersion}>{newerVersion ? '查看新版' : '更新表格'}</button>}
       {onPersonalFilter && <button type="button" className={iconButton + (personalFilterCount ? ' bg-primary/8 text-primary' : '') + ' gap-1 px-1.5 sm:px-2'} disabled={busy} aria-label="个人筛选" title={personalFilterCount ? '个人筛选已启用 · 仅自己可见' : '个人筛选 · 仅自己可见'} onClick={onPersonalFilter}>
         <Funnel className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">个人筛选</span>
       </button>}
@@ -120,7 +121,7 @@ export default function WorkbookHeader({
             <p>版本 {workbook.version} · {formatDisplayDateTime(workbook.updatedAt)}</p>
             <p className="break-words">{workbook.updatedByName}</p>
             {lockText && <p className="break-words">{lockText}</p>}
-            {occupiedCells.length > 0 && <ul aria-label="正在编辑的单元格" className="mt-1 max-h-40 space-y-0.5 overflow-y-auto">{occupiedCells.map((cell, index) => <li key={index}>{cell}</li>)}</ul>}
+            {occupiedCells.length > 0 && <ul aria-label="已占位的单元格" className="mt-1 max-h-40 space-y-0.5 overflow-y-auto">{occupiedCells.map((cell, index) => <li key={index}>{cell}</li>)}</ul>}
           </div>
           {!editing && onEnterExclusive && <button type="button" className={menuButton} disabled={busy || !!workbook.lock} onClick={() => closeOptions(onEnterExclusive)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />整表操作</button>}
           {editing && onReleaseEdit && <button type="button" className={menuButton} disabled={busy || status === 'saving'} onClick={() => closeOptions(onReleaseEdit)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />{dirty ? '保存并释放编辑权' : '释放编辑权'}</button>}

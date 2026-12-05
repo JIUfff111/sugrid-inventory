@@ -20,7 +20,7 @@ import '@univerjs/preset-sheets-filter/lib/index.css';
 import '@univerjs/preset-sheets-sort/lib/index.css';
 import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
 import { attachPersonalWorkbookFilters, type WorkbookPersonalFilter, type WorkbookPersonalFilterContext } from './workbook-personal-filter';
-import { inlineWorkbookCellValue, newWorkbookOperationId, workbookCellAddress, type WorkbookCellValue, type WorkbookCollaborativeLockMarker, type WorkbookCellChange, type WorkbookCellInput, type WorkbookCellMove } from './workbook-cell-client';
+import { inlineWorkbookCellValue, newWorkbookOperationId, workbookCellAddress, workbookCellKey, type WorkbookCellValue, type WorkbookCollaborativeLockMarker, type WorkbookCellChange, type WorkbookCellCoordinate, type WorkbookCellInput, type WorkbookCellMove } from './workbook-cell-client';
 import { applyCommittedCells, committedCellOption } from './workbook-editor-collaboration';
 import { attachWorkbookViewPosition, type WorkbookViewPosition } from './workbook-view-position';
 
@@ -33,16 +33,18 @@ export interface WorkbookEditorHandle {
   getPersonalFilterContext(): WorkbookPersonalFilterContext | null;
   setPersonalFilter(filter: WorkbookPersonalFilter | null): boolean;
   applyCollaborativeChanges(changes: readonly WorkbookCellChange[]): boolean;
+  loseCellLease(token: string): void;
 }
 
 export interface WorkbookEditorCollaboration {
   canEdit?: boolean;
   onDraftChange?(dirty: boolean): void;
+  onSelection(location: WorkbookCellCoordinate | null): void;
   onBlocked?(message: string): void;
   beginEdit(location: WorkbookCellInput, reclaim?: boolean): Promise<{ token: string; baseVersion: number; cell: ICellData | null } | null>;
   commitEdit(input: { location: WorkbookCellInput; lockToken: string; baseVersion: number; operationId: string; value: WorkbookCellValue }): Promise<WorkbookCellChange>;
   cancelEdit(location: WorkbookCellInput, lockToken: string): Promise<void>;
-  refreshAfterCommit(): Promise<void>;
+  afterCommit(): void;
   locks: readonly WorkbookCollaborativeLockMarker[];
 }
 
@@ -90,7 +92,7 @@ function initialCellText(cell: ICellData | null) {
 function CellLockLabel({ popup }: { popup: { extraProps?: { editorName?: string; address?: string } } }) {
   const { editorName, address } = popup.extraProps ?? {};
   return <span className="pointer-events-none block max-w-44 truncate rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm"
-    aria-hidden="true" title={address + ' · ' + editorName + ' 正在编辑'}>{editorName}</span>;
+    aria-hidden="true" title={address + ' · ' + editorName + ' 已占位'}>{editorName}</span>;
 }
 
 /** Univer's local role map belongs to this editor session, not the saved document. */
@@ -126,6 +128,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const draftRect = useRef<((location: WorkbookCellInput) => CSSProperties | undefined) | null>(null);
   const moveGridSelection = useRef<((location: WorkbookCellInput, move: WorkbookCellMove) => boolean) | null>(null);
   const focusGrid = useRef<(() => void) | null>(null);
+  const notifySelection = useRef<(() => void) | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setToolsVisibility = useRef<((visible: boolean) => void) | null>(null);
   const modeQueue = useRef<Promise<void>>(Promise.resolve());
@@ -179,6 +182,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         if (queued.move) void submitCollaborativeEdit(queued.move);
       } catch { /* Do not leave the committed cell in an error state for a queued edit. */ }
     }
+    notifySelection.current?.();
   };
 
   const releaseDraft = (move?: WorkbookCellMove, returnFocus = false) => {
@@ -278,15 +282,11 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       return;
     }
     if (!alive.current) return;
-    let applied = false;
-    try { applied = applyChangesRef.current?.([committed]) === true; }
-    catch { applied = false; }
+    try { applyChangesRef.current?.([committed]); }
+    catch { /* The collaboration feed retries applying the saved change. */ }
     const stillFocused = returnFocus && document.activeElement === input.current;
     closeDraft(stillFocused ? move : undefined, stillFocused);
-    if (!applied && !draftRef.current) {
-      try { await controller.refreshAfterCommit(); }
-      catch { reportCollaborationNotice('单元格已保存。请查看新版以更新当前表格。'); }
-    }
+    controller.afterCommit();
   };
 
   useEffect(() => {
@@ -367,6 +367,23 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       const collaborationService = injector.get(ICommandService);
       const renders = injector.get(IRenderManagerService);
       let editorFocus: HTMLElement | null = null;
+      let selectionEngaged = false;
+      let selectionFrame = 0;
+      const emitSelection = () => {
+        if (!selectionEngaged || selectionFrame) return;
+        selectionFrame = window.requestAnimationFrame(() => {
+          selectionFrame = 0;
+          const sheet = workbook.getActiveSheet();
+          const cell = workbook.getActiveCell();
+          const range = workbook.getActiveRange()?.getRange();
+          const single = range && range.startRow === range.endRow && range.startColumn === range.endColumn;
+          collaborationRef.current?.onSelection(sheet && cell && single ? {
+            sheetId: sheet.getSheetId(), row: cell.getRow(), col: cell.getColumn(),
+          } : null);
+        });
+      };
+      notifySelection.current = emitSelection;
+      const selectionChanged = univerAPI.addEvent(univerAPI.Event.SelectionChanged, emitSelection);
       focusGrid.current = () => {
         const grid = editorFocus?.isConnected ? editorFocus : target.querySelector<HTMLElement>('#' + hiddenCellEditorId);
         grid?.focus({ preventScroll: true });
@@ -447,6 +464,11 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         const fromPointer = pointer && cursor?.sheetId === sheetId;
         const row = fromPointer ? cursor.row : active.getRow();
         const col = fromPointer ? cursor.col : active.getColumn();
+        const occupant = collaborationRef.current?.locks.find(lock => lock.sheetId === sheetId && lock.row === row && lock.col === col);
+        if (occupant) {
+          reportCollaborationNotice(`${workbookCellAddress(row, col)} 已由 ${occupant.editorName} 占位。`);
+          return;
+        }
         if (sheet.getSheet().getMergedCell(row, col)) {
           reportCollaborationNotice('修改合并单元格请使用「整表操作」。');
           return;
@@ -459,6 +481,8 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       };
       const pointer = univerAPI.addEvent(univerAPI.Event.CellPointerDown, event => {
         cursorRef.current = { sheetId: event.worksheet.getSheetId(), row: event.row, col: event.column };
+        selectionEngaged = true;
+        emitSelection();
         window.requestAnimationFrame(() => {
           if (!draftRef.current) focusGrid.current?.();
         });
@@ -487,6 +511,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       );
       handleGridKey = event => {
         if (collaborationRef.current?.canEdit !== true || !isGridInput(event.target)) return;
+        selectionEngaged = true;
         const key = event.key;
         if ((event.ctrlKey || event.metaKey) && ['v', 'x', 'z', 'y', 'd', 'r'].includes(key.toLowerCase())) {
           event.preventDefault();
@@ -548,13 +573,14 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         if (draftRef.current) void submitCollaborativeEdit();
         recalculatePersonalFilter();
         updateLockLabels();
+        emitSelection();
       });
       const appliedVersions = new Map<string, number>();
       const applyChanges: WorkbookEditorHandle['applyCollaborativeChanges'] = changes => {
         const latest = new Map<string, WorkbookCellChange>();
         try {
           for (const change of changes) {
-            const key = JSON.stringify([change.sheetId, change.row, change.col]);
+            const key = workbookCellKey(change);
             if (change.version <= (latest.get(key)?.version ?? appliedVersions.get(key) ?? 0)) continue;
             latest.set(key, change);
           }
@@ -572,6 +598,9 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       applyChangesRef.current = applyChanges;
       dispose = () => {
         if (filterFrame) window.cancelAnimationFrame(filterFrame);
+        if (selectionFrame) window.cancelAnimationFrame(selectionFrame);
+        selectionChanged.dispose();
+        notifySelection.current = null;
         target.removeEventListener('dblclick', onDoubleClick, true);
         observer.disconnect();
         editorScroll.dispose();
@@ -595,6 +624,11 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         snapshot: () => durableWorkbookSnapshot(workbook.save()),
         finishCellEdit: () => workbook.isCellEditing() ? workbook.endEditingAsync(true) : Promise.resolve(true),
         applyCollaborativeChanges: applyChanges,
+        loseCellLease: token => {
+          const current = draftRef.current;
+          if (current?.token !== token || current.phase === 'saving') return;
+          updateDraft({ ...current, phase: 'lost', token: undefined, error: '单元格占位已失效，输入已保留。' });
+        },
         getPersonalFilterContext: () => {
           const sheet = workbook.getActiveSheet();
           if (!sheet) return null;

@@ -109,11 +109,13 @@ function setup(db) {
   });
   const claim = (page, doc, row, col, baseVersion = doc.version, status, code) =>
     act(page, doc, 'claim', row, col, { baseVersion }, status, code);
+  const select = (page, doc, row, col, data = {}, status, code) =>
+    act(page, doc, 'select', row, col, { baseVersion: doc.version, ...data }, status, code);
   const readChanges = (page, doc, since, status, code) => call(page, doc, 'collaboration', 'GET', {
     query: { since, pageId: page?.pageId ?? randomUUID() }, status, code,
   });
   return {
-    admin: newPage(adminId), editors, newPage, setAccess, workbook, call, act, claim, readChanges, xlsx,
+    admin: newPage(adminId), editors, newPage, setAccess, workbook, call, act, claim, select, readChanges, xlsx,
     reader: newPage('qa-collaboration-13'), denied: newPage('qa-collaboration-14'),
   };
 }
@@ -121,7 +123,7 @@ function setup(db) {
 test('workbook cell collaboration', async t => {
   const db = new Database(':memory:');
   t.after(() => db.close());
-  const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, readChanges, xlsx } = setup(db);
+  const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, select, readChanges, xlsx } = setup(db);
   const [first, second] = editors;
 
   await t.test('twelve logged-in editors save distinct cells from one starting version', async () => {
@@ -146,14 +148,51 @@ test('workbook cell collaboration', async t => {
     editors.forEach((_, index) => assert.equal(cells[index][1].v, '第 ' + (index + 1) + ' 位编辑者'));
     assert.equal(final.version, doc.version + 12);
     assert.equal(new Set(commits.map(commit => commit.change.version)).size, 12);
+    assert(commits.every(commit => commit.change.origin === 'same-page'));
     const feed = await readChanges(second, doc, doc.version);
     assert.equal(feed.requiresReload, false);
     assert.equal(feed.structuralVersion, doc.version);
     assert.equal(feed.locks.length, 0);
     assert.deepEqual(feed.changes.map(change => change.version), Array.from({ length: 12 }, (_, index) => doc.version + index + 1));
+    assert.deepEqual(feed.changes.map(change => change.origin), Array.from({ length: 12 }, (_, index) => index === 1 ? 'same-page' : 'other-account'));
     for (const change of feed.changes) assert.equal(change.cell.v, cells[change.row][change.col].v);
     const history = await call(admin, doc, 'history', 'GET');
     assert.deepEqual(history.items.map(item => item.version), [final.version, ...feed.changes.slice(0, -1).reverse().map(item => item.version), doc.version]);
+  });
+
+  await t.test('change origins distinguish the current page, another page on the same account, and another account without exposing identifiers', async () => {
+    const doc = workbook('协作提交来源');
+    const sameAccountOtherPage = { ...first, pageId: randomUUID() };
+    const sameAccountOtherSession = { ...newPage(first.id), pageId: first.pageId };
+    const locked = await claim(first, doc, 0, 0);
+    const operationId = randomUUID();
+    const commit = await act(first, doc, 'commit', 0, 0, {
+      lockToken: locked.lockToken,
+      baseVersion: locked.baseVersion,
+      operationId,
+      value: '来源标记内容',
+    });
+    assert.equal(commit.change.origin, 'same-page');
+    assert.deepEqual(await act(first, doc, 'commit', 0, 0, {
+      lockToken: locked.lockToken,
+      baseVersion: locked.baseVersion,
+      operationId,
+      value: '来源标记内容',
+    }), commit);
+
+    const feeds = await Promise.all([
+      readChanges(first, doc, doc.version),
+      readChanges(sameAccountOtherPage, doc, doc.version),
+      readChanges(sameAccountOtherSession, doc, doc.version),
+      readChanges(second, doc, doc.version),
+    ]);
+    assert.deepEqual(feeds.map(feed => feed.changes[0].origin), [
+      'same-page', 'same-account', 'same-account', 'other-account',
+    ]);
+    const { sessionId } = db.prepare('SELECT sessionId FROM workbook_cell_changes WHERE workbookId=?').get(doc.id);
+    const serialized = JSON.stringify([commit, ...feeds]);
+    assert(!serialized.includes(first.pageId), 'responses do not expose the submitter’s page identifier');
+    assert(!serialized.includes(sessionId), 'responses do not expose the submitter’s session identifier');
   });
 
   await t.test('one coordinate is exclusive across users, tabs and sessions, then can be claimed again', async () => {
@@ -177,6 +216,73 @@ test('workbook cell collaboration', async t => {
     const other = await claim(second, doc, 3, 2);
     assert.notEqual(other.lockToken, lock.lockToken);
     assert.equal((await readChanges(first, doc, doc.version)).version, doc.version, 'release does not create a version');
+  });
+
+  await t.test('selection appears before edits, follows the page, and releases the old cell even when the next is occupied', async () => {
+    const doc = workbook('选择单元格即占位', sheet => { sheet.cellData[3] = { 2: { v: '已有内容' } }; });
+    const anotherTab = { ...first, pageId: randomUUID() };
+    const anotherSession = { ...newPage(first.id), pageId: first.pageId };
+    const selected = await select(first, doc, 3, 2);
+    assert.equal(selected.baseVersion, doc.version);
+    assert.equal(selected.cell.v, '已有内容');
+    assert(Number.isFinite(Date.parse(selected.expiresAt)));
+    assert.deepEqual((await readChanges(first, doc, doc.version)).locks, []);
+    for (const [page, owner] of [[anotherTab, 'same-account'], [anotherSession, 'same-account'], [second, 'other']]) {
+      const status = await readChanges(page, doc, doc.version);
+      assert.deepEqual(status.locks.map(({ row, col, owner: lockOwner }) => [row, col, lockOwner]), [[3, 2, owner]]);
+      assert.deepEqual(status.changes, []);
+      const conflict = await select(page, doc, 3, 2, { previousLockToken: selected.lockToken }, 409, 'WORKBOOK_CELL_LOCKED');
+      assert.equal(conflict.details.owner, owner);
+    }
+    const otherTabSelection = await select(anotherTab, doc, 3, 3, { previousLockToken: selected.lockToken });
+    assert.equal((await readChanges(second, doc, doc.version)).locks.length, 2);
+    await act(anotherTab, doc, 'release', 3, 3, { lockToken: otherTabSelection.lockToken });
+    const renewed = await select(first, doc, 3, 2, { lockToken: selected.lockToken });
+    assert.equal(renewed.lockToken, selected.lockToken);
+    const lostResponse = await select(first, doc, 3, 3, { previousLockToken: renewed.lockToken });
+    const moved = await select(first, doc, 3, 3, { previousLockToken: renewed.lockToken });
+    assert.notEqual(moved.lockToken, renewed.lockToken);
+    assert.notEqual(moved.lockToken, lostResponse.lockToken);
+    await act(first, doc, 'renew', 3, 3, { lockToken: lostResponse.lockToken }, 409, 'WORKBOOK_CELL_LOCK_LOST');
+    assert.deepEqual((await readChanges(second, doc, doc.version)).locks.map(({ row, col }) => [row, col]), [[3, 3]]);
+    await select(first, doc, 3, 2, { previousLockToken: selected.lockToken }, 409, 'WORKBOOK_CELL_LOCK_LOST');
+    await act(first, doc, 'release', 3, 3, { lockToken: selected.lockToken });
+    assert.deepEqual((await readChanges(second, doc, doc.version)).locks.map(({ col }) => col), [3]);
+
+    const occupied = await select(second, doc, 3, 4);
+    await select(first, doc, 3, 4, { previousLockToken: moved.lockToken }, 409, 'WORKBOOK_CELL_LOCKED');
+    assert.deepEqual((await readChanges(second, doc, doc.version)).locks, []);
+    assert.deepEqual((await readChanges(first, doc, doc.version)).locks.map(({ col }) => col), [4]);
+    await act(second, doc, 'release', 3, 4, { lockToken: occupied.lockToken });
+    assert.equal((await readChanges(first, doc, doc.version)).version, doc.version);
+  });
+
+  await t.test('selection reads the current cell version and can commit until its lease expires', async () => {
+    const doc = workbook('选择时取得当前版本');
+    const firstWrite = await claim(second, doc, 1, 1);
+    const committed = await act(second, doc, 'commit', 1, 1, {
+      lockToken: firstWrite.lockToken, baseVersion: firstWrite.baseVersion, operationId: randomUUID(), value: '前一用户的新值',
+    });
+    const selected = await select(first, doc, 1, 1);
+    assert.equal(selected.baseVersion, committed.change.version);
+    assert.equal(selected.cell.v, '前一用户的新值');
+    const saved = await act(first, doc, 'commit', 1, 1, {
+      lockToken: selected.lockToken, baseVersion: selected.baseVersion, operationId: randomUUID(), value: '占位持有人提交',
+    });
+    assert.equal(saved.change.cell.v, '占位持有人提交');
+    assert.deepEqual((await readChanges(second, doc, doc.version)).locks, []);
+
+    const expired = await select(first, doc, 1, 1);
+    db.prepare("UPDATE workbook_cell_leases SET expiresAt='2000-01-01T00:00:00.000Z' WHERE workbookId=?").run(doc.id);
+    assert.deepEqual((await readChanges(second, doc, doc.version)).locks, []);
+    const replacement = await select(second, doc, 1, 1);
+    assert.notEqual(replacement.lockToken, expired.lockToken);
+    await act(first, doc, 'renew', 1, 1, { lockToken: expired.lockToken }, 409, 'WORKBOOK_CELL_LOCK_LOST');
+    await act(first, doc, 'commit', 1, 1, {
+      lockToken: expired.lockToken, baseVersion: expired.baseVersion, operationId: randomUUID(), value: '过期占位提交',
+    }, 409, 'WORKBOOK_CELL_LOCK_LOST');
+    await act(second, doc, 'release', 1, 1, { lockToken: replacement.lockToken });
+    assert.equal((await call(first, doc, 'detail', 'GET')).version, saved.change.version);
   });
 
   await t.test('expired and stale editors cannot overwrite a committed value', async () => {
@@ -402,7 +508,7 @@ test('schema 37 workbooks and whole-sheet history are readable after the collabo
   const feed = await readChanges(editors[1], doc, old.version);
   assert.equal(feed.requiresReload, false);
   assert.equal(feed.structuralVersion, old.version);
-  assert.deepEqual(feed.changes, [commit.change]);
+  assert.deepEqual(feed.changes, [{ ...commit.change, origin: 'other-account' }]);
   assert.deepEqual((await call(admin, doc, 'history', 'GET')).items.map(item => item.version), [3, 2, 1]);
   assert.deepEqual(db.pragma('foreign_key_check'), []);
 });

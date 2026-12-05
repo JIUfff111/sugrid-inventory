@@ -13,8 +13,8 @@ import type { WorkbookCellClaim, WorkbookCellChange, WorkbookCollaborationState,
 import type { WorkbookEditorCollaboration, WorkbookEditorHandle, WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './WorkbookEditor';
 import WorkbookHeader, { workbookLockText, type WorkbookSaveStatus } from './WorkbookHeader';
 import WorkbookPersonalFilterDialog from './WorkbookPersonalFilterDialog';
-import type { WorkbookCellInput } from './workbook-cell-client';
-import { newWorkbookOperationId, workbookCellAddress } from './workbook-cell-client';
+import type { WorkbookCellCoordinate } from './workbook-cell-client';
+import { newWorkbookOperationId, planWorkbookCellSync, workbookCellAddress, workbookCellKey } from './workbook-cell-client';
 import { clearWorkbookView, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition } from './workbook-view-position';
 
 const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
@@ -37,11 +37,14 @@ const fileName = (value: string) => value.replace(/[\\/:*?"<>|]/g, '_').slice(0,
 const workbookTabHref = (id: string) => `/data?workbook=${encodeURIComponent(id)}`;
 const workbookApi = (id: string) => '/api/workbooks/' + encodeURIComponent(id);
 const cellApi = (id: string) => workbookApi(id) + '/collaboration';
-const cellBody = ({ sheetId, row, col }: WorkbookCellInput, pageId: string) => ({ sheetId, row, col, pageId });
-type CellHold = { id: string; location: WorkbookCellInput; token: string };
+const cellBody = ({ sheetId, row, col }: WorkbookCellCoordinate, pageId: string) => ({ sheetId, row, col, pageId });
+type CellHold = { id: string; location: WorkbookCellCoordinate; claim: WorkbookCellClaim };
+function cellHoldIsCurrent(hold: CellHold) {
+  return Date.parse(hold.claim.expiresAt) > Date.now() + 1000;
+}
 function releaseCell(hold: CellHold, pageId: string) {
   return fetch(cellApi(hold.id), {
-    ...json('POST', { ...cellBody(hold.location, pageId), action: 'release', lockToken: hold.token }),
+    ...json('POST', { ...cellBody(hold.location, pageId), action: 'release', lockToken: hold.claim.lockToken }),
     keepalive: true,
   }).catch(() => {});
 }
@@ -73,11 +76,10 @@ export default function DataPage() {
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState('');
   const [lease, setLease] = useState<WorkbookLease | null>(null);
-  const [hasEdited, setHasEdited] = useState(false);
   const [collaborationStatus, setCollaborationStatus] = useState<WorkbookCollaborationState | null>(null);
   const [cellDraft, setCellDraft] = useState(false);
   const [cellHold, setCellHold] = useState<CellHold | null>(null);
-  const [availableVersion, setAvailableVersion] = useState(0);
+  const [pendingCellCount, setPendingCellCount] = useState(0);
   const [releasing, setReleasing] = useState(false);
   const [dirty, setDirty] = useState(false);
   const canCollaborate = access.access === 'edit' && !lease && !dirty;
@@ -102,11 +104,19 @@ export default function DataPage() {
   const editor = useRef<WorkbookEditorHandle | null>(null);
   const personalFilters = useRef(new Map<string, WorkbookPersonalFilter>());
   const cellHoldRef = useRef<CellHold | null>(null);
+  const cellDraftRef = useRef(false);
   const cellRequesting = useRef(false);
+  const selectionSequence = useRef(0);
+  const cellQueue = useRef<Promise<unknown>>(Promise.resolve());
   const draft = useRef<WorkbookSnapshot | null>(null);
   const leaseRef = useRef<WorkbookLease | null>(null);
   const openedId = useRef<string | null>(null);
   const versionRef = useRef(1);
+  const syncCursor = useRef(1);
+  const syncGeneration = useRef(0);
+  const pendingCellChanges = useRef(new Map<string, WorkbookCellChange>());
+  const queuedCommitVersions = useRef(new Map<string, number>());
+  const syncCells = useRef<(() => Promise<void>) | null>(null);
   const editSequence = useRef(0);
   const savedSequence = useRef(0);
   const saving = useRef(false);
@@ -118,6 +128,44 @@ export default function DataPage() {
   const visibleTools = fullscreen ? fullscreenToolsVisible : toolsVisible;
   const immersive = fullscreen && active && Boolean(detail) && access.access !== 'none';
   useWorkspaceDirty(dirty || cellDraft);
+
+  const resetCellSync = useCallback((version: number) => {
+    syncGeneration.current += 1;
+    syncCursor.current = version;
+    pendingCellChanges.current.clear();
+    queuedCommitVersions.current.clear();
+    setPendingCellCount(0);
+    setCollaborationStatus(null);
+  }, [setCollaborationStatus, setPendingCellCount]);
+
+  const clearCellHold = useCallback(async () => {
+    const hold = cellHoldRef.current;
+    cellHoldRef.current = null;
+    setCellHold(null);
+    if (hold) await releaseCell(hold, pageId);
+  }, [pageId, setCellHold]);
+
+  const queueCellAction = useCallback(<T,>(action: () => Promise<T>) => {
+    const next = cellQueue.current.then(action);
+    cellQueue.current = next.catch(() => {});
+    return next;
+  }, []);
+
+  const releaseSelection = useCallback(() => {
+    selectionSequence.current += 1;
+    return queueCellAction(clearCellHold);
+  }, [clearCellHold, queueCellAction]);
+
+  useEffect(() => {
+    const releaseIdleCell = () => {
+      if ((!active || access.access !== 'edit' || document.visibilityState === 'hidden') && !cellDraftRef.current) {
+        void releaseSelection();
+      }
+    };
+    releaseIdleCell();
+    document.addEventListener('visibilitychange', releaseIdleCell);
+    return () => document.removeEventListener('visibilitychange', releaseIdleCell);
+  }, [access.access, active, releaseSelection]);
 
   const exitFullscreen = useCallback(() => {
     fullscreenAttempt.current += 1;
@@ -251,25 +299,29 @@ export default function DataPage() {
     const sync = async () => {
       if (pending || leaseRef.current || document.visibilityState === 'hidden') return;
       pending = true;
-      const since = versionRef.current;
+      const since = syncCursor.current;
+      const generation = syncGeneration.current;
       try {
         const result = await request<WorkbookCollaborationState>(
           cellApi(id) + '?since=' + since + '&pageId=' + encodeURIComponent(pageId),
           { signal: controller.signal },
         );
-        if (controller.signal.aborted || openedId.current !== id || leaseRef.current || versionRef.current !== since) return;
-        let next = result;
-        if (hasEdited && canCollaborate && !result.requiresReload && !result.exclusiveLock && result.version > since) {
-          if (result.changes.length && !editor.current?.applyCollaborativeChanges(result.changes)) {
-            next = { ...result, requiresReload: true };
-          } else {
-            versionRef.current = result.version;
-            setDetail(current => current?.id === id ? { ...current, version: result.version, lock: result.exclusiveLock } : current);
-          }
-        }
-        setCollaborationStatus(next);
-        setAvailableVersion(result.version);
+        if (controller.signal.aborted || openedId.current !== id || leaseRef.current || syncGeneration.current !== generation || syncCursor.current !== since) return;
+        setCollaborationStatus(result);
         setDetail(current => current?.id === id ? { ...current, lock: result.exclusiveLock } : current);
+        if (result.requiresReload || result.version <= since || !editor.current) return;
+        const { pending, apply } = planWorkbookCellSync(result.changes, pendingCellChanges.current, cellDraftRef.current);
+        if (apply.length && !editor.current.applyCollaborativeChanges(apply)) return;
+        syncCursor.current = result.version;
+        pendingCellChanges.current = pending;
+        setPendingCellCount(pending.size);
+        for (const [key, version] of queuedCommitVersions.current) {
+          if (version <= result.version) queuedCommitVersions.current.delete(key);
+        }
+        if (!pending.size) {
+          versionRef.current = result.version;
+          setDetail(current => current?.id === id ? { ...current, version: result.version } : current);
+        }
       } catch (error) {
         if (!controller.signal.aborted && error instanceof RequestError && ['FORBIDDEN', 'UNAUTHORIZED', 'NOT_FOUND'].includes(error.code)) {
           window.dispatchEvent(new Event('account-updated'));
@@ -278,29 +330,29 @@ export default function DataPage() {
         pending = false;
       }
     };
+    syncCells.current = sync;
     void sync();
-    const timer = window.setInterval(sync, 1800);
+    const timer = window.setInterval(sync, 1000);
     window.addEventListener('focus', sync);
     document.addEventListener('visibilitychange', sync);
     return () => {
       controller.abort();
+      if (syncCells.current === sync) syncCells.current = null;
       window.clearInterval(timer);
       window.removeEventListener('focus', sync);
       document.removeEventListener('visibilitychange', sync);
     };
-  }, [access.access, active, canCollaborate, detail?.id, hasEdited, lease, opening, pageId]);
+  }, [access.access, active, detail?.id, lease, opening, pageId]);
 
   const closeDocument = () => {
     if (saving.current || releasingRef.current) { setNotice({ message: '正在处理，请稍候', error: true }); return; }
     if (accountId) clearWorkbookView(accountId, standaloneId);
-    if (accountId) clearWorkbookView(accountId, standaloneId);
     exitFullscreen();
-    if (cellHoldRef.current) void releaseCell(cellHoldRef.current, pageId);
-    cellHoldRef.current = null;
-    setCellHold(null);
+    selectionSequence.current += 1;
+    void clearCellHold();
+    cellDraftRef.current = false;
     setCellDraft(false);
-    setHasEdited(false);
-    setCollaborationStatus(null);
+    resetCellSync(1);
     releaseLease(openedId.current, leaseRef.current?.token || null);
     openedId.current = null;
     leaseRef.current = null;
@@ -310,7 +362,6 @@ export default function DataPage() {
     savedSequence.current = 0;
     setLease(null);
     setDetail(null);
-    setAvailableVersion(0);
     setHistory(null);
     setPersonalFilter(null);
     personalFilters.current.clear();
@@ -349,10 +400,8 @@ export default function DataPage() {
       editSequence.current = 0;
       savedSequence.current = 0;
       versionRef.current = next.version;
+      resetCellSync(next.version);
       setLease(null);
-      setHasEdited(false);
-      setAvailableVersion(next.version);
-      setCollaborationStatus(null);
       setDirty(false);
       setSaveStatus('saved');
       setSaveError('');
@@ -371,7 +420,7 @@ export default function DataPage() {
     } finally {
       if (alive.current && !signal?.aborted) setOpening(false);
     }
-  }, [accountId, standaloneId, setAvailableVersion, setCollaborationStatus, setDetail, setDirty, setEditorKey, setHasEdited, setHistory, setLease, setNotice, setOpenError, setOpening, setPersonalFilterCount, setSaveError, setSaveStatus, setToolsVisible]);
+  }, [accountId, standaloneId, resetCellSync, setDetail, setDirty, setEditorKey, setHistory, setLease, setNotice, setOpenError, setOpening, setPersonalFilterCount, setSaveError, setSaveStatus, setToolsVisible]);
   useEffect(() => {
     if (!active || !accountId || standaloneId === '') return;
     const id = standaloneId ?? readWorkbookView(accountId, null)?.workbookId;
@@ -472,6 +521,7 @@ export default function DataPage() {
       if (openedId.current !== id || leaseRef.current?.token !== token) return;
       leaseRef.current = null;
       setLease(null);
+      resetCellSync(versionRef.current);
       setDetail(current => current?.id === id ? { ...current, lock: null } : current);
       setListVersion(current => current + 1);
       setNotice({ message: '已释放整表编辑权，现在可继续协作填写。' });
@@ -488,15 +538,23 @@ export default function DataPage() {
     const id = detail.id;
     setBusy(true);
     try {
+      const pending = [...pendingCellChanges.current.values()];
+      if (!collaborationStatus?.requiresReload && pending.length && editor.current?.applyCollaborativeChanges(pending)) {
+        pendingCellChanges.current.clear();
+        setPendingCellCount(0);
+        versionRef.current = syncCursor.current;
+        setDetail(current => current?.id === id ? { ...current, version: versionRef.current } : current);
+        return;
+      }
+      await releaseSelection();
       const updated = await request<WorkbookDetail>(workbookApi(id));
-      if (!alive.current || openedId.current !== id || leaseRef.current || cellHoldRef.current || editSequence.current > savedSequence.current) return;
-      if (updated.version !== versionRef.current) {
+      if (!alive.current || openedId.current !== id || leaseRef.current || cellDraftRef.current || editSequence.current > savedSequence.current) return;
+      if (updated.version !== versionRef.current || pending.length || collaborationStatus?.requiresReload) {
         draft.current = updated.snapshot;
         versionRef.current = updated.version;
         setEditorKey(current => current + 1);
       }
-      setAvailableVersion(updated.version);
-      setCollaborationStatus(null);
+      resetCellSync(updated.version);
       setDetail(updated);
     } catch (error) {
       setNotice({ message: error instanceof Error ? error.message : '更新工作簿失败，请重试。', error: true });
@@ -504,12 +562,13 @@ export default function DataPage() {
   };
 
   const regainLease = async () => {
-    if (!detail || access.access !== 'edit' || acquiring.current || opening || busy || cellDraft || cellRequesting.current || cellHoldRef.current) return;
+    if (!detail || access.access !== 'edit' || acquiring.current || opening || busy || cellDraft || cellRequesting.current) return;
     acquiring.current = true;
     setBusy(true);
     const id = detail.id;
     let acquired: WorkbookLease | undefined;
     try {
+      await releaseSelection();
       acquired = await request<WorkbookLease>(`/api/workbooks/${encodeURIComponent(id)}/lock`, json('POST', {}));
       const latest = await request<WorkbookDetail>(`/api/workbooks/${encodeURIComponent(id)}`);
       if (!alive.current || openedId.current !== id || latest.permissions.access !== 'edit') {
@@ -517,14 +576,14 @@ export default function DataPage() {
         return;
       }
       const hasDraft = editSequence.current > savedSequence.current;
-      if (latest.version !== versionRef.current) {
+      if (latest.version !== versionRef.current || pendingCellChanges.current.size) {
         if (hasDraft) throw new RequestError('已有新版本。当前修改仍保留，可下载副本后返回列表重新打开。');
         draft.current = latest.snapshot;
         versionRef.current = latest.version;
         setEditorKey(current => current + 1);
       }
       setDetail(latest);
-      setAvailableVersion(latest.version);
+      resetCellSync(latest.version);
       leaseRef.current = acquired;
       setLease(acquired);
       setSaveStatus(hasDraft ? 'dirty' : 'saved');
@@ -539,78 +598,103 @@ export default function DataPage() {
     }
   };
 
+  const selectCell = async (id: string, location: WorkbookCellCoordinate) => {
+    const previous = cellHoldRef.current;
+    const key = workbookCellKey(location);
+    const sameCell = previous?.id === id && workbookCellKey(previous.location) === key;
+    if (sameCell && cellHoldIsCurrent(previous)) return previous;
+    const claimCell = () => request<WorkbookCellClaim>(cellApi(id), json('POST', {
+      ...cellBody(location, pageId), action: 'select', baseVersion: syncCursor.current,
+      lockToken: sameCell ? previous.claim.lockToken : undefined,
+      previousLockToken: !sameCell && previous?.id === id ? previous.claim.lockToken : undefined,
+    }));
+    let claim: WorkbookCellClaim;
+    try {
+      try { claim = await claimCell(); }
+      catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        claim = await claimCell();
+      }
+    } catch (error) {
+      if (error instanceof RequestError && cellHoldRef.current === previous) await clearCellHold();
+      throw error;
+    }
+    const hold = { id, location, claim };
+    if (!alive.current || openedId.current !== id) {
+      void releaseCell(hold, pageId);
+      throw new RequestError('工作簿已关闭。');
+    }
+    cellHoldRef.current = hold;
+    setCellHold(hold);
+    return hold;
+  };
+
+  const updateCellSelection = (location: WorkbookCellCoordinate | null) => {
+    const sequence = ++selectionSequence.current;
+    const id = openedId.current;
+    if (!id || cellDraftRef.current || !active || !canCollaborate || busy || acquiring.current || detail?.lock || collaborationStatus?.requiresReload) return;
+    void queueCellAction(async () => {
+      if (sequence !== selectionSequence.current || openedId.current !== id || cellDraftRef.current || leaseRef.current || document.visibilityState === 'hidden') return;
+      if (!location) await clearCellHold();
+      else await selectCell(id, location);
+    }).catch(() => { /* The lock marker or an attempted edit reports the current owner. */ });
+  };
+
   const beginCellEdit: WorkbookEditorCollaboration['beginEdit'] = async (location, reclaim = false) => {
     const id = openedId.current;
-    if (!id || !canCollaborate || acquiring.current || busy || cellRequesting.current || cellHoldRef.current || leaseRef.current) return null;
+    if (!id || !canCollaborate || acquiring.current || busy || cellRequesting.current || leaseRef.current) return null;
     if (collaborationStatus?.requiresReload) throw new RequestError('请先查看工作簿新版，再编辑这个单元格。');
-    setHasEdited(true);
+    selectionSequence.current += 1;
     cellRequesting.current = true;
     try {
-      const claim = await request<WorkbookCellClaim>(cellApi(id), json('POST', {
-        ...cellBody(location, pageId), action: 'claim', baseVersion: versionRef.current, reclaim,
-      }));
-      const hold = { id, location, token: claim.lockToken };
-      if (!alive.current || openedId.current !== id) {
-        void releaseCell(hold, pageId);
-        return null;
+      const { claim } = await queueCellAction(() => selectCell(id, location));
+      if (!alive.current || openedId.current !== id) return null;
+      const key = workbookCellKey(location);
+      if (pendingCellChanges.current.has(key)) throw new RequestError('你的另一个页面已更新此单元格。请先查看新版。', 'WORKBOOK_CELL_CONFLICT');
+      if (!reclaim && claim.baseVersion > Math.max(syncCursor.current, queuedCommitVersions.current.get(key) ?? 0)) {
+        void syncCells.current?.();
+        throw new RequestError('此单元格刚有更新，请核对内容后再编辑。', 'WORKBOOK_CELL_CONFLICT');
       }
-      cellHoldRef.current = hold;
-      setCellHold(hold);
       return { token: claim.lockToken, baseVersion: claim.baseVersion, cell: claim.cell };
     } finally { cellRequesting.current = false; }
   };
 
   const cancelCellEdit: WorkbookEditorCollaboration['cancelEdit'] = async (location, lockToken) => {
-    const hold = cellHoldRef.current;
-    if (!hold || hold.token !== lockToken) return;
-    cellHoldRef.current = null;
-    setCellHold(null);
-    await releaseCell({ ...hold, location }, pageId);
+    await queueCellAction(async () => {
+      const hold = cellHoldRef.current;
+      if (hold?.claim.lockToken === lockToken && workbookCellKey(hold.location) === workbookCellKey(location)) await clearCellHold();
+    });
   };
 
   const commitCellEdit: WorkbookEditorCollaboration['commitEdit'] = async ({ location, lockToken, baseVersion, operationId, value }) => {
     const id = openedId.current;
-    if (!id || cellHoldRef.current?.token !== lockToken) throw new RequestError('此单元格的占位已失效，请重新取得占位。', 'WORKBOOK_CELL_LOCK_LOST');
+    if (!id || cellHoldRef.current?.claim.lockToken !== lockToken) throw new RequestError('此单元格的占位已失效，请重新取得占位。', 'WORKBOOK_CELL_LOCK_LOST');
     cellRequesting.current = true;
     try {
       const { change } = await request<{ change: WorkbookCellChange }>(cellApi(id), json('POST', {
         ...cellBody(location, pageId), action: 'commit', lockToken, baseVersion, operationId, value,
       }));
-      if (openedId.current === id && cellHoldRef.current?.token === lockToken) {
+      if (openedId.current === id && cellHoldRef.current?.claim.lockToken === lockToken) {
         cellHoldRef.current = null;
         setCellHold(null);
-        setAvailableVersion(current => Math.max(current, change.version));
-        setNotice({ message: '单元格已保存。' });
+        queuedCommitVersions.current.set(workbookCellKey(location), change.version);
       }
       return change;
     } finally { cellRequesting.current = false; }
-  };
-
-  const refreshWorkbookAfterCellCommit = async () => {
-    const id = openedId.current;
-    if (!id) return;
-    const updated = await request<WorkbookDetail>(workbookApi(id));
-    if (!alive.current || openedId.current !== id || leaseRef.current || cellHoldRef.current) return;
-    draft.current = updated.snapshot;
-    versionRef.current = updated.version;
-    setAvailableVersion(updated.version);
-    setDetail(updated);
-    setCollaborationStatus(null);
-    setEditorKey(current => current + 1);
-    setListVersion(current => current + 1);
   };
 
   useEffect(() => {
     if (!cellHold || access.access !== 'edit') return;
     const timer = window.setInterval(() => {
       if (cellHoldRef.current !== cellHold || cellRequesting.current || !active || document.visibilityState === 'hidden') return;
-      void request(cellApi(cellHold.id), json('POST', {
-        ...cellBody(cellHold.location, pageId), action: 'renew', lockToken: cellHold.token,
-      })).catch(error => {
+      void request<{ expiresAt: string }>(cellApi(cellHold.id), json('POST', {
+        ...cellBody(cellHold.location, pageId), action: 'renew', lockToken: cellHold.claim.lockToken,
+      })).then(renewed => { cellHold.claim.expiresAt = renewed.expiresAt; }).catch(error => {
         if (cellHoldRef.current !== cellHold || cellRequesting.current || !(error instanceof RequestError)) return;
         if (['WORKBOOK_CELL_LOCK_LOST', 'FORBIDDEN', 'NOT_FOUND', 'UNAUTHORIZED'].includes(error.code)) {
+          cellHoldRef.current = null;
           setCellHold(null);
-          setNotice({ message: '单元格占位已失效，未提交的输入仍在编辑框中。', error: true });
+          editor.current?.loseCellLease(cellHold.claim.lockToken);
           if (error.code !== 'WORKBOOK_CELL_LOCK_LOST') window.dispatchEvent(new Event('account-updated'));
         }
       });
@@ -645,13 +729,17 @@ export default function DataPage() {
     editorName: lock.owner === 'same-account' ? '你的另一个页面' : lock.editorName,
   }));
   const collaborationProps: WorkbookEditorCollaboration | undefined = detail && !lease ? {
-    canEdit: canCollaborate && !detail.lock && !collaborationStatus?.exclusiveLock && !busy,
+    canEdit: canCollaborate && !detail.lock && !collaborationStatus?.exclusiveLock && !collaborationStatus?.requiresReload && !busy,
     locks: cellMarkers,
     beginEdit: beginCellEdit,
     commitEdit: commitCellEdit,
     cancelEdit: cancelCellEdit,
-    refreshAfterCommit: refreshWorkbookAfterCellCommit,
-    onDraftChange: setCellDraft,
+    onSelection: updateCellSelection,
+    afterCommit: () => { void syncCells.current?.(); },
+    onDraftChange: dirty => {
+      cellDraftRef.current = dirty;
+      setCellDraft(dirty);
+    },
     onBlocked: message => setNotice({ message, error: true }),
   } : undefined;
   const submitName = async () => {
@@ -776,7 +864,7 @@ export default function DataPage() {
       <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
         canEdit={access.access === 'edit' && !detail.lock}
         canDownload={access.canDownload} busy={opening || busy || releasing} toolsVisible={visibleTools} fullscreen={fullscreen}
-        collaborativeMode={hasEdited && canCollaborate && !detail.lock} occupiedCells={cellMarkers.map(lock =>
+        collaborativeMode={canCollaborate && !detail.lock} occupiedCells={cellMarkers.map(lock =>
           (detail.snapshot.sheets[lock.sheetId]?.name ?? '工作表') + ' ' + workbookCellAddress(lock.row, lock.col) + ' · ' + lock.editorName)}
         onEnterExclusive={access.access === 'edit' ? () => {
           if (cellDraft || cellRequesting.current) {
@@ -789,7 +877,8 @@ export default function DataPage() {
             action: () => void regainLease(),
           });
         } : undefined}
-        newerVersion={!cellDraft && availableVersion > detail.version} onRefreshVersion={() => void refreshVersion()} onReleaseEdit={() => void releaseEditing()}
+        newerVersion={!cellDraft && pendingCellCount > 0} reloadRequired={!cellDraft && collaborationStatus?.requiresReload}
+        onRefreshVersion={() => void refreshVersion()} onReleaseEdit={() => void releaseEditing()}
         personalFilterCount={personalFilterCount} onPersonalFilter={openPersonalFilter}
         newTabHref={standalone ? undefined : workbookTabHref(detail.id)} onBack={() => guard(returnToList)} onSave={() => void save()}
         onToggleTools={() => fullscreen ? setFullscreenToolsVisible(visible => !visible) : setToolsVisible(visible => !visible)} onToggleFullscreen={standalone ? undefined : toggleFullscreen} onHistory={() => void loadHistory()}
