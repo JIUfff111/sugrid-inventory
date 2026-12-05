@@ -126,6 +126,108 @@ test('workbook cell collaboration', async t => {
   const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, select, readChanges, xlsx } = setup(db);
   const [first, second] = editors;
 
+  await t.test('selection and editing presence is shared before a write without creating an exclusive cell lease', async () => {
+    const doc = workbook('共享选区状态', sheet => {
+      sheet.mergeData = [{ startRow: 2, endRow: 2, startColumn: 1, endColumn: 2 }];
+    });
+    const sameAccount = newPage(first.id);
+    const assertRange = (presence, expected) => assert.deepEqual([presence.sheetId, presence.row, presence.col, presence.endRow, presence.endCol], expected);
+    await act(first, doc, 'presence', 2, 1, { revision: 1, workbookVersion: doc.version, endRow: 3, endCol: 2 });
+    await act(second, doc, 'presence', 2, 1, { revision: 1, editing: true });
+    await act(sameAccount, doc, 'presence', 2, 1, { revision: 1 });
+    await call(reader, doc, 'collaboration', 'POST', { body: { action: 'presence', pageId: reader.pageId, revision: 1 } });
+    await act(reader, doc, 'presence', 0, 0, { revision: 2, editing: true }, 403, 'FORBIDDEN');
+    await act(denied, doc, 'presence', 0, 0, { revision: 1 }, 404, 'NOT_FOUND');
+
+    const everyone = (await readChanges(admin, doc, doc.version)).presence;
+    assert.equal(everyone.length, 4);
+    const [range, editing, secondTab, online] = everyone;
+    assertRange(range, [doc.sheetId, 2, 1, 3, 2]);
+    assertRange(editing, [doc.sheetId, 2, 1, 2, 1]);
+    assert.equal(editing.editing, true);
+    assertRange(online, [null, null, null, null, null]);
+    assert.equal(range.colorKey, secondTab.colorKey);
+    assert.notEqual(range.presenceKey, secondTab.presenceKey);
+    const clientView = await readChanges(first, doc, doc.version);
+    assert.deepEqual(clientView.locks, []);
+    assert.equal(clientView.presence.length, 3);
+    assert.equal(clientView.presence.find(item => item.presenceKey === secondTab.presenceKey).owner, 'same-account');
+    assert(![first.id, first.pageId, sameAccount.pageId, first.cookie].some(secret => JSON.stringify(everyone).includes(secret)));
+    await act(first, doc, 'presence', 2, 1, { revision: 2, endRow: 2000 }, 400, 'VALIDATION_ERROR');
+    await act(first, doc, 'presence', 0, 0, { revision: 2 });
+    await act(first, doc, 'presence', 8, 8, { revision: 1 });
+    assertRange((await readChanges(admin, doc, doc.version)).presence[0], [doc.sheetId, 0, 0, 0, 0]);
+    await call(first, doc, 'collaboration', 'POST', { body: { action: 'leave', pageId: first.pageId, revision: 3 } });
+    await act(first, doc, 'presence', 8, 8, { revision: 2 });
+    assert(!(await readChanges(admin, doc, doc.version)).presence.some(entry => entry.presenceKey === range.presenceKey));
+    setAccess(second.id, 'read');
+    assert.equal((await readChanges(admin, doc, doc.version)).presence.find(entry => entry.presenceKey === editing.presenceKey).editing, false);
+    setAccess(second.id, 'none');
+    assert(!(await readChanges(admin, doc, doc.version)).presence.some(entry => entry.presenceKey === editing.presenceKey));
+    setAccess(second.id, 'edit');
+    try {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 16_000 });
+      assert.equal((await readChanges(admin, doc, doc.version)).presence.length, 0, 'expired pages disappear from the feed');
+    } finally { t.mock.timers.reset(); }
+  });
+
+  await t.test('parallel saves accept different cells and identical values, report true conflicts, and preserve both authors in history', async () => {
+    const doc = workbook('写入冲突与历史', sheet => { sheet.cellData = { 0: { 0: { v: '原始输入', t: 4 } } }; });
+    const read = (page, row, col) => act(page, doc, 'read-cell', row, col, { workbookVersion: doc.version });
+    const firstDraft = await read(first, 0, 0);
+    const secondDraft = await read(second, 0, 0);
+    assert.deepEqual(firstDraft, secondDraft);
+    assert.deepEqual(firstDraft, { baseVersion: doc.version, cell: { v: '原始输入', t: 4 }, editorName: 'QA 管理员' });
+    const previousLease = await claim(first, doc, 1, 1);
+    const secondCell = await read(second, 1, 1);
+    const otherPayload = { ...secondCell, operationId: randomUUID(), value: '另一格' };
+    const firstPayload = { baseVersion: firstDraft.baseVersion, operationId: randomUUID(), value: '同事一' };
+    const [saved, other] = await Promise.all([
+      act(first, doc, 'save-cell', 0, 0, firstPayload),
+      act(second, doc, 'save-cell', 1, 1, otherPayload),
+    ]);
+    assert.notEqual(saved.change.version, other.change.version);
+    assert.deepEqual(await act(first, doc, 'save-cell', 0, 0, firstPayload), saved, 'network retry is idempotent');
+    const proposal = { baseVersion: secondDraft.baseVersion, operationId: randomUUID(), value: '同事二' };
+    const conflict = await act(second, doc, 'save-cell', 0, 0, proposal, 409, 'WORKBOOK_CELL_CONFLICT');
+    assert.deepEqual(conflict.details, { baseVersion: saved.change.version, cell: saved.change.cell, editorName: 'QA 1' });
+    const equivalent = await act(second, doc, 'save-cell', 0, 0, { ...proposal, operationId: randomUUID(), value: firstPayload.value });
+    assert.ok(equivalent.change.version > saved.change.version);
+    const restated = await act(first, doc, 'save-cell', 0, 0, { baseVersion: saved.change.version, operationId: randomUUID(), value: '同事一补充' });
+    const conflictDuringReview = await act(second, doc, 'save-cell', 0, 0, { ...proposal, baseVersion: conflict.details.baseVersion, value: '同事一 / 同事二' }, 409, 'WORKBOOK_CELL_CONFLICT');
+    assert.equal(conflictDuringReview.details.baseVersion, restated.change.version);
+    const resolved = await act(second, doc, 'save-cell', 0, 0, { ...proposal, baseVersion: restated.change.version, value: '同事一 / 同事二' });
+    assert.equal(resolved.change.cell.v, '同事一 / 同事二');
+    await act(first, doc, 'release', 1, 1, { lockToken: previousLease.lockToken });
+    const current = await call(admin, doc, 'detail', 'GET');
+    assert.equal(current.version, doc.version + 5);
+    assert.equal(current.snapshot.sheets[doc.sheetId].cellData[1][1].v, '另一格');
+    const history = await call(admin, doc, 'history', 'GET');
+    assert.deepEqual(history.items.slice(0, 2).map(item => item.createdByName), ['QA 2', 'QA 1']);
+    assert.equal(history.items.find(item => item.version === saved.change.version).createdByName, 'QA 1');
+  });
+
+  await t.test('presence never blocks an exclusive workbook edit and stale cell operations reject a structural change', async () => {
+    const doc = workbook('工作簿结构版本');
+    await act(first, doc, 'presence', 0, 0, { revision: 1, workbookVersion: doc.version, editing: true });
+    await act(reader, doc, 'presence', 1, 1, { revision: 1 });
+    await act(reader, doc, 'read-cell', 0, 0, {}, 403, 'FORBIDDEN');
+    await act(reader, doc, 'save-cell', 0, 0, { baseVersion: doc.version, operationId: randomUUID(), value: '只读' }, 403, 'FORBIDDEN');
+    const lease = await call(admin, doc, 'lock', 'POST', { body: {} });
+    await act(first, doc, 'read-cell', 0, 0, {}, 409, 'WORKBOOK_LOCKED');
+    const action = { baseVersion: doc.version, operationId: randomUUID(), value: '不可错写' };
+    await act(first, doc, 'save-cell', 0, 0, action, 409, 'WORKBOOK_LOCKED');
+    const next = await call(admin, doc, 'detail', 'PUT', { body: { snapshot: doc.snapshot, version: doc.version, lockToken: lease.token } });
+    await call(admin, doc, 'lock', 'DELETE', { body: { lockToken: lease.token } });
+    await act(first, doc, 'read-cell', 0, 0, { workbookVersion: doc.version }, 409, 'WORKBOOK_STRUCTURE_CHANGED');
+    await act(first, doc, 'save-cell', 0, 0, action, 409, 'WORKBOOK_STRUCTURE_CHANGED');
+    await act(first, doc, 'presence', 1, 1, { revision: 2, workbookVersion: doc.version }, 409, 'WORKBOOK_STRUCTURE_CHANGED');
+    const feed = await readChanges(admin, doc, next.version);
+    assert(feed.presence.every(entry => entry.row === null && !entry.editing), 'old selection coordinates reset after structural changes');
+    await act(first, doc, 'presence', 1, 1, { revision: 3, workbookVersion: next.version, editing: true });
+    assert.equal((await readChanges(admin, doc, next.version)).presence.find(entry => entry.editorName === 'QA 1').editing, true);
+  });
+
   await t.test('twelve logged-in editors save distinct cells from one starting version', async () => {
     const doc = workbook('同一版本的十二位编辑者');
     const initial = await Promise.all(editors.map(page => call(page, doc, 'detail', 'GET')));

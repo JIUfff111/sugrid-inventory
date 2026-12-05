@@ -103,7 +103,8 @@ assert.match(openHeader, /下载当前内容/);
 assert.match(openHeader, /下载原文件/);
 const readHeader = renderHeader({ editing: false, canEdit: false, canDownload: false, toolsVisible: false });
 assert.match(readHeader, /只读/);
-assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
+assert.match(readHeader, /aria-label="展开公式栏" aria-expanded="false"/);
+assert.doesNotMatch(readHeader, /格式与批量操作/);
 assert.doesNotMatch(readHeader, /aria-label="保存"|取得编辑权|导出 Excel|下载原文件/);
 const lockInfo = { editorName: '同名测试用户', expiresAt: '2026-12-04T09:30:00Z' };
 const lockedHeader = owner => renderHeader({
@@ -135,20 +136,23 @@ for (let hue = 0; hue < 360; hue++) {
   const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
   assert.ok(1.05 / (luminance + 0.05) >= 4.5, `white labels must remain readable on ${color}`);
 }
-const occupiedCells = [
-  { key: 'daily-B7', sheetName: '每日记录', address: 'B7', editorName: 'QA 同事', color: firstColor },
-  { key: 'follow-D9', sheetName: '跟进', address: 'D9', editorName: '你的另一个页面', color: secondColor },
+const collaborators = [
+  { key: 'daily-B7', sheetName: '每日记录', address: 'B7', editorName: 'QA 同事', color: firstColor, editing: true },
+  { key: 'follow-D9', sheetName: '跟进', address: 'D9:E10', editorName: '你的另一个页面', color: secondColor, editing: false },
+  { key: 'reading', editorName: 'QA 查看者', color: secondColor, editing: false },
 ];
-const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, occupiedCells });
+const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, collaborators });
 assert.match(viewingCollaboration, /协作编辑/);
-assert.match(viewingCollaboration, /整表操作/);
-assert.match(viewingCollaboration, /aria-label="2 格已占位，QA 同事 · 每日记录 B7"/);
-assert.match(viewingCollaboration, /aria-label="已占位的单元格"/);
-assert.match(viewingCollaboration, /你的另一个页面.*跟进 D9/);
+assert.match(viewingCollaboration, /aria-label="格式与批量操作"/);
+assert.match(viewingCollaboration, /aria-label="3 个在线页面"/);
+assert.match(viewingCollaboration, /aria-label="在线协作者"/);
+assert.match(viewingCollaboration, /QA 同事.*正在编辑 · 每日记录 B7/);
+assert.match(viewingCollaboration, /你的另一个页面.*已选中 · 跟进 D9:E10/);
+assert.match(viewingCollaboration, /QA 查看者.*正在查看/);
 assert.ok(viewingCollaboration.includes(`background-color:${firstColor}`));
 assert.ok(viewingCollaboration.includes(`background-color:${secondColor}`));
-assert.doesNotMatch(renderHeader({ editing: false }), /格已占位/);
-assert.doesNotMatch(viewingCollaboration, /取得编辑权|开始编辑|退出协作/);
+assert.doesNotMatch(renderHeader({ editing: false }), /在线页面/);
+assert.doesNotMatch(viewingCollaboration, /占位|取得编辑权|开始编辑|退出协作/);
 assert.match(renderHeader({ editing: false, canEdit: true }), /可编辑/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
 assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);

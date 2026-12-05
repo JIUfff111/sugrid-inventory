@@ -15,6 +15,12 @@ export type WorkbookLockStatus = {
 };
 
 export type WorkbookCellValue = string | number | boolean | null;
+export type WorkbookCellState = {
+  baseVersion: number;
+  cell: ICellData | null;
+  editorName: string;
+};
+export type WorkbookCellConflict = WorkbookCellState;
 export type WorkbookCellClaim = {
   lockToken: string;
   expiresAt: string;
@@ -30,6 +36,21 @@ export type WorkbookCellLock = {
   expiresAt: string;
   owner: 'self' | 'same-account' | 'other';
 };
+export type WorkbookPresenceSelection = {
+  sheetId: string;
+  row: number;
+  col: number;
+  endRow: number;
+  endCol: number;
+};
+export type WorkbookCollaboratorPresence = {
+  presenceKey: string;
+  colorKey: string;
+  editorName: string;
+  editing: boolean;
+  expiresAt: string;
+  owner: 'same-account' | 'other';
+} & (WorkbookPresenceSelection | { sheetId: null; row: null; col: null; endRow: null; endCol: null });
 export type WorkbookCellChange = {
   sheetId: string;
   row: number;
@@ -42,6 +63,7 @@ export type WorkbookCollaborationState = {
   version: number;
   structuralVersion: number;
   locks: WorkbookCellLock[];
+  presence: WorkbookCollaboratorPresence[];
   changes: WorkbookCellChange[];
   requiresReload: boolean;
   exclusiveLock: WorkbookLock | null;

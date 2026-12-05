@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
+const { createElement } = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
 const ts = require('typescript');
 const { CellValueType, CustomCommandExecutionError, ICommandService, LocaleType, Univer, UniverInstanceType } = require('@univerjs/core');
 const { FUniver } = require('@univerjs/core/facade');
@@ -29,7 +31,7 @@ const personalFilter = load('workbook-personal-filter.ts');
 const cellClient = load('workbook-cell-client.ts');
 const { applyCommittedCells, committedCellOption } = load('workbook-editor-collaboration.ts');
 const preset = () => ({});
-const { durableWorkbookSnapshot } = load('WorkbookEditor.tsx', {
+const { CellPresenceLabel, durableWorkbookSnapshot, groupWorkbookPresence } = load('WorkbookEditor.tsx', {
   '@/components/BusinessDialog': { __esModule: true, default: () => null },
   '@univerjs/presets': { CommandType: { MUTATION: 2 }, LocaleType: { ZH_CN: 'zhCN' }, mergeLocales: () => ({}), defaultTheme: {} },
   '@univerjs/sheets-ui': {},
@@ -55,6 +57,27 @@ assert.notEqual(durable, source);
 assert.deepEqual(durable.resources, [source.resources[1]], 'filter state survives while session permission state is removed');
 assert.equal(source.resources.length, 2, 'live Univer state is not mutated');
 assert.equal(durableWorkbookSnapshot(durable), durable, 'clean snapshots do not receive unnecessary copies');
+
+const selected = { key: 'page-a', editorName: '测试选中', color: '#924060', editing: false, sheetId: 'sheet', row: 1, col: 1, endRow: 3, endCol: 2 };
+const editing = { ...selected, key: 'page-z', editorName: '测试编辑', color: '#285577', editing: true };
+const overlaps = { ...selected, key: 'page-c', endRow: 2 };
+const otherSheet = { ...editing, key: 'page-b', sheetId: 'sheet2' };
+const offGrid = { ...selected, endCol: 4 };
+const invalid = { ...selected, row: 1.5 };
+const reverse = { ...selected, endRow: 0 };
+const grouped = groupWorkbookPresence([selected, otherSheet, overlaps, editing, offGrid, invalid, reverse], 'sheet', 4, 4);
+assert.deepEqual([...grouped.values()], [[editing, selected], [overlaps]], 'identical geometry shares a marker and partially overlapping regions keep their own');
+const [sharedRangeKey] = grouped.keys();
+assert.equal([...groupWorkbookPresence([editing, selected], 'sheet', 4, 4).keys()][0], sharedRangeKey, 'poll order does not move or recreate a shared marker');
+assert.notEqual([...groupWorkbookPresence([{ ...editing, editing: false }, selected], 'sheet', 4, 4).keys()][0], sharedRangeKey, 'an editing state change updates the marker');
+assert.deepEqual([...groupWorkbookPresence([selected, otherSheet], 'sheet2', 4, 4).values()], [[otherSheet]], 'only the current worksheet contributes visible markers');
+const label = renderToStaticMarkup(createElement(CellPresenceLabel, { popup: { extraProps: { members: [editing, selected], address: 'B2:C4' } } }));
+assert.match(label, /title="B2:C4 · 测试编辑 正在编辑、测试选中 已选中"/);
+assert.match(label, /background-color:#285577/);
+assert.match(label, /background-color:#924060/);
+assert.match(label, /\+1/);
+const selectionLabel = renderToStaticMarkup(createElement(CellPresenceLabel, { popup: { extraProps: { members: [selected], address: 'B2:C4' } } }));
+assert.match(selectionLabel, />已选中<\/span>/);
 
 function openFixture(initial) {
   const univer = new Univer({ locale: LocaleType.EN_US, locales: { [LocaleType.EN_US]: {} } });

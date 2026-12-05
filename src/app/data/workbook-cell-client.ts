@@ -12,9 +12,13 @@ export type WorkbookCellInput = WorkbookCellCoordinate & {
   clear?: boolean;
 };
 
-export type WorkbookCollaborativeLockMarker = WorkbookCellCoordinate & {
+export type WorkbookCellSelection = WorkbookCellCoordinate & { endRow: number; endCol: number };
+
+export type WorkbookCollaborativeLockMarker = WorkbookCellSelection & {
+  key: string;
   editorName: string;
   color: string;
+  editing: boolean;
 };
 
 export type WorkbookCellMove = 'down' | 'up' | 'left' | 'right';
