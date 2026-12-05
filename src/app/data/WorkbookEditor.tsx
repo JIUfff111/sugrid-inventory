@@ -49,7 +49,7 @@ export interface WorkbookEditorCollaboration {
   onToolOperations(mutations: WorkbookToolMutation[]): void;
   onUnsupportedToolOperation(): void;
   onPersonalFilterRemapped?(sheetId: string, filter: WorkbookPersonalFilter | null): void;
-  beginEdit(location: WorkbookCellInput): Promise<WorkbookCellState | null>;
+  beginEdit(location: WorkbookCellInput, signal: AbortSignal): Promise<WorkbookCellState | null>;
   commitEdit(input: { location: WorkbookCellInput; baseVersion: number; operationId: string; value: WorkbookCellValue }): Promise<WorkbookCellSaveResult>;
   acceptCellVersion(location: WorkbookCellCoordinate, state: WorkbookCellState): void;
   afterCommit(): void;
@@ -194,6 +194,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const applyChangesRef = useRef<WorkbookEditorHandle['applyCollaborativeChanges'] | null>(null);
   const recordCellUndo = useRef<((saved: WorkbookCellSaveResult) => void) | null>(null);
   const draftRef = useRef<CollaborativeDraft | null>(null);
+  const draftRead = useRef<AbortController | null>(null);
   const draftController = useRef<WorkbookEditorCollaboration | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
@@ -230,6 +231,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
 
   const updateDraft = (value: CollaborativeDraft | null) => {
     const previous = draftRef.current;
+    if (previous?.operationId !== value?.operationId) draftRead.current?.abort();
     const previousLocation = previous?.phase === 'deleted' ? null : previous?.location ?? null;
     const location = value?.phase === 'deleted' ? null : value?.location ?? null;
     if (previousLocation !== location) (draftController.current ?? collaborationRef.current)?.onDraftChange?.(location);
@@ -277,8 +279,12 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const readDraftBase = async (pending: CollaborativeDraft) => {
     const controller = collaborationRef.current;
     if (!controller || controller.canEdit === false) return;
+    draftRead.current?.abort();
+    const read = new AbortController();
+    draftRead.current = read;
     try {
-      const result = await controller.beginEdit(pending.location);
+      const result = await controller.beginEdit(pending.location, read.signal);
+      if (read.signal.aborted) return;
       if (!result) throw new Error('此单元格暂时不可编辑。');
       const current = draftRef.current;
       if (!alive.current || current?.operationId !== pending.operationId || collaborationRef.current?.canEdit === false) {
@@ -297,7 +303,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       if (current.finish) void submitCollaborativeEdit(current.finish.move);
     } catch (cause) {
       const current = draftRef.current;
-      if (!alive.current || current?.operationId !== pending.operationId) return;
+      if (read.signal.aborted || !alive.current || current?.operationId !== pending.operationId) return;
       const conflict = committedCellConflict(cause);
       if (conflict) {
         updateDraft({ ...current, phase: 'conflict', conflict, review: true, finish: undefined });
@@ -308,6 +314,8 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         releaseDraft(undefined, document.activeElement === input.current);
         reportCollaborationNotice(message);
       } else updateDraft({ ...current, phase: 'unavailable', finish: undefined, error: message });
+    } finally {
+      if (draftRead.current === read) draftRead.current = null;
     }
   };
 
@@ -924,6 +932,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
     }
     return () => {
       alive.current = false;
+      draftRead.current?.abort();
       removeInputListeners();
       draftController.current?.onDraftChange?.(null);
       modeVersion.current += 1;

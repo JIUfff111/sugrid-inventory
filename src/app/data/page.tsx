@@ -15,7 +15,7 @@ import type { WorkbookEditorCollaboration, WorkbookEditorHandle, WorkbookPersona
 import WorkbookHeader, { workbookLockText, type WorkbookSaveStatus } from './WorkbookHeader';
 import WorkbookPersonalFilterDialog from './WorkbookPersonalFilterDialog';
 import type { WorkbookCellCoordinate, WorkbookCellSelection } from './workbook-cell-client';
-import { groupWorkbookReplay, newWorkbookOperationId, planWorkbookCellSync, workbookCellAddress, workbookCellKey, workbookCollaboratorColor } from './workbook-cell-client';
+import { createWorkbookToolSyncGate, groupWorkbookReplay, newWorkbookOperationId, planWorkbookCellSync, workbookCellAddress, workbookCellKey, workbookCollaboratorColor } from './workbook-cell-client';
 import { clearWorkbookView, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition } from './workbook-view-position';
 
 const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
@@ -94,6 +94,7 @@ export default function DataPage() {
   const [personalFilter, setPersonalFilter] = useState<WorkbookPersonalFilterContext | null>(null);
   const [personalFilterCount, setPersonalFilterCount] = useState(0);
   const [pageId] = useState(newWorkbookOperationId);
+  const [toolSyncGate] = useState(createWorkbookToolSyncGate);
   const fileInput = useRef<HTMLInputElement>(null);
   const editor = useRef<WorkbookEditorHandle | null>(null);
   const personalFilters = useRef(new Map<string, WorkbookPersonalFilter>());
@@ -133,12 +134,13 @@ export default function DataPage() {
     syncCursor.current = version;
     savedToolVersion.current = 0;
     localToolInSequence.current = 0;
+    toolSyncGate.reset();
     replayFailed.current = false;
     pendingCellChanges.current.clear();
     queuedCommitVersions.current.clear();
     setPendingCellCount(0);
     setCollaborationStatus(null);
-  }, [setCollaborationStatus, setPendingCellCount]);
+  }, [setCollaborationStatus, setPendingCellCount, toolSyncGate]);
 
   const leavePresence = useCallback((id: string) => {
     void fetch(cellApi(id), { ...json('POST', { action: 'leave', pageId, revision: ++presenceRevision.current }), keepalive: true }).catch(() => {});
@@ -305,9 +307,14 @@ export default function DataPage() {
     const id = detail.id;
     const controller = new AbortController();
     let pending = false;
+    let syncAgain = false;
     let continuation = 0;
     const sync = async () => {
-      if (pending || document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden') return;
+      if (pending) {
+        syncAgain = true;
+        return;
+      }
       window.clearTimeout(continuation);
       pending = true;
       const since = syncCursor.current;
@@ -323,6 +330,9 @@ export default function DataPage() {
         setDetail(current => current?.id === id ? { ...current, lock: result.exclusiveLock } : current);
         if (toolsDraft.current || toolsSaving.current) return;
         if (result.requiresReload || replayFailed.current) {
+          if (savedToolVersion.current > since) {
+            toolSyncGate.finish(new RequestError('需要更新工作簿后才能提交，当前输入已保留。', 'WORKBOOK_STRUCTURE_CHANGED'));
+          }
           if (result.reloadOrigin === 'same-account' || cellDraftRef.current || cellRequesting.current || acquiring.current || saving.current || editSequence.current > savedSequence.current) return;
           console.info('Workbook collaboration is loading a checkpoint', { reason: result.reloadReason ?? 'operation-cannot-be-applied', since, version: result.version });
           const latest = await request<WorkbookDetail>(workbookApi(id), { signal: controller.signal });
@@ -374,6 +384,7 @@ export default function DataPage() {
           syncCursor.current = batch.throughVersion;
         }
         const through = syncCursor.current;
+        if (savedToolVersion.current > since && through >= savedToolVersion.current) toolSyncGate.finish();
         if (replayFailed.current) {
           setCollaborationStatus({ ...result, requiresReload: true });
           continuation = window.setTimeout(sync, 0);
@@ -389,10 +400,16 @@ export default function DataPage() {
         if (through === result.throughVersion && through < result.version) continuation = window.setTimeout(sync, 0);
       } catch (error) {
         if (!controller.signal.aborted && error instanceof RequestError && ['FORBIDDEN', 'UNAUTHORIZED', 'NOT_FOUND'].includes(error.code)) {
+          toolSyncGate.finish(error);
           window.dispatchEvent(new Event('account-updated'));
         }
       } finally {
         pending = false;
+        if (syncAgain && !controller.signal.aborted) {
+          syncAgain = false;
+          window.clearTimeout(continuation);
+          continuation = window.setTimeout(sync, 0);
+        }
       }
     };
     syncCells.current = sync;
@@ -410,7 +427,7 @@ export default function DataPage() {
       window.removeEventListener('focus', sync);
       document.removeEventListener('visibilitychange', sync);
     };
-  }, [access.access, active, detail?.id, opening, pageId, resetCellSync, setDetail, setEditorKey]);
+  }, [access.access, active, detail?.id, opening, pageId, resetCellSync, setDetail, setEditorKey, toolSyncGate]);
 
   const closeDocument = () => {
     if (saving.current || toolsSaving.current || releasingRef.current) { setNotice({ message: '正在处理，请稍候', error: true }); return; }
@@ -537,6 +554,7 @@ export default function DataPage() {
   };
 
   const queueToolsDraft = (pending: WorkbookToolsDraft) => {
+    toolSyncGate.start();
     toolsDraft.current = pending;
     setToolsDirty(true);
     setEditTick(current => current + 1);
@@ -546,6 +564,7 @@ export default function DataPage() {
 
   const onUnsupportedToolOperation = () => {
     if (!openedId.current || leaseRef.current) return;
+    toolSyncGate.finish(new RequestError('工具栏改动需要处理，当前输入已保留。'));
     toolsDraft.current = { unsupported: true };
     setToolsDirty(true);
     setToolsConflict(true);
@@ -569,6 +588,7 @@ export default function DataPage() {
     const id = openedId.current;
     const pending = toolsDraft.current;
     if (!id || !pending || 'unsupported' in pending || leaseRef.current || toolsSaving.current) return;
+    toolSyncGate.start();
     toolsSaving.current = true;
     setSaveStatus('saving');
     try {
@@ -585,6 +605,7 @@ export default function DataPage() {
       if (!alive.current || openedId.current !== id) return;
       const code = error instanceof RequestError ? error.code : '';
       const conflict = ['WORKBOOK_VERSION_CONFLICT', 'WORKBOOK_STRUCTURE_CHANGED'].includes(code);
+      toolSyncGate.finish(new RequestError('工具栏改动暂未保存，当前输入已保留。处理工具栏改动后可重试。', code));
       setToolsConflict(conflict || ['VALIDATION_ERROR', 'WORKBOOK_TOOL_UNSUPPORTED', 'WORKBOOK_CELL_UNSUPPORTED'].includes(code));
       setSaveStatus('error');
       setSaveError(conflict ? '工具栏改动与他人的修改有冲突。当前改动仍在本页，可先下载副本。' : (error instanceof Error ? error.message : '工具栏改动暂时无法保存。'));
@@ -593,7 +614,7 @@ export default function DataPage() {
       toolsSaving.current = false;
       if (openedId.current === id && !toolsDraft.current) void syncCells.current?.();
     }
-  }, [setSaveError, setSaveStatus, setToolsConflict, setToolsDirty]);
+  }, [setSaveError, setSaveStatus, setToolsConflict, setToolsDirty, toolSyncGate]);
 
   useEffect(() => {
     if (!toolsDirty || saveStatus !== 'dirty') return;
@@ -757,16 +778,20 @@ export default function DataPage() {
     broadcastPresence.current?.();
   };
 
-  const beginCellEdit: WorkbookEditorCollaboration['beginEdit'] = async location => {
+  const beginCellEdit: WorkbookEditorCollaboration['beginEdit'] = async (location, signal) => {
     const id = openedId.current;
     if (!id || !canCollaborate || acquiring.current || busy || leaseRef.current) return null;
-    if (toolsDraft.current || toolsSaving.current || savedToolVersion.current > syncCursor.current) throw new RequestError('请先同步当前工具栏改动，再编辑单元格。');
     if (collaborationStatus?.requiresReload) throw new RequestError('请先更新表格，再编辑这个单元格。', 'WORKBOOK_STRUCTURE_CHANGED');
+    // The editor already accepts keystrokes locally. Only the authoritative cell read
+    // waits for earlier toolbar operations to establish the correct grid coordinates.
+    await toolSyncGate.wait(signal);
+    if (!alive.current || openedId.current !== id || acquiring.current || leaseRef.current) return null;
     const key = workbookCellKey(location);
     const visibleVersion = Math.max(syncCursor.current, queuedCommitVersions.current.get(key) ?? 0);
-    const state = await request<WorkbookCellState>(cellApi(id), json('POST', {
-      ...cellBody(location, pageId), action: 'read-cell', workbookVersion: syncCursor.current,
-    }));
+    const state = await request<WorkbookCellState>(cellApi(id), {
+      ...json('POST', { ...cellBody(location, pageId), action: 'read-cell', workbookVersion: syncCursor.current }),
+      signal,
+    });
     if (!alive.current || openedId.current !== id || leaseRef.current) return null;
     if (pendingCellChanges.current.has(key) || state.baseVersion > visibleVersion) {
       void syncCells.current?.();

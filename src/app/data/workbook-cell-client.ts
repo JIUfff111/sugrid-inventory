@@ -76,6 +76,52 @@ export function groupWorkbookReplay(cells: readonly WorkbookCellChange[], tools:
   return batches;
 }
 
+export function createWorkbookToolSyncGate() {
+  let pending = false;
+  let failure: Error | undefined;
+  const waiters = new Set<(error?: Error) => void>();
+
+  const finish = (error?: Error) => {
+    pending = false;
+    failure = error;
+    for (const settle of waiters) settle(error);
+    waiters.clear();
+  };
+
+  return {
+    start() {
+      pending = true;
+      failure = undefined;
+    },
+    finish,
+    reset() {
+      finish(new DOMException('Workbook changed', 'AbortError'));
+      failure = undefined;
+    },
+    async wait(signal: AbortSignal) {
+      signal.throwIfAborted();
+      if (!pending) {
+        if (failure) throw failure;
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          waiters.delete(settle);
+          reject(signal.reason);
+        };
+        const settle = (error?: Error) => {
+          signal.removeEventListener('abort', onAbort);
+          if (error) reject(error);
+          else resolve();
+        };
+        waiters.add(settle);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      signal.throwIfAborted();
+    },
+  };
+}
+
 export function workbookCellAddress(row: number, col: number): string {
   let column = '';
   for (let n = col + 1; n > 0; n = Math.floor((n - 1) / 26)) {

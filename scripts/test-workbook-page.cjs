@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
+const { test } = require('node:test');
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const ts = require('typescript');
@@ -28,7 +29,7 @@ let workspaceSearch;
 let workspaceHref;
 const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
-const { groupWorkbookReplay, planWorkbookCellSync, workbookCellKey, workbookCollaboratorColor } = load('src/app/data/workbook-cell-client.ts', {});
+const { createWorkbookToolSyncGate, groupWorkbookReplay, planWorkbookCellSync, workbookCellKey, workbookCollaboratorColor } = load('src/app/data/workbook-cell-client.ts', {});
 const toolCoordinates = load('src/lib/workbook-tool-coordinates.ts', {});
 const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
 const DataPage = load('src/app/data/page.tsx', {
@@ -68,6 +69,58 @@ assert.deepEqual(groupWorkbookReplay(replayCells, [firstTool, secondTool]), [
   { cells: replayCells.slice(2, 3), throughVersion: 5 }, { tool: secondTool, throughVersion: 6 },
   { cells: replayCells.slice(3), throughVersion: 7 },
 ]);
+
+test('a local draft can collect input while the cell read waits for toolbar replay', async () => {
+  const syncGate = createWorkbookToolSyncGate();
+  const draft = { text: 'a', read: false };
+  syncGate.start();
+  const read = syncGate.wait(new AbortController().signal).then(() => { draft.read = true; });
+  syncGate.start();
+  draft.text += 'bc';
+  await Promise.resolve();
+  assert.deepEqual(draft, { text: 'abc', read: false });
+  syncGate.finish();
+  await read;
+  assert.deepEqual(draft, { text: 'abc', read: true });
+});
+
+test('an abandoned or remapped draft cannot read stale coordinates after toolbar replay', async () => {
+  const syncGate = createWorkbookToolSyncGate();
+  const previous = new AbortController();
+  const current = new AbortController();
+  const cancelledBeforeRead = new AbortController();
+  const ready = [];
+  syncGate.start();
+  const superseded = assert.rejects(syncGate.wait(previous.signal), { name: 'AbortError' });
+  previous.abort();
+  const remapped = syncGate.wait(current.signal).then(() => { ready.push('B4'); });
+  const stillWaiting = assert.rejects(syncGate.wait(cancelledBeforeRead.signal), { name: 'AbortError' });
+  syncGate.finish();
+  cancelledBeforeRead.abort();
+  await Promise.all([superseded, remapped, stillWaiting]);
+  assert.deepEqual(ready, ['B4']);
+});
+
+test('toolbar failure releases the waiting draft and retry waits for a new replay', async () => {
+  const syncGate = createWorkbookToolSyncGate();
+  const signal = new AbortController().signal;
+  const failure = new Error('Toolbar save failed');
+  syncGate.start();
+  const original = assert.rejects(syncGate.wait(signal), failure);
+  syncGate.finish(failure);
+  await original;
+  await assert.rejects(syncGate.wait(signal), failure);
+  syncGate.start();
+  const retry = syncGate.wait(signal);
+  syncGate.finish();
+  await retry;
+
+  syncGate.start();
+  const oldWorkbook = assert.rejects(syncGate.wait(signal), { name: 'AbortError' });
+  syncGate.reset();
+  await oldWorkbook;
+  await syncGate.wait(signal);
+});
 
 function render(account, search = '') {
   user = { id: account.role, username: account.role, realName: null, ...account };
