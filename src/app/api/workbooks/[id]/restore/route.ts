@@ -5,7 +5,7 @@ import { restoreWorkbook } from '@/lib/workbooks';
 
 export async function POST(_request: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {
-    const { actor } = await workbookActor();
-    return NextResponse.json(successResponse(restoreWorkbook(actor, (await context.params).id)));
+    const { actor, sessionId } = await workbookActor();
+    return NextResponse.json(successResponse(restoreWorkbook(actor, (await context.params).id, sessionId)));
   } catch (error) { return workbookFailure(error); }
 }

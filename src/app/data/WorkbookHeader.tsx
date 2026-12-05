@@ -23,14 +23,14 @@ export function workbookLockText(lock: WorkbookLock): string {
 }
 
 export default function WorkbookHeader({
-  workbook, status, dirty, editing, canEdit, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, personalFilterCount = 0, collaborativeMode = false, occupiedCells = [],
-  onBack, onSave, onRequestEdit, onReleaseEdit, onRefreshVersion, onPersonalFilter, onToggleCollaborative, onEnterExclusive, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
+  workbook, status, dirty, editing, canEdit = false, canDownload, busy, toolsVisible, fullscreen, newTabHref, newerVersion, personalFilterCount = 0, collaborativeMode = false, occupiedCells = [],
+  onBack, onSave, onReleaseEdit, onRefreshVersion, onPersonalFilter, onEnterExclusive, onToggleTools, onToggleFullscreen, onHistory, onExport, onOriginal,
 }: {
   workbook: WorkbookSummary;
   status: WorkbookSaveStatus;
   dirty: boolean;
   editing: boolean;
-  canEdit: boolean;
+  canEdit?: boolean;
   canDownload: boolean;
   busy: boolean;
   toolsVisible: boolean;
@@ -42,11 +42,9 @@ export default function WorkbookHeader({
   occupiedCells?: string[];
   onBack(): void;
   onSave(): void;
-  onRequestEdit(): void;
   onReleaseEdit?(): void;
   onRefreshVersion?(): void;
   onPersonalFilter?(): void;
-  onToggleCollaborative?(): void;
   onEnterExclusive?(): void;
   onToggleTools(): void;
   onToggleFullscreen?(): void;
@@ -72,8 +70,8 @@ export default function WorkbookHeader({
     action();
   };
   const lockText = !editing && workbook.lock ? workbookLockText(workbook.lock) : null;
-  const readOnly = !editing && !collaborativeMode && status === 'saved';
-  const stateLabel = readOnly ? '只读' : collaborativeMode && status === 'saved' ? '协作编辑' : statusText[status];
+  const readOnly = !editing && !canEdit && status === 'saved';
+  const stateLabel = readOnly ? '只读' : collaborativeMode && status === 'saved' ? '协作编辑' : canEdit && status === 'saved' ? '可编辑' : statusText[status];
   const stateTitle = lockText ? stateLabel + ' · ' + lockText : stateLabel;
   const StatusIcon = readOnly ? LockKeyhole : status === 'saving' ? LoaderCircle : status === 'saved' ? Check : Clock3;
   const statusColor = readOnly ? 'text-ink-soft' : status === 'error' ? 'text-danger' : status === 'saved' ? 'text-success' : 'text-warn';
@@ -87,14 +85,12 @@ export default function WorkbookHeader({
       <h1 className="min-w-0 flex-1 truncate border-l border-line pl-2 text-sm font-semibold text-ink-deep" title={workbook.name}>{workbook.name}</h1>
       <span role="status" aria-live="polite" title={stateTitle} className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs ${statusColor}`}>
         <StatusIcon className={`h-3.5 w-3.5 ${status === 'saving' ? 'animate-spin' : ''}`} aria-hidden="true" />
-        <span className={status === 'saved' && !readOnly ? 'sr-only sm:not-sr-only' : undefined}>{stateLabel}</span>
+        <span className={status === 'saved' && !readOnly ? 'sm:not-sr-only' : undefined}>{stateLabel}</span>
         {readOnly && lockText && <span className="sr-only xl:not-sr-only xl:max-w-56 xl:truncate">· {lockText}</span>}
       </span>
       {editing && <button type="button" className={`${iconButton} gap-1 px-1.5 sm:px-2`} disabled={!dirty || status === 'saving'} onClick={onSave} title="保存（Ctrl+S）" aria-label="保存">
         <Save className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">保存</span>
       </button>}
-      {canEdit && !editing && onToggleCollaborative && <button type="button" className={iconButton + ' px-1.5 text-xs sm:px-2'} disabled={busy || (!collaborativeMode && !!workbook.lock)} onClick={onToggleCollaborative}>{collaborativeMode ? '退出协作' : '开始编辑'}</button>}
-      {canEdit && !editing && !onToggleCollaborative && <button type="button" className={`${iconButton} px-1.5 text-xs sm:px-2`} disabled={busy} onClick={onRequestEdit}>取得编辑权</button>}
       {occupiedCells.length > 0 && <span role="status" className="hidden max-w-44 truncate text-xs text-primary lg:inline" title={occupiedCells.join('；')}>{occupiedCells.length} 格正在编辑</span>}
       {newerVersion && !editing && !dirty && <button type="button" className={iconButton + ' px-1.5 text-xs text-primary sm:px-2'} disabled={busy} onClick={onRefreshVersion}>查看新版</button>}
       {onPersonalFilter && <button type="button" className={iconButton + (personalFilterCount ? ' bg-primary/8 text-primary' : '') + ' gap-1 px-1.5 sm:px-2'} disabled={busy} aria-label="个人筛选" title={personalFilterCount ? '个人筛选已启用 · 仅自己可见' : '个人筛选 · 仅自己可见'} onClick={onPersonalFilter}>

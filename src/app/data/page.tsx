@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, ExternalLink, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from 'lucide-react';
@@ -15,6 +15,7 @@ import WorkbookHeader, { workbookLockText, type WorkbookSaveStatus } from './Wor
 import WorkbookPersonalFilterDialog from './WorkbookPersonalFilterDialog';
 import type { WorkbookCellInput } from './workbook-cell-client';
 import { newWorkbookOperationId, workbookCellAddress } from './workbook-cell-client';
+import { clearWorkbookView, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition } from './workbook-view-position';
 
 const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
   ssr: false,
@@ -51,9 +52,10 @@ function releaseLease(id: string | null, token: string | null) {
 
 export default function DataPage() {
   const router = useRouter();
-  const { user, searchParams, active } = useWorkspace();
-  const standaloneId = searchParams.get('workbook');
+  const { user, searchParams, active, href } = useWorkspace();
+  const standaloneId = useMemo(() => new URL(href, 'http://workspace.local').searchParams.get('workbook'), [href]);
   const standalone = standaloneId !== null;
+  const accountId = user?.id;
   const allowed = WORKBOOK_CATEGORIES.filter(item => user && getWorkbookPermission(user, item).access !== 'none');
   const initial = searchParams.get('category');
   const [category, setCategory] = useState<WorkbookCategory>(allowed.includes(initial as WorkbookCategory) ? initial as WorkbookCategory : allowed[0] || 'after-sales');
@@ -71,13 +73,14 @@ export default function DataPage() {
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState('');
   const [lease, setLease] = useState<WorkbookLease | null>(null);
-  const [collaborationMode, setCollaborationMode] = useState(false);
+  const [hasEdited, setHasEdited] = useState(false);
   const [collaborationStatus, setCollaborationStatus] = useState<WorkbookCollaborationState | null>(null);
   const [cellDraft, setCellDraft] = useState(false);
   const [cellHold, setCellHold] = useState<CellHold | null>(null);
   const [availableVersion, setAvailableVersion] = useState(0);
   const [releasing, setReleasing] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const canCollaborate = access.access === 'edit' && !lease && !dirty;
   const [editTick, setEditTick] = useState(0);
   const [saveStatus, setSaveStatus] = useState<WorkbookSaveStatus>('saved');
   const [saveError, setSaveError] = useState('');
@@ -256,7 +259,7 @@ export default function DataPage() {
         );
         if (controller.signal.aborted || openedId.current !== id || leaseRef.current || versionRef.current !== since) return;
         let next = result;
-        if (collaborationMode && access.access === 'edit' && !dirty && !result.requiresReload && !result.exclusiveLock && result.version > since) {
+        if (hasEdited && canCollaborate && !result.requiresReload && !result.exclusiveLock && result.version > since) {
           if (result.changes.length && !editor.current?.applyCollaborativeChanges(result.changes)) {
             next = { ...result, requiresReload: true };
           } else {
@@ -285,16 +288,18 @@ export default function DataPage() {
       window.removeEventListener('focus', sync);
       document.removeEventListener('visibilitychange', sync);
     };
-  }, [access.access, active, collaborationMode, detail?.id, dirty, lease, opening, pageId]);
+  }, [access.access, active, canCollaborate, detail?.id, hasEdited, lease, opening, pageId]);
 
   const closeDocument = () => {
     if (saving.current || releasingRef.current) { setNotice({ message: '正在处理，请稍候', error: true }); return; }
+    if (accountId) clearWorkbookView(accountId, standaloneId);
+    if (accountId) clearWorkbookView(accountId, standaloneId);
     exitFullscreen();
     if (cellHoldRef.current) void releaseCell(cellHoldRef.current, pageId);
     cellHoldRef.current = null;
     setCellHold(null);
     setCellDraft(false);
-    setCollaborationMode(false);
+    setHasEdited(false);
     setCollaborationStatus(null);
     releaseLease(openedId.current, leaseRef.current?.token || null);
     openedId.current = null;
@@ -333,6 +338,7 @@ export default function DataPage() {
       const url = `/api/workbooks/${encodeURIComponent(id)}`;
       const next = supplied || await request<WorkbookDetail>(url, { signal });
       if (!alive.current || signal?.aborted) return;
+      if (accountId) rememberWorkbookDocument(accountId, standaloneId, next.id);
       releaseLease(openedId.current, leaseRef.current?.token || null);
       openedId.current = next.id;
       leaseRef.current = null;
@@ -344,7 +350,7 @@ export default function DataPage() {
       savedSequence.current = 0;
       versionRef.current = next.version;
       setLease(null);
-      setCollaborationMode(false);
+      setHasEdited(false);
       setAvailableVersion(next.version);
       setCollaborationStatus(null);
       setDirty(false);
@@ -356,18 +362,24 @@ export default function DataPage() {
     } catch (error) {
       if (!alive.current || signal?.aborted) return;
       const message = error instanceof Error ? error.message : '打开失败';
-      if (signal) setOpenError(message);
+      if (signal) {
+        if (accountId && error instanceof RequestError && ['NOT_FOUND', 'FORBIDDEN'].includes(error.code)) clearWorkbookView(accountId, standaloneId);
+        setOpenError(message);
+        if (!standaloneId) setNotice({ message, error: true });
+      }
       else setNotice({ message, error: true });
     } finally {
       if (alive.current && !signal?.aborted) setOpening(false);
     }
-  }, [setAvailableVersion, setCollaborationMode, setCollaborationStatus, setDetail, setDirty, setEditorKey, setHistory, setLease, setNotice, setOpenError, setOpening, setPersonalFilterCount, setSaveError, setSaveStatus, setToolsVisible]);
+  }, [accountId, standaloneId, setAvailableVersion, setCollaborationStatus, setDetail, setDirty, setEditorKey, setHasEdited, setHistory, setLease, setNotice, setOpenError, setOpening, setPersonalFilterCount, setSaveError, setSaveStatus, setToolsVisible]);
   useEffect(() => {
-    if (!standaloneId) return;
+    if (!active || !accountId || standaloneId === '') return;
+    const id = standaloneId ?? readWorkbookView(accountId, null)?.workbookId;
+    if (!id || openedId.current === id) return;
     const controller = new AbortController();
-    void openDocument(standaloneId, undefined, controller.signal);
+    void openDocument(id, undefined, controller.signal);
     return () => controller.abort();
-  }, [standaloneId, openDocument]);
+  }, [accountId, active, standaloneId, openDocument]);
   const documentName = detail?.name;
   useEffect(() => {
     if (!standalone || !documentName) return;
@@ -462,7 +474,7 @@ export default function DataPage() {
       setLease(null);
       setDetail(current => current?.id === id ? { ...current, lock: null } : current);
       setListVersion(current => current + 1);
-      setNotice({ message: '已释放编辑权，本页可继续查看。' });
+      setNotice({ message: '已释放整表编辑权，现在可继续协作填写。' });
     } catch (error) {
       setNotice({ message: error instanceof Error ? error.message : '释放编辑权失败，请重试。', error: true });
     } finally {
@@ -515,7 +527,6 @@ export default function DataPage() {
       setAvailableVersion(latest.version);
       leaseRef.current = acquired;
       setLease(acquired);
-      setCollaborationMode(false);
       setSaveStatus(hasDraft ? 'dirty' : 'saved');
       setSaveError('');
       setNotice({ message: '已进入整表操作。完成后请释放编辑权。' });
@@ -530,8 +541,9 @@ export default function DataPage() {
 
   const beginCellEdit: WorkbookEditorCollaboration['beginEdit'] = async (location, reclaim = false) => {
     const id = openedId.current;
-    if (!id || access.access !== 'edit' || !collaborationMode || dirty || acquiring.current || busy || cellRequesting.current || cellHoldRef.current || leaseRef.current) return null;
+    if (!id || !canCollaborate || acquiring.current || busy || cellRequesting.current || cellHoldRef.current || leaseRef.current) return null;
     if (collaborationStatus?.requiresReload) throw new RequestError('请先查看工作簿新版，再编辑这个单元格。');
+    setHasEdited(true);
     cellRequesting.current = true;
     try {
       const claim = await request<WorkbookCellClaim>(cellApi(id), json('POST', {
@@ -553,9 +565,7 @@ export default function DataPage() {
     if (!hold || hold.token !== lockToken) return;
     cellHoldRef.current = null;
     setCellHold(null);
-    cellRequesting.current = true;
-    try { await releaseCell({ ...hold, location }, pageId); }
-    finally { cellRequesting.current = false; }
+    await releaseCell({ ...hold, location }, pageId);
   };
 
   const commitCellEdit: WorkbookEditorCollaboration['commitEdit'] = async ({ location, lockToken, baseVersion, operationId, value }) => {
@@ -574,6 +584,20 @@ export default function DataPage() {
       }
       return change;
     } finally { cellRequesting.current = false; }
+  };
+
+  const refreshWorkbookAfterCellCommit = async () => {
+    const id = openedId.current;
+    if (!id) return;
+    const updated = await request<WorkbookDetail>(workbookApi(id));
+    if (!alive.current || openedId.current !== id || leaseRef.current || cellHoldRef.current) return;
+    draft.current = updated.snapshot;
+    versionRef.current = updated.version;
+    setAvailableVersion(updated.version);
+    setDetail(updated);
+    setCollaborationStatus(null);
+    setEditorKey(current => current + 1);
+    setListVersion(current => current + 1);
   };
 
   useEffect(() => {
@@ -621,11 +645,12 @@ export default function DataPage() {
     editorName: lock.owner === 'same-account' ? '你的另一个页面' : lock.editorName,
   }));
   const collaborationProps: WorkbookEditorCollaboration | undefined = detail && !lease ? {
-    canEdit: collaborationMode && access.access === 'edit' && !collaborationStatus?.exclusiveLock && !busy && !dirty,
+    canEdit: canCollaborate && !detail.lock && !collaborationStatus?.exclusiveLock && !busy,
     locks: cellMarkers,
     beginEdit: beginCellEdit,
     commitEdit: commitCellEdit,
     cancelEdit: cancelCellEdit,
+    refreshAfterCommit: refreshWorkbookAfterCellCommit,
     onDraftChange: setCellDraft,
     onBlocked: message => setNotice({ message, error: true }),
   } : undefined;
@@ -749,30 +774,31 @@ export default function DataPage() {
       <button type="button" className="btn-ghost mt-2 inline-flex items-center gap-2" onClick={() => guard(returnToList)}><ArrowLeft className="h-4 w-4" />返回文档列表</button>
     </div> : detail ? <section className="flex min-h-0 flex-1 flex-col gap-1" aria-label={`${detail.name}工作簿`}>
       <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
-        canEdit={access.access === 'edit'} canDownload={access.canDownload} busy={opening || busy || releasing} toolsVisible={visibleTools} fullscreen={fullscreen}
-        collaborativeMode={collaborationMode && !detail.lock && access.access === 'edit'} occupiedCells={cellMarkers.map(lock =>
+        canEdit={access.access === 'edit' && !detail.lock}
+        canDownload={access.canDownload} busy={opening || busy || releasing} toolsVisible={visibleTools} fullscreen={fullscreen}
+        collaborativeMode={hasEdited && canCollaborate && !detail.lock} occupiedCells={cellMarkers.map(lock =>
           (detail.snapshot.sheets[lock.sheetId]?.name ?? '工作表') + ' ' + workbookCellAddress(lock.row, lock.col) + ' · ' + lock.editorName)}
-        onToggleCollaborative={() => {
-          if (cellDraft || cellHoldRef.current || cellRequesting.current) {
-            setNotice({ message: '请先保存或取消正在编辑的单元格。', error: true });
+        onEnterExclusive={access.access === 'edit' ? () => {
+          if (cellDraft || cellRequesting.current) {
+            setNotice({ message: '请按 Enter 提交或按 Esc 取消当前单元格，再打开整表操作。', error: true });
             return;
           }
-          if (!collaborationMode) setNotice({ message: '双击单元格或按 F2 编辑，保存后其他协作页面会收到更新。' });
-          setCollaborationMode(mode => !mode);
-        }}
-        onEnterExclusive={access.access === 'edit' ? () => setConfirmAction({
-          title: '进入整表操作？',
-          message: '排序、批量粘贴、格式或行列调整期间，其他页面可继续查看。完成后请释放整表编辑权。',
-          action: () => void regainLease(),
-        }) : undefined}
+          setConfirmAction({
+            title: '进入整表操作？',
+            message: '排序、批量粘贴、格式或行列调整期间，其他页面可继续查看。完成后请释放整表编辑权。',
+            action: () => void regainLease(),
+          });
+        } : undefined}
         newerVersion={!cellDraft && availableVersion > detail.version} onRefreshVersion={() => void refreshVersion()} onReleaseEdit={() => void releaseEditing()}
         personalFilterCount={personalFilterCount} onPersonalFilter={openPersonalFilter}
-        newTabHref={standalone ? undefined : workbookTabHref(detail.id)} onBack={() => guard(returnToList)} onSave={() => void save()} onRequestEdit={() => void regainLease()}
+        newTabHref={standalone ? undefined : workbookTabHref(detail.id)} onBack={() => guard(returnToList)} onSave={() => void save()}
         onToggleTools={() => fullscreen ? setFullscreenToolsVisible(visible => !visible) : setToolsVisible(visible => !visible)} onToggleFullscreen={standalone ? undefined : toggleFullscreen} onHistory={() => void loadHistory()}
         onExport={() => void download(dirty ? 'draft' : 'export')} onOriginal={() => void download('original')} />
       {saveError && <div role="alert" className="shrink-0 rounded-md border border-danger/25 bg-danger/5 px-2.5 py-1.5 text-xs text-danger">{saveError} {lease && <button type="button" className="ml-2 underline" onClick={() => void save()}>重试保存</button>}</div>}
       <WorkbookEditor key={`${detail.id}:${editorKey}`} initial={detail.snapshot} readonly={releasing || !lease || access.access !== 'edit'} toolsVisible={visibleTools}
-        onChange={onChanged} onReady={onEditorReady} collaboration={collaborationProps} />
+        onChange={onChanged} onReady={onEditorReady} collaboration={collaborationProps}
+        initialViewPosition={accountId ? readWorkbookView(accountId, standaloneId)?.position : null}
+        onViewPosition={position => { if (accountId) writeWorkbookViewPosition(accountId, standaloneId, detail.id, position); }} />
       {history && <BusinessDialog title="历史版本" description="恢复会生成一个新版本，原有版本仍可查看。" onClose={() => setHistory(null)} size="default">
         <div className="space-y-2">{history.map(item => <div key={item.version} className="flex items-center justify-between gap-3 rounded-lg border border-line/70 p-3 text-xs">
           <div><p className="font-medium text-ink-deep">版本 {item.version} · {item.reason === 'restore' ? '恢复' : item.reason === 'import' ? '导入' : item.reason === 'create' ? '创建' : '保存'}</p><p className="mt-1 text-ink-soft">{formatDisplayDateTime(item.createdAt)} · {item.createdByName}</p></div>

@@ -18,13 +18,13 @@ export async function PUT(request: NextRequest, context: Context) {
 }
 export async function PATCH(request: NextRequest, context: Context) {
   try {
-    const { actor } = await workbookActor(), body = await workbookJson(request);
-    return NextResponse.json(successResponse(renameWorkbook(actor, (await context.params).id, workbookName(body.name))));
+    const { actor, sessionId } = await workbookActor(), body = await workbookJson(request);
+    return NextResponse.json(successResponse(renameWorkbook(actor, (await context.params).id, workbookName(body.name), sessionId)));
   } catch (error) { return workbookFailure(error); }
 }
 export async function DELETE(_request: NextRequest, context: Context) {
   try {
-    const { actor } = await workbookActor();
-    return NextResponse.json(successResponse(recycleWorkbook(actor, (await context.params).id)));
+    const { actor, sessionId } = await workbookActor();
+    return NextResponse.json(successResponse(recycleWorkbook(actor, (await context.params).id, sessionId)));
   } catch (error) { return workbookFailure(error); }
 }

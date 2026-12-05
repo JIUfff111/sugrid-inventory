@@ -16,7 +16,7 @@ export async function GET(request: NextRequest) {
 }
 export async function POST(request: NextRequest) {
   try {
-    const { actor } = await workbookActor();
+    const { actor, sessionId } = await workbookActor();
     if (request.headers.get('content-type')?.startsWith('multipart/form-data')) {
       const bytes = await workbookBody(request, MAX_XLSX_BYTES + 16 * 1024);
       const form = await new Response(bytes, { headers: { 'content-type': request.headers.get('content-type')! } }).formData();
@@ -29,10 +29,10 @@ export async function POST(request: NextRequest) {
       const name = workbookName(form.get('name') || originalName.replace(/\.xlsx$/i, '').slice(0, 120));
       const original = new Uint8Array(await file.arrayBuffer());
       const imported = await importXlsx(original, name);
-      const workbook = createWorkbook(actor, category, name, imported.workbook, { name: originalName, bytes: original });
+      const workbook = createWorkbook(actor, category, name, imported.workbook, { name: originalName, bytes: original }, sessionId);
       return NextResponse.json(successResponse({ workbook, warnings: imported.warnings }), { status: 201 });
     }
     const body = await workbookJson(request);
-    return NextResponse.json(successResponse(createWorkbook(actor, workbookCategory(body.category), workbookName(body.name), body.snapshot)), { status: 201 });
+    return NextResponse.json(successResponse(createWorkbook(actor, workbookCategory(body.category), workbookName(body.name), body.snapshot, undefined, sessionId)), { status: 201 });
   } catch (error) { return workbookFailure(error); }
 }

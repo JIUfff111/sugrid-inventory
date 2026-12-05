@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import db from '@/lib/db';
 import { getWorkbookPermission, WORKBOOK_CATEGORIES, type WorkbookCategory } from '@/lib/workbook-access';
-import type { AuthUser } from '@/lib/auth';
+import { getUserById, type AuthUser } from '@/lib/auth';
 import type { WorkbookCellChange, WorkbookCellClaim, WorkbookCellLock, WorkbookCellValue, WorkbookCollaborationState, WorkbookDetail, WorkbookLease, WorkbookLock, WorkbookLockStatus, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
 import type { ICellData } from '@univerjs/core';
 
@@ -53,7 +53,8 @@ const selectSummary = `
   LEFT JOIN users c ON c.id=w.createdBy LEFT JOIN users u ON u.id=w.updatedBy
   LEFT JOIN workbook_edit_leases l ON l.workbookId=w.id AND l.expiresAt > ?
     AND EXISTS (SELECT 1 FROM sessions s JOIN users a ON a.id=s.userId
-      WHERE s.id=l.sessionId AND s.revokedAt IS NULL AND s.expiresAt > ? AND a.status='active')
+      WHERE s.id=l.sessionId AND a.id=l.userId AND s.revokedAt IS NULL AND s.expiresAt > ? AND a.status='active'
+        AND (a.role='admin' OR EXISTS (SELECT 1 FROM user_workbook_permissions p WHERE p.userId=a.id AND p.category=w.category AND p.access='edit')))
   LEFT JOIN users e ON e.id=l.userId`;
 
 function summarizeLock(row: Row, actor: Actor, sessionId?: string): WorkbookLock | null {
@@ -318,10 +319,11 @@ function collaborationCellLock(row: CellLeaseRow & { sheetId: string; rowIndex: 
   const owner = row.userId !== actor.id ? 'other' : row.sessionId !== sessionId ? 'same-account' : 'self';
   return { sheetId: row.sheetId, row: row.rowIndex, col: row.columnIndex, editorName: row.editorName, expiresAt: row.expiresAt, owner: owner === 'self' && row.pageId === pageId ? 'self' : owner === 'self' ? 'same-account' : owner };
 }
-export function getWorkbookCollaborationState(actor: Actor, id: string, sessionId: string, sinceValue: unknown, pageIdValue: unknown): WorkbookCollaborationState {
+export function getWorkbookCollaborationState(requestActor: Actor, id: string, sessionId: string, sinceValue: unknown, pageIdValue: unknown): WorkbookCollaborationState {
   if (!Number.isSafeInteger(sinceValue) || Number(sinceValue) < 0) return fail('VALIDATION_ERROR', '同步版本号无效');
   const pageId = validatePageId(pageIdValue);
   return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
     const summaryRow = getRow(actor,id), state = getCollaborationRow(id), since = Number(sinceValue);
     const requiresReload = since < state.historyFloor || since < state.structuralVersion || since > summaryRow.version;
     const time = now();
@@ -366,11 +368,16 @@ function removeCellLease(id: string, key: CellLeaseIdentity, actor: Actor, sessi
   db.prepare(`DELETE FROM workbook_cell_leases WHERE workbookId=? AND sheetId=? AND rowIndex=? AND columnIndex=?
     AND userId=? AND sessionId=? AND pageId=? AND tokenHash=?`).run(id,key.sheetId,key.row,key.col,actor.id,sessionId,key.pageId,hash(token));
 }
-function assertValidSession(actor: Actor, sessionId: string) {
-  if (!db.prepare(`SELECT 1 FROM sessions s JOIN users u ON u.id=s.userId
-    WHERE s.id=? AND s.userId=? AND s.revokedAt IS NULL AND s.expiresAt>? AND u.status='active'`).get(sessionId, actor.id, now())) {
-    fail('UNAUTHORIZED', '登录状态已失效', 401);
+function currentWorkbookActor(requestActor: Actor, sessionId?: string): Actor {
+  // The route may have waited for a request body after loading the account.
+  // Read the current grants in the same transaction as the workbook action.
+  if (sessionId !== undefined && !db.prepare(`SELECT 1 FROM sessions
+    WHERE id=? AND userId=? AND revokedAt IS NULL AND expiresAt>?`).get(sessionId, requestActor.id, now())) {
+    return fail('UNAUTHORIZED', '登录状态已失效', 401);
   }
+  const actor = getUserById(requestActor.id);
+  if (!actor || actor.status !== 'active') return fail('UNAUTHORIZED', '登录状态已失效', 401);
+  return actor;
 }
 function activeCellCount(id: string) {
   removeExpiredCellLeases(id);
@@ -383,15 +390,15 @@ function setStructuralVersion(id: string, version: number) {
   db.prepare(`INSERT INTO workbook_collaboration_state (workbookId,structuralVersion,historyFloor) VALUES (?,?,?)
     ON CONFLICT(workbookId) DO UPDATE SET structuralVersion=excluded.structuralVersion`).run(id,version,version);
 }
-export function applyWorkbookCollaborationAction(actor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
+export function applyWorkbookCollaborationAction(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
   const {action} = body;
   if (action !== 'claim' && action !== 'renew' && action !== 'commit' && action !== 'release') {
     return fail('VALIDATION_ERROR','协作操作无效');
   }
   const key = parseCellLeaseIdentity(body);
   return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
     const row = getRow(actor,id);
-    assertValidSession(actor,sessionId);
     assertCategory(actor,row.category,true);
     if (action === 'release') {
       if (typeof body.lockToken === 'string' && body.lockToken.length <= 200) removeCellLease(id,key,actor,sessionId,body.lockToken);
@@ -466,46 +473,58 @@ export function applyWorkbookCollaborationAction(actor: Actor, id: string, sessi
     return {change:{sheetId:key.sheetId,row:key.row,col:key.col,version:next,cell} satisfies WorkbookCellChange};
   }).immediate();
 }
-export function getWorkbookLockStatus(actor: Actor, id: string, sessionId: string): WorkbookLockStatus {
-  const row = getRow(actor, id);
-  return { version: row.version, lock: summarizeLock(row, actor, sessionId) };
+export function getWorkbookLockStatus(requestActor: Actor, id: string, sessionId: string): WorkbookLockStatus {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    const row = getRow(actor, id);
+    return { version: row.version, lock: summarizeLock(row, actor, sessionId) };
+  })();
 }
-export function getWorkbook(actor: Actor, id: string, sessionId?: string): WorkbookDetail {
+function readWorkbook(actor: Actor, id: string, sessionId?: string): WorkbookDetail {
   const row = getRow(actor, id);
   return { ...summary(row, actor, sessionId), snapshot: versionSnapshot(id,row.version), permissions: getWorkbookPermission(actor, row.category) };
 }
-export function listWorkbooks(actor: Actor, category: WorkbookCategory, query: string, page: number, deleted = false, sessionId?: string) {
-  assertCategory(actor, category);
-  if (deleted) assertAdmin(actor);
-  const time = now(), pageSize = 30;
-  const where = `w.category=? AND w.deletedAt IS ${deleted ? 'NOT ' : ''}NULL AND instr(lower(w.name),lower(?)) > 0`;
-  const total = (db.prepare(`SELECT COUNT(*) AS total FROM workbooks w WHERE ${where}`).get(category, query.slice(0, 120)) as { total: number }).total;
-  const items = (db.prepare(`${selectSummary} WHERE ${where} ORDER BY w.updatedAt DESC,w.id LIMIT ? OFFSET ?`)
-    .all(time, time, category, query.slice(0, 120), pageSize, (page - 1) * pageSize) as Row[])
-    .map(row => summary(row, actor, sessionId));
-  return { items, total, page, pageSize };
+export function getWorkbook(requestActor: Actor, id: string, sessionId?: string): WorkbookDetail {
+  return db.transaction(() => readWorkbook(currentWorkbookActor(requestActor, sessionId), id, sessionId))();
+}
+export function listWorkbooks(requestActor: Actor, category: WorkbookCategory, query: string, page: number, deleted = false, sessionId?: string) {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    assertCategory(actor, category);
+    if (deleted) assertAdmin(actor);
+    const time = now(), pageSize = 30;
+    const where = `w.category=? AND w.deletedAt IS ${deleted ? 'NOT ' : ''}NULL AND instr(lower(w.name),lower(?)) > 0`;
+    const total = (db.prepare(`SELECT COUNT(*) AS total FROM workbooks w WHERE ${where}`).get(category, query.slice(0, 120)) as { total: number }).total;
+    const items = (db.prepare(`${selectSummary} WHERE ${where} ORDER BY w.updatedAt DESC,w.id LIMIT ? OFFSET ?`)
+      .all(time, time, category, query.slice(0, 120), pageSize, (page - 1) * pageSize) as Row[])
+      .map(row => summary(row, actor, sessionId));
+    return { items, total, page, pageSize };
+  })();
 }
 function addVersion(id: string, version: number, snapshot: WorkbookSnapshot, actor: Actor, reason: WorkbookVersion['reason'], restoredFrom: number | null = null) {
   db.prepare('INSERT INTO workbook_versions (workbookId,version,snapshot,reason,restoredFromVersion,createdBy,createdAt) VALUES (?,?,?,?,?,?,?)')
     .run(id, version, JSON.stringify(snapshot), reason, restoredFrom, actor.id, now());
 }
-export function createWorkbook(actor: Actor, category: WorkbookCategory, name: string, snapshot?: unknown, original?: { name: string; bytes: Uint8Array }) {
-  assertCategory(actor, category, true);
-  const value = snapshot === undefined ? blankWorkbook(name) : validateWorkbookSnapshot(snapshot);
+export function createWorkbook(requestActor: Actor, category: WorkbookCategory, name: string, snapshot?: unknown, original?: { name: string; bytes: Uint8Array }, sessionId?: string) {
   const id = randomUUID(), time = now();
-  db.transaction(() => {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    assertCategory(actor, category, true);
+    const value = snapshot === undefined ? blankWorkbook(name) : validateWorkbookSnapshot(snapshot);
     db.prepare('INSERT INTO workbooks (id,category,name,createdBy,updatedBy,createdAt,updatedAt,originalFileName,originalFile) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(id, category, name, actor.id, actor.id, time, time, original?.name ?? null, original ? Buffer.from(original.bytes) : null);
     addVersion(id, 1, value, actor, original ? 'import' : 'create');
     setStructuralVersion(id,1);
-  })();
-  return getWorkbook(actor, id);
+    return readWorkbook(actor, id, sessionId);
+  }).immediate();
 }
 function activeLease(id: string): LeaseRow | undefined {
   const time = now();
   return db.prepare(`SELECT l.* FROM workbook_edit_leases l
-    JOIN sessions s ON s.id=l.sessionId JOIN users u ON u.id=l.userId
-    WHERE l.workbookId=? AND l.expiresAt>? AND s.revokedAt IS NULL AND s.expiresAt>? AND u.status='active'`)
+    JOIN sessions s ON s.id=l.sessionId AND s.userId=l.userId JOIN users u ON u.id=l.userId
+    JOIN workbooks w ON w.id=l.workbookId
+    WHERE l.workbookId=? AND l.expiresAt>? AND s.revokedAt IS NULL AND s.expiresAt>? AND u.status='active'
+      AND (u.role='admin' OR EXISTS (SELECT 1 FROM user_workbook_permissions p WHERE p.userId=u.id AND p.category=w.category AND p.access='edit'))`)
     .get(id, time, time) as LeaseRow | undefined;
 }
 function verifyLease(actor: Actor, id: string, sessionId: string, token: unknown) {
@@ -518,12 +537,12 @@ function validateVersion(value: unknown): number {
   if (!Number.isSafeInteger(value) || Number(value) < 1) fail('VALIDATION_ERROR', '版本号无效');
   return Number(value);
 }
-export function acquireWorkbookLease(actor: Actor, id: string, sessionId: string, token?: unknown): WorkbookLease {
+export function acquireWorkbookLease(requestActor: Actor, id: string, sessionId: string, token?: unknown): WorkbookLease {
   return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
     const row = getRow(actor, id);
     assertCategory(actor, row.category, true);
     assertNoCellLeases(id);
-    if (!db.prepare('SELECT 1 FROM sessions WHERE id=? AND userId=? AND revokedAt IS NULL AND expiresAt>?').get(sessionId, actor.id, now())) fail('UNAUTHORIZED', '登录状态已失效', 401);
     const lease = activeLease(id);
     const expiresAt = new Date(Date.now() + WORKBOOK_LEASE_MS).toISOString();
     if (token !== undefined) {
@@ -539,15 +558,19 @@ export function acquireWorkbookLease(actor: Actor, id: string, sessionId: string
     return { token: next, editorName: actor.realName || actor.username, expiresAt };
   }).immediate();
 }
-export function releaseWorkbookLease(actor: Actor, id: string, sessionId: string, token: unknown) {
-  getRow(actor, id);
+export function releaseWorkbookLease(requestActor: Actor, id: string, sessionId: string, token: unknown) {
   if (typeof token !== 'string' || token.length > 200) fail('VALIDATION_ERROR', '编辑凭据无效');
-  db.prepare('DELETE FROM workbook_edit_leases WHERE workbookId=? AND userId=? AND sessionId=? AND tokenHash=?').run(id, actor.id, sessionId, hash(token as string));
-  return { released: true };
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    getRow(actor, id);
+    db.prepare('DELETE FROM workbook_edit_leases WHERE workbookId=? AND userId=? AND sessionId=? AND tokenHash=?').run(id, actor.id, sessionId, hash(token as string));
+    return { released: true };
+  }).immediate();
 }
-export function saveWorkbook(actor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
+export function saveWorkbook(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
   const snapshot = validateWorkbookSnapshot(body.snapshot), version = validateVersion(body.version);
-  db.transaction(() => {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor);
     const row = getRow(actor, id);
     assertCategory(actor, row.category, true);
     assertNoCellLeases(id);
@@ -557,53 +580,59 @@ export function saveWorkbook(actor: Actor, id: string, sessionId: string, body: 
     addVersion(id, nextVersion, snapshot, actor, 'save');
     db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=? AND version=?').run(nextVersion, actor.id, now(), id, version);
     setStructuralVersion(id,nextVersion);
+    return readWorkbook(actor, id, sessionId);
   }).immediate();
-  return getWorkbook(actor, id, sessionId);
 }
-export function renameWorkbook(actor: Actor, id: string, name: string) {
-  db.transaction(() => {
+export function renameWorkbook(requestActor: Actor, id: string, name: string, sessionId?: string) {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
     const row = getRow(actor, id);
     assertCategory(actor, row.category, true);
     assertNoCellLeases(id);
     if (activeLease(id)) fail('WORKBOOK_LOCKED', '此工作簿正在编辑，请关闭编辑页面后重命名', 409);
     db.prepare('UPDATE workbooks SET name=?,updatedBy=?,updatedAt=? WHERE id=?').run(name, actor.id, now(), id);
+    return readWorkbook(actor, id, sessionId);
   }).immediate();
-  return getWorkbook(actor, id);
 }
-export function recycleWorkbook(actor: Actor, id: string) {
-  assertAdmin(actor);
-  db.transaction(() => {
+export function recycleWorkbook(requestActor: Actor, id: string, sessionId?: string) {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    assertAdmin(actor);
     getRow(actor, id);
     assertNoCellLeases(id);
     if (activeLease(id)) fail('WORKBOOK_LOCKED', '此工作簿正在编辑，请稍后再移入回收站', 409);
     db.prepare('UPDATE workbooks SET deletedAt=?,updatedBy=?,updatedAt=? WHERE id=?').run(now(), actor.id, now(), id);
     db.prepare('DELETE FROM workbook_edit_leases WHERE workbookId=?').run(id);
+    return { id };
   }).immediate();
-  return { id };
 }
-export function restoreWorkbook(actor: Actor, id: string) {
-  assertAdmin(actor);
-  db.transaction(() => {
+export function restoreWorkbook(requestActor: Actor, id: string, sessionId?: string) {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    assertAdmin(actor);
     const row = getRow(actor, id, true);
     if (!row.deletedAt) fail('VALIDATION_ERROR', '工作簿未在回收站');
     db.prepare('UPDATE workbooks SET deletedAt=NULL,updatedBy=?,updatedAt=? WHERE id=?').run(actor.id, now(), id);
+    return readWorkbook(actor, id, sessionId);
+  }).immediate();
+}
+export function workbookHistory(requestActor: Actor, id: string, sessionId?: string) {
+  return db.transaction(() => {
+    getRow(currentWorkbookActor(requestActor, sessionId), id);
+    const items = db.prepare(`SELECT h.version,h.reason,h.restoredFromVersion,h.createdAt,
+      COALESCE(u.realName,u.username,'已删除用户') AS createdByName FROM (
+        SELECT version,reason,restoredFromVersion,createdAt,createdBy FROM workbook_versions WHERE workbookId=?
+        UNION ALL SELECT version,'save',NULL,createdAt,createdBy FROM workbook_cell_changes c WHERE c.workbookId=?
+          AND NOT EXISTS (SELECT 1 FROM workbook_versions v WHERE v.workbookId=c.workbookId AND v.version=c.version)
+      ) h LEFT JOIN users u ON u.id=h.createdBy ORDER BY h.version DESC LIMIT 100`).all(id,id) as WorkbookVersion[];
+    return { items };
   })();
-  return getWorkbook(actor, id);
 }
-export function workbookHistory(actor: Actor, id: string) {
-  getRow(actor, id);
-  const items = db.prepare(`SELECT h.version,h.reason,h.restoredFromVersion,h.createdAt,
-    COALESCE(u.realName,u.username,'已删除用户') AS createdByName FROM (
-      SELECT version,reason,restoredFromVersion,createdAt,createdBy FROM workbook_versions WHERE workbookId=?
-      UNION ALL SELECT version,'save',NULL,createdAt,createdBy FROM workbook_cell_changes c WHERE c.workbookId=?
-        AND NOT EXISTS (SELECT 1 FROM workbook_versions v WHERE v.workbookId=c.workbookId AND v.version=c.version)
-    ) h LEFT JOIN users u ON u.id=h.createdBy ORDER BY h.version DESC LIMIT 100`).all(id,id) as WorkbookVersion[];
-  return { items };
-}
-export function restoreWorkbookVersion(actor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
-  assertAdmin(actor);
+export function restoreWorkbookVersion(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>) {
   const target = validateVersion(body.version), expected = validateVersion(body.expectedVersion);
-  db.transaction(() => {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor);
+    assertAdmin(actor);
     const row = getRow(actor, id);
     assertNoCellLeases(id);
     verifyLease(actor, id, sessionId, body.lockToken);
@@ -619,17 +648,21 @@ export function restoreWorkbookVersion(actor: Actor, id: string, sessionId: stri
     addVersion(id, expected + 1, JSON.parse(checkpoint.snapshot), actor, 'restore', target);
     db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=?').run(expected + 1, actor.id, now(), id);
     setStructuralVersion(id,expected+1);
+    return readWorkbook(actor, id, sessionId);
   }).immediate();
-  return getWorkbook(actor, id, sessionId);
 }
-export function downloadWorkbook(actor: Actor, id: string) {
-  const detail = getWorkbook(actor, id);
+export function downloadWorkbook(requestActor: Actor, id: string, sessionId?: string) {
+  const detail = getWorkbook(requestActor, id, sessionId);
   if (!detail.permissions.canDownload) fail('FORBIDDEN', '没有下载此分类工作簿的权限', 403);
   return detail;
 }
-export function originalWorkbook(actor: Actor, id: string) {
-  downloadWorkbook(actor, id);
-  const original = db.prepare('SELECT originalFileName,originalFile FROM workbooks WHERE id=?').get(id) as { originalFileName: string | null; originalFile: Buffer | null };
-  if (!original.originalFile || !original.originalFileName) fail('NOT_FOUND', '此工作簿没有导入原件', 404);
-  return { bytes: original.originalFile!, name: original.originalFileName! };
+export function originalWorkbook(requestActor: Actor, id: string, sessionId?: string) {
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    const row = getRow(actor, id);
+    if (!getWorkbookPermission(actor, row.category).canDownload) fail('FORBIDDEN', '没有下载此分类工作簿的权限', 403);
+    const original = db.prepare('SELECT originalFileName,originalFile FROM workbooks WHERE id=?').get(id) as { originalFileName: string | null; originalFile: Buffer | null };
+    if (!original.originalFile || !original.originalFileName) return fail('NOT_FOUND', '此工作簿没有导入原件', 404);
+    return { bytes: original.originalFile, name: original.originalFileName };
+  })();
 }

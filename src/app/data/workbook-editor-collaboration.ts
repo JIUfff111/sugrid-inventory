@@ -16,23 +16,32 @@ function replacementCell(cell: WorkbookCellChange['cell']): ICellData | null {
 }
 
 export function applyCommittedCells(commands: ICommandService, workbook: Workbook, changes: readonly WorkbookCellChange[]): boolean {
-  const batches = new Map<string, NonNullable<ISetRangeValuesMutationParams['cellValue']>>();
+  const batches = new Map<string, { cells: NonNullable<ISetRangeValuesMutationParams['cellValue']>; changes: WorkbookCellChange[] }>();
   // Validate the complete response first. If a structure change made a target
   // invalid, the caller can reload without applying just the first part.
-  for (const { sheetId, row, col, cell } of changes) {
+  for (const change of changes) {
+    const { sheetId, row, col, cell } = change;
     const sheet = workbook.getSheetBySheetId(sheetId);
     if (!sheet || !Number.isInteger(row) || !Number.isInteger(col) || row < 0 || col < 0
       || row >= sheet.getMaxRows() || col >= sheet.getMaxColumns()) return false;
     let batch = batches.get(sheetId);
     if (!batch) {
-      batch = {};
+      batch = { cells: {}, changes: [] };
       batches.set(sheetId, batch);
     }
-    (batch[row] ??= {})[col] = replacementCell(cell);
+    (batch.cells[row] ??= {})[col] = replacementCell(cell);
+    batch.changes.push(change);
   }
-  for (const [subUnitId, cellValue] of batches) {
-    const params: ISetRangeValuesMutationParams = { unitId: workbook.getUnitId(), subUnitId, cellValue, isOverrideStyle: true };
-    if (!commands.syncExecuteCommand(SetRangeValuesMutation.id, params, { [committedCellOption]: true })) return false;
+  for (const [subUnitId, batch] of batches) {
+    const params: ISetRangeValuesMutationParams = { unitId: workbook.getUnitId(), subUnitId, cellValue: batch.cells, isOverrideStyle: true };
+    try {
+      if (commands.syncExecuteCommand(SetRangeValuesMutation.id, params, { [committedCellOption]: true }) === true) continue;
+    } catch { /* A render listener can fail after the mutation has updated the model. */ }
+    const sheet = workbook.getSheetBySheetId(subUnitId);
+    if (!sheet || batch.changes.some(({ row, col, cell }) => {
+      const actual = sheet.getCellRaw(row, col);
+      return (actual?.v ?? null) !== (cell?.v ?? null) || actual?.f || actual?.p || actual?.si;
+    })) return false;
   }
   return true;
 }

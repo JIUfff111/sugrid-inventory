@@ -16,7 +16,7 @@
     "test:integrated-server": "node --test scripts/test-integrated-server-prep.mjs",
     "test:start-standalone": "node --test scripts/test-start-standalone.mjs",
     "test:inventory-release": "node --test scripts/test-inventory-release-package.mjs",
-    "test:workbooks": "node --test scripts/test-workbooks.cjs scripts/test-workbook-xlsx.mjs scripts/test-workbook-page.cjs scripts/test-workbook-editor.cjs scripts/test-workspace-identity.cjs scripts/test-user-workbook-permissions.cjs scripts/test-workbook-collaboration.cjs"
+    "test:workbooks": "node --test scripts/test-workbooks.cjs scripts/test-workbook-xlsx.mjs scripts/test-workbook-page.cjs scripts/test-workbook-editor.cjs scripts/test-workspace-identity.cjs scripts/test-user-workbook-permissions.cjs scripts/test-workbook-collaboration.cjs scripts/test-workbook-view-position.cjs"
   },
   "dependencies": {
     "@fontsource/dm-sans": "^5.3.0",

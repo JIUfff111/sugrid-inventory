@@ -38,7 +38,7 @@ function setup(db) {
   const auth = load('src/lib/auth.ts', { ...deps, '@/lib/api-helpers': api, 'next/headers': {
     cookies: async () => ({ get: () => cookies.getStore() ? { value: cookies.getStore() } : undefined }),
   } });
-  const workbooks = load('src/lib/workbooks.ts', deps);
+  const workbooks = load('src/lib/workbooks.ts', { ...deps, '@/lib/auth': auth });
   const http = load('src/lib/workbook-http.ts', {
     '@/lib/auth': auth, '@/lib/api-helpers': api, '@/lib/workbooks': workbooks,
   });
@@ -77,14 +77,22 @@ function setup(db) {
     customize?.(snapshot.sheets[sheetId], snapshot);
     return { ...workbooks.createWorkbook(actor, 'daily', name, snapshot), sheetId };
   }
-  async function call(page, doc, route, method, { body, query, status = 200, code, binary = false } = {}) {
+  async function call(page, doc, route, method, { body, query, status = 200, code, binary = false, beforeBody, beforeParams } = {}) {
     const url = new URL('http://localhost/api/workbooks/' + doc.id + (route === 'detail' ? '' : '/' + route));
     if (query) for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value));
+    const content = beforeBody ? new ReadableStream({
+      pull(controller) {
+        beforeBody();
+        controller.enqueue(Buffer.from(JSON.stringify(body)));
+        controller.close();
+      },
+    }, { highWaterMark: 0 }) : body === undefined ? undefined : JSON.stringify(body);
     const request = new NextRequest(url, {
       method,
-      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      ...(content === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: content }),
+      ...(beforeBody ? { duplex: 'half' } : {}),
     });
-    const context = { params: Promise.resolve({ id: doc.id }) };
+    const context = { get params() { beforeParams?.(); return Promise.resolve({ id: doc.id }); } };
     const response = await cookies.run(page?.cookie, () => routes[route][method](request, context));
     if (binary) {
       assert.equal(response.status, status);
@@ -231,6 +239,41 @@ test('workbook cell collaboration', async t => {
     } finally { setAccess(first.id, 'edit'); }
   });
 
+  await t.test('a workbook permission change takes effect while an authenticated request is waiting for its input', async () => {
+    const doc = workbook('权限变化时重新核验', sheet => { sheet.cellData[0] = { 0: { v: 'QA 原始内容' } }; });
+    const coordinate = { pageId: first.pageId, sheetId: doc.sheetId, row: 0, col: 0 };
+    try {
+      await call(first, doc, 'collaboration', 'POST', {
+        body: { ...coordinate, action: 'claim', baseVersion: doc.version },
+        beforeBody: () => setAccess(first.id, 'none'), status: 404, code: 'NOT_FOUND',
+      });
+      assert.deepEqual((await readChanges(second, doc, doc.version)).locks, []);
+
+      setAccess(first.id, 'edit');
+      await call(first, doc, 'lock', 'POST', {
+        body: {}, beforeBody: () => setAccess(first.id, 'read'), status: 403, code: 'FORBIDDEN',
+      });
+      assert.equal((await readChanges(second, doc, doc.version)).exclusiveLock, null);
+
+      setAccess(first.id, 'edit');
+      const whole = await call(first, doc, 'lock', 'POST', { body: {} });
+      await call(first, doc, 'detail', 'PUT', {
+        body: { snapshot: doc.snapshot, version: doc.version, lockToken: whole.token },
+        beforeBody: () => setAccess(first.id, 'read'), status: 403, code: 'FORBIDDEN',
+      });
+      const status = await readChanges(second, doc, doc.version);
+      assert.equal(status.exclusiveLock, null);
+      assert.equal(status.version, doc.version);
+      const acquired = await claim(second, doc, 0, 0);
+      await act(second, doc, 'release', 0, 0, { lockToken: acquired.lockToken });
+
+      await call(first, doc, 'collaboration', 'GET', {
+        query: { since: doc.version, pageId: first.pageId },
+        beforeParams: () => setAccess(first.id, 'none'), status: 404, code: 'NOT_FOUND',
+      });
+    } finally { setAccess(first.id, 'edit'); }
+  });
+
   await t.test('whole-workbook edit and cell edit are mutually exclusive, even through the old save API', async () => {
     const doc = workbook('整表与单格互斥');
     const acquired = await claim(first, doc, 0, 0);
@@ -294,7 +337,9 @@ test('workbook cell collaboration', async t => {
       assert.equal(clone.pragma('integrity_check', { simple: true }), 'ok');
       assert.deepEqual(clone.pragma('foreign_key_check'), []);
       const copyAccess = load('src/lib/workbook-access.ts');
-      const copiedStore = load('src/lib/workbooks.ts', { '@/lib/db': { __esModule: true, default: clone }, '@/lib/workbook-access': copyAccess });
+      const copyDeps = { '@/lib/db': { __esModule: true, default: clone }, '@/lib/workbook-access': copyAccess, '@/lib/api-helpers': load('src/lib/api-helpers.ts') };
+      const copiedAuth = load('src/lib/auth.ts', copyDeps);
+      const copiedStore = load('src/lib/workbooks.ts', { ...copyDeps, '@/lib/auth': copiedAuth });
       const copy = copiedStore.getWorkbook({ id: admin.id, role: 'admin' }, doc.id);
       assert.deepEqual(copy.snapshot, restored.snapshot);
     } finally { clone.close(); }

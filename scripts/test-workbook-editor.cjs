@@ -40,6 +40,7 @@ const { durableWorkbookSnapshot } = load('WorkbookEditor.tsx', {
   './workbook-personal-filter': personalFilter,
   './workbook-cell-client': cellClient,
   './workbook-editor-collaboration': load('workbook-editor-collaboration.ts'),
+  './workbook-view-position': load('workbook-view-position.ts'),
 });
 
 const source = {
@@ -127,17 +128,29 @@ try {
   assert.equal(second.save().sheets.sheet2.cellData[1]?.[1], undefined);
   assert.equal(first.save().sheets.sheet.cellData[1][1].v, 'Apple');
   assert.deepEqual(second.save().resources, baseline.resources);
+  const laterChange = [{ ...changes[0], version: 12, cell: { v: 'Apricot', t: 1 } }];
+  assert.equal(applyCommittedCells({ syncExecuteCommand() { return false; } }, second.workbook, laterChange), false,
+    'a locally refused write needs a fresh server snapshot');
+  assert.equal(applyCommittedCells({ syncExecuteCommand() { throw new Error('permission rejected locally'); } }, second.workbook, laterChange), false,
+    'a local editor permission error requests a full refresh instead of failing a saved server commit');
   assert.equal(applyCommittedCells(second.commands, second.workbook, [
     { ...changes[0], cell: { v: 'you must not see me' } },
     { ...changes[1], row: 9999 },
   ]), false);
   assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'Grape');
+  const failingRender = { syncExecuteCommand(...args) { second.commands.syncExecuteCommand(...args); throw new Error('render failed'); } };
+  assert.equal(applyCommittedCells(failingRender, second.workbook, laterChange), true);
+  assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'Apricot');
   assert.equal(cellClient.workbookCellAddress(10, 26), 'AA11');
-  assert.equal(cellClient.workbookCellInputValue('000123', 'text'), '000123');
-  assert.equal(cellClient.workbookCellInputValue('0', 'number'), 0);
-  assert.equal(cellClient.workbookCellInputValue('FALSE', 'boolean'), false);
-  assert.equal(cellClient.workbookCellInputValue('', 'text'), null);
-  assert.throws(() => cellClient.workbookCellInputValue('12x', 'number'), /有效的数字/);
+  assert.equal(cellClient.inlineWorkbookCellValue('000123', false), '000123');
+  assert.equal(cellClient.inlineWorkbookCellValue('1234567891234567', false), '1234567891234567');
+  assert.equal(cellClient.inlineWorkbookCellValue('0', false), 0);
+  assert.equal(cellClient.inlineWorkbookCellValue('-2.5', false), -2.5);
+  assert.equal(cellClient.inlineWorkbookCellValue('FALSE', false), false);
+  assert.equal(cellClient.inlineWorkbookCellValue('123', true), '123');
+  assert.equal(cellClient.inlineWorkbookCellValue("'=A1", false), '=A1');
+  assert.equal(cellClient.inlineWorkbookCellValue('', false), null);
+  assert.throws(() => cellClient.inlineWorkbookCellValue('=A1+1', false), /整表操作/);
 } finally {
   first.dispose();
   second.dispose();

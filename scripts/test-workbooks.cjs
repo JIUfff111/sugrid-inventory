@@ -50,7 +50,7 @@ async function main() {
     auth.assignUserWorkbookPermissions('qa-reader', {
       'after-sales': { access: 'read', canDownload: false }, daily: { access: 'none', canDownload: false },
     });
-    const workbooks = load('src/lib/workbooks.ts', deps);
+    const workbooks = load('src/lib/workbooks.ts', { ...deps, '@/lib/auth': auth });
     const http = load('src/lib/workbook-http.ts', {
       '@/lib/auth': auth, '@/lib/api-helpers': api, '@/lib/workbooks': workbooks,
     });
@@ -186,7 +186,9 @@ async function main() {
     assert.equal(backup.prepare('SELECT COUNT(*) AS total FROM workbook_versions WHERE workbookId=?').get(id).total, 3);
     assert.equal(backup.prepare('SELECT access FROM user_workbook_permissions WHERE userId=? AND category=?').get('qa-reader', 'after-sales').access, 'read');
     initDatabase(backup);
-    const restoredStore = load('src/lib/workbooks.ts', { ...deps, '@/lib/db': { __esModule: true, default: backup } });
+    const backupDeps = { ...deps, '@/lib/db': { __esModule: true, default: backup } };
+    const backupAuth = load('src/lib/auth.ts', { ...backupDeps, '@/lib/api-helpers': api });
+    const restoredStore = load('src/lib/workbooks.ts', { ...backupDeps, '@/lib/auth': backupAuth });
     const backupDetail = restoredStore.getWorkbook(admin, importedId);
     assert.equal(backupDetail.name, '自由每日记录');
     assert.equal(backupDetail.snapshot.sheets[backupDetail.snapshot.sheetOrder[0]].cellData[0][0].v, 'QA 内容');

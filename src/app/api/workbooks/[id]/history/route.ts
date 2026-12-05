@@ -6,8 +6,8 @@ import { workbookHistory, restoreWorkbookVersion } from '@/lib/workbooks';
 type Context = { params: Promise<{ id: string }> };
 export async function GET(_request: NextRequest, context: Context) {
   try {
-    const { actor } = await workbookActor();
-    return NextResponse.json(successResponse(workbookHistory(actor, (await context.params).id)));
+    const { actor, sessionId } = await workbookActor();
+    return NextResponse.json(successResponse(workbookHistory(actor, (await context.params).id, sessionId)));
   } catch (error) { return workbookFailure(error); }
 }
 export async function POST(request: NextRequest, context: Context) {

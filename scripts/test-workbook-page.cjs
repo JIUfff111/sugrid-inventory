@@ -25,6 +25,7 @@ function load(relative, overrides) {
 const access = load('src/lib/workbook-access.ts', {});
 let user;
 let workspaceSearch;
+let workspaceHref;
 const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
 const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
@@ -34,19 +35,21 @@ const DataPage = load('src/app/data/page.tsx', {
   '@/components/BusinessDialog': { __esModule: true, default: noop },
   '@/components/ConfirmDialog': { __esModule: true, default: noop },
   '@/components/WorkspaceContext': {
-    useWorkspace: () => ({ user, active: true, searchParams: workspaceSearch }),
+    useWorkspace: () => ({ user, active: true, searchParams: workspaceSearch, href: workspaceHref }),
     useWorkspaceDirty: () => {},
   },
   '@/lib/display-date-time': displayDateTime,
   '@/lib/workbook-access': access,
   './WorkbookHeader': headerModule,
   './workbook-cell-client': load('src/app/data/workbook-cell-client.ts', {}),
+  './workbook-view-position': load('src/app/data/workbook-view-position.ts', {}),
   './WorkbookPersonalFilterDialog': { __esModule: true, default: noop },
 }).default;
 
 function render(account, search = '') {
   user = { id: account.role, username: account.role, realName: null, ...account };
   workspaceSearch = new URLSearchParams(search);
+  workspaceHref = '/data' + (search ? '?' + search : '');
   return renderToStaticMarkup(React.createElement(DataPage));
 }
 const admin = render({ role: 'admin' });
@@ -101,7 +104,6 @@ const readHeader = renderHeader({ editing: false, canEdit: false, canDownload: f
 assert.match(readHeader, /只读/);
 assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
 assert.doesNotMatch(readHeader, /aria-label="保存"|取得编辑权|导出 Excel|下载原文件/);
-assert.match(renderHeader({ editing: false }), /取得编辑权/);
 const lockInfo = { editorName: '同名测试用户', expiresAt: '2026-12-04T09:30:00Z' };
 const lockedHeader = owner => renderHeader({
   editing: false,
@@ -117,12 +119,12 @@ assert.doesNotMatch(lockedHeader('other'), /释放编辑权|正在编辑/);
 assert.match(renderHeader({ onReleaseEdit: noop, dirty: true }), /保存并释放编辑权/);
 assert.match(renderHeader({ editing: false, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
 assert.doesNotMatch(renderHeader({ editing: false, dirty: true, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
-const viewingCollaboration = renderHeader({ editing: false, onToggleCollaborative: noop, onEnterExclusive: noop, occupiedCells: ['每日记录 B7 · QA 同事'] });
-assert.match(viewingCollaboration, /开始编辑/);
+const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, occupiedCells: ['每日记录 B7 · QA 同事'] });
+assert.match(viewingCollaboration, /协作编辑/);
 assert.match(viewingCollaboration, /整表操作/);
 assert.match(viewingCollaboration, /每日记录 B7 · QA 同事/);
-assert.doesNotMatch(viewingCollaboration, /取得编辑权/);
-assert.match(renderHeader({ editing: false, collaborativeMode: true, onToggleCollaborative: noop }), /退出协作/);
+assert.doesNotMatch(viewingCollaboration, /取得编辑权|开始编辑|退出协作/);
+assert.match(renderHeader({ editing: false, canEdit: true }), /可编辑/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
 assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);
 assert.doesNotMatch(fullscreenHeader.split('<details')[0], /aria-label="全屏"/);

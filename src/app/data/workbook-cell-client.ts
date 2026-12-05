@@ -16,7 +16,7 @@ export type WorkbookCollaborativeLockMarker = {
   editorName: string;
 };
 
-export type WorkbookCellValueType = 'text' | 'number' | 'boolean';
+export type WorkbookCellMove = 'down' | 'up' | 'left' | 'right';
 
 export function workbookCellAddress(row: number, col: number): string {
   let column = '';
@@ -26,21 +26,18 @@ export function workbookCellAddress(row: number, col: number): string {
   return column + (row + 1);
 }
 
-export function workbookCellInputValue(text: string, type: WorkbookCellValueType): WorkbookCellValue {
-  if (text === '') return null;
-  if (type === 'text') return text;
-  if (type === 'boolean') {
-    const trimmed = text.trim().toLowerCase();
-    if (['true', '是', '1'].includes(trimmed)) return true;
-    if (['false', '否', '0'].includes(trimmed)) return false;
-    throw new Error('请输入 TRUE 或 FALSE。');
+export function inlineWorkbookCellValue(text: string, preferText: boolean): WorkbookCellValue {
+  if (!text) return null;
+  if (text.startsWith("'")) return text.slice(1);
+  if (preferText) return text;
+  if (text.startsWith('=')) throw new Error('输入或修改公式请使用「整表操作」。输入英文单引号可保留原文。');
+  if (/^(true|false)$/i.test(text)) return text.toLowerCase() === 'true';
+  if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d*)?(?:e[+-]?\d+)?$|^[+-]?\.\d+(?:e[+-]?\d+)?$/i.test(text)) {
+    const digits = text.split(/e/i, 1)[0].replace(/\D/g, '').replace(/^0+/, '');
+    const number = Number(text);
+    if (digits.length <= 15 && Number.isFinite(number)) return number;
   }
-  const trimmed = text.trim();
-  const number = Number(trimmed);
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(trimmed) || !Number.isFinite(number)) {
-    throw new Error('请输入有效的数字。');
-  }
-  return number;
+  return text;
 }
 
 export function newWorkbookOperationId(): string {

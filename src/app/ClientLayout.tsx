@@ -10,6 +10,7 @@ import { WorkspaceProvider } from '@/components/WorkspaceContext';
 import { canVisit, type SessionUser } from '@/lib/access';
 import { canAccessWorkbooks } from '@/lib/workbook-access';
 import { LoaderCircle, RefreshCw, WifiOff } from 'lucide-react';
+import { clearWorkbookView } from './data/workbook-view-position';
 
 const Loading = () => <div className="flex min-h-40 items-center justify-center text-sm text-ink-soft"><LoaderCircle className="mr-2 h-4 w-4 animate-spin" />正在加载…</div>;
 const workspaceRoutes: Record<string, { id: string; label: string; Component: ComponentType }> = {
@@ -140,6 +141,7 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
 
   const closeTab = (id: string) => {
     if (tabs.find(tab => tab.id === id)?.pinned) return;
+    if (id === 'data') clearWorkbookView(user.id, null);
     const remaining = tabs.filter(tab => tab.id !== id);
     const index = tabs.findIndex(tab => tab.id === id);
     if (id === activeId) { closingId.current = id; closingHref.current = href; }
