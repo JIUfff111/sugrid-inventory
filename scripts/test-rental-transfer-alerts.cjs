@@ -274,6 +274,143 @@ async function testFixedRentals(call, db, inventory, timedRental, timedNewEndDat
   assert.equal(detail.renewals.length, 2);
 }
 
+async function testPostpaidRentalLifecycle(call, inventory, today, shiftDate, oldOrderId) {
+  const patch = (fields, expected = 200) => call('rentals', 'PATCH', fields, expected);
+  const get = params => call('rentals', 'GET', undefined, 200, `?${new URLSearchParams(params)}`);
+  const orderDetails = id => get({ resource: 'order-detail', orderKey: `order:${id}` });
+  const old = await orderDetails(oldOrderId);
+  assert.equal(old.order.settlement.rentStatus, 'unknown', 'an older order has no inferred receipts');
+
+  const booking = await call('rentals', 'POST', {
+    customerName: '后结回归客户', customerPhone: '13900000001', customerAddress: '测试街道 1 号',
+    rentalStartDate: shiftDate(-12), rentalEndDate: shiftDate(-8), rentalType: 'fixed',
+    paymentPlan: 'postpaid', collectionDate: shiftDate(3),
+    items: [
+      { inventoryId: inventory('RTN-POSTPAID-A').id, rentalTotalPrice: 100, deposit: 30 },
+      { inventoryId: inventory('RTN-POSTPAID-B').id, rentalTotalPrice: 200, deposit: 0 },
+    ],
+  }, 201);
+  const rentalOrderId = booking.rentalOrderId;
+  const orderKey = `order:${rentalOrderId}`;
+  const detail = () => orderDetails(rentalOrderId);
+  const readMachine = async sn => (await detail()).items.find(item => item.sn === sn);
+  const first = await readMachine('RTN-POSTPAID-A');
+  const second = await readMachine('RTN-POSTPAID-B');
+  const renew = (previousEnd, newEnd, totalAmount, status = 200) => patch({
+    action: 'renew', id: first.id, expectedPreviousEndDate: previousEnd, newEndDate: newEnd,
+    billingUnit: 'fixed', priceMode: 'custom_total', totalAmount,
+  }, status);
+  await renew(shiftDate(-8), shiftDate(-5), 25);
+  await renew(shiftDate(-8), shiftDate(-2), 50, 409);
+  await renew(shiftDate(-5), shiftDate(-1), 40);
+
+  const correctFirstRenewal = async (amount, expectedOverride, status = 200) => {
+    const machine = await readMachine('RTN-POSTPAID-A');
+    const renewal = [...machine.renewals].sort((a, b) => a.periodStartDate.localeCompare(b.periodStartDate))[0];
+    assert(renewal);
+    const expected = expectedOverride ?? {
+      startDate: renewal.periodStartDate, endDate: renewal.newEndDate, billingUnit: renewal.billingUnit,
+      priceMode: renewal.priceMode, unitPrice: renewal.unitPrice, totalAmount: renewal.totalAmount,
+    };
+    await patch({ action: 'correct_periods', orderKey, reason: '核对本期约定租金', items: [{
+      rentalId: first.id, renewalId: renewal.id, expected, changes: { totalAmount: amount },
+    }] }, status);
+    return expected;
+  };
+  const oldTerms = await correctFirstRenewal(30);
+  await correctFirstRenewal(35);
+  await correctFirstRenewal(33, oldTerms, 409);
+  const current = await readMachine('RTN-POSTPAID-A');
+  const renewalPeriod = current.renewals.find(item => item.previousEndDate === shiftDate(-8));
+  await patch({ action: 'correct_periods', orderKey, reason: '测试相邻租期', items: [{
+    rentalId: first.id, renewalId: renewalPeriod.id,
+    expected: { ...oldTerms, totalAmount: 35 }, changes: { endDate: shiftDate(-4) },
+  }] }, 400);
+  assert.equal((await readMachine('RTN-POSTPAID-B')).rentalTotalPrice, 200, 'price correction is scoped to the chosen machine and period');
+
+  const revision = (await detail()).order.infoRevision;
+  assert(revision);
+  const info = {
+    action: 'edit_order_info', orderKey, expectedRevision: revision, customerName: '更正后的后结客户',
+    customerPhone: '13900000002', customerAddress: '测试街道 2 号', handlerUserId: 'flow-admin',
+    salespersonName: '跟单人', sourceType: 'online', platformName: 'QA 平台', platformOrderNo: 'QA-POSTPAID-001', remark: '核对联系方式',
+  };
+  await patch(info);
+  await patch({ ...info, customerPhone: '13900000003' }, 409);
+  const corrected = await detail();
+  assert.equal(corrected.order.customerName, info.customerName);
+  assert(corrected.items.every(item => item.customerPhone === info.customerPhone));
+  assert.deepEqual([corrected.order.startDate, corrected.order.agreedDueFrom, corrected.order.agreedDueTo,
+    corrected.order.nearestDueDate, corrected.order.actualEndDate], [shiftDate(-12), shiftDate(-8), shiftDate(-1), shiftDate(-8), null]);
+  assert.equal((await get({ resource: 'workspace', view: 'orders', search: info.customerPhone })).total, 1);
+  assert.equal((await get({ resource: 'workspace', view: 'orders', search: '13900000003' })).total, 0);
+
+  await patch({ id: first.id, action: 'return', returnDate: today });
+  assert.equal((await detail()).order.settlement.status, 'renting');
+  assert.equal(inventory('RTN-POSTPAID-A').status, 'in_stock');
+  await patch({ id: second.id, action: 'buyout', saleDate: today, sellingPrice: 1300, buyoutSource: '回归买断' });
+  assert.equal(inventory('RTN-POSTPAID-B').status, 'sold');
+  const ended = await detail();
+  assert.deepEqual([ended.order.activeCount, ended.order.returnedCount, ended.order.boughtOutCount], [0, 1, 1]);
+  assert.deepEqual([ended.order.startDate, ended.order.agreedDueFrom, ended.order.agreedDueTo, ended.order.nearestDueDate,
+    ended.order.actualEndDate], [shiftDate(-12), shiftDate(-8), shiftDate(-1), null, today]);
+  assert.deepEqual([ended.order.settlement.status, ended.order.settlement.outstandingAmount, ended.order.settlement.depositStatus],
+    ['ended', 375, 'pending']);
+  const receiptAlert = async () => (await call('alerts', 'GET', undefined)).items.find(item => item.id === `rental-collection:${orderKey}`);
+  const collectionReminder = await receiptAlert();
+  assert.equal(collectionReminder.href, `/rental?orderKey=${encodeURIComponent(orderKey)}`);
+  assert.equal(collectionReminder.level, 'warning');
+  const pending = () => get({ resource: 'workspace', view: 'orders', settlement: 'receipts', search: info.platformOrderNo });
+  assert.equal((await pending()).total, 1);
+
+  const payment = (amount, operationId) => ({ action: 'settlement_payment', rentalOrderId, amount, operationId, occurredOn: today });
+  await patch(payment(100, 'qa-postpaid-payment-1'));
+  await patch(payment(100, 'qa-postpaid-payment-1'));
+  let settlement = (await detail()).order.settlement;
+  assert.deepEqual([settlement.rentStatus, settlement.paidAmount, settlement.outstandingAmount], ['partially_paid', 100, 275]);
+  await patch(payment(275, 'qa-postpaid-payment-2'));
+  settlement = (await detail()).order.settlement;
+  assert.deepEqual([settlement.status, settlement.rentStatus, settlement.depositStatus], ['ended', 'paid', 'pending']);
+  assert.equal((await pending()).total, 0);
+  assert.equal(await receiptAlert(), undefined);
+
+  await patch({ action: 'settlement_deposit', rentalOrderId, refundedAmount: 30, retainedAmount: 0, appliedToRentAmount: 0,
+    occurredOn: today, note: '归还首台机器押金', operationId: 'qa-postpaid-deposit-1' });
+  settlement = (await detail()).order.settlement;
+  assert.deepEqual([settlement.status, settlement.rentStatus, settlement.depositStatus], ['completed', 'paid', 'handled']);
+  assert(settlement.completedAt);
+  await correctFirstRenewal(30, undefined, 409);
+  await patch({ action: 'settlement_adjustment', rentalOrderId, amount: -5, occurredOn: today, note: '已结清续租差额', operationId: 'qa-postpaid-adjustment-1' });
+  settlement = (await detail()).order.settlement;
+  assert.deepEqual([settlement.status, settlement.rentStatus, settlement.refundDueAmount], ['ended', 'refund_due', 5]);
+  await patch({ action: 'settlement_refund', rentalOrderId, amount: 5, occurredOn: today, note: '更正续租价格退款', operationId: 'qa-postpaid-refund-1' });
+  assert.equal((await detail()).order.settlement.status, 'completed');
+  const refund = (await detail()).order.settlement.entries.find(entry => entry.kind === 'refund');
+  assert(refund);
+  await patch({ action: 'settlement_reverse', rentalOrderId, entryId: refund.id, reason: '核对退款冲销', operationId: 'qa-postpaid-reverse-1' });
+  settlement = (await detail()).order.settlement;
+  assert.deepEqual([settlement.status, settlement.rentStatus, settlement.refundDueAmount], ['ended', 'refund_due', 5]);
+
+  const prepaid = await call('rentals', 'POST', {
+    customerName: '预收回归客户', customerPhone: '13900000005', customerAddress: '测试街道 3 号',
+    rentalStartDate: shiftDate(-3), rentalEndDate: shiftDate(3), rentalType: 'fixed', paymentPlan: 'prepaid',
+    items: [{ inventoryId: inventory('RTN-PREPAID-A').id, rentalTotalPrice: 60, deposit: 0 }],
+  }, 201);
+  await patch({ ...payment(60, 'qa-prepaid-payment-1'), rentalOrderId: prepaid.rentalOrderId });
+  const activeOrder = await orderDetails(prepaid.rentalOrderId);
+  assert.deepEqual([activeOrder.order.settlement.status, activeOrder.order.settlement.rentStatus], ['renting', 'paid']);
+  const activeMachine = activeOrder.items[0];
+  const prepaidTerms = { action: 'correct_periods', orderKey: `order:${prepaid.rentalOrderId}`, reason: '更正纸面合同', items: [{
+    rentalId: activeMachine.id,
+    expected: { startDate: shiftDate(-3), endDate: shiftDate(3), billingUnit: 'fixed', unitPrice: 0, totalAmount: 60 },
+    changes: { totalAmount: 80 },
+  }] };
+  await patch(prepaidTerms, 409);
+  await patch({ ...prepaidTerms, items: [{ ...prepaidTerms.items[0], changes: { endDate: shiftDate(4) } }] });
+  await patch({ id: activeMachine.id, action: 'return', returnDate: today });
+  assert.equal((await orderDetails(prepaid.rentalOrderId)).order.settlement.status, 'completed');
+}
+
 async function main() {
   const scratchParent = path.join(root, '.tmp');
   fs.mkdirSync(scratchParent, { recursive: true });
@@ -307,7 +444,10 @@ async function main() {
     deps['@/lib/machine-scan'] = load('src/lib/machine-scan.ts', deps);
     deps['@/lib/inventory-query'] = load('src/lib/inventory-query.ts', deps);
     deps['@/lib/inventory-purge'] = load('src/lib/inventory-purge.ts', deps);
+    deps['@/lib/rental-settlement'] = load('src/lib/rental-settlement.ts', deps);
+    deps['@/lib/rental-order-info'] = load('src/lib/rental-order-info.ts', deps);
     deps['@/lib/rental-workspace'] = load('src/lib/rental-workspace.ts', deps);
+    deps['@/lib/rental-term-corrections'] = load('src/lib/rental-term-corrections.ts', deps);
     const { groupRentalsByOrder } = deps['@/lib/rental-order-groups'];
     const threeMachines = [1, 2, 3].map((number) => ({
       id: `rental-${number}`,
@@ -362,7 +502,7 @@ async function main() {
 
     const originalSn = 'QA/SN-OLD';
     const editedSn = 'QA/SN-CURRENT';
-    const sns = ['RTN-RETURN', 'RTN-D1', 'RTN-D3', 'RTN-TODAY', 'RTN-OVERDUE', 'RTN-OUTSIDE', 'RTN-AFTERSALE', 'TRF-MACHINE', 'RTN-BATCH-1', 'RTN-BATCH-2', 'RTN-BUYOUT-REVERSAL', 'RTN-APPEND-BASE', 'RTN-APPEND-ADDED', 'RTN-APPEND-ROLLBACK', 'RTN-APPEND-ENDED', 'RTN-FIXED-BASE', 'RTN-FIXED-SECOND', 'RTN-FIXED-APPEND', originalSn];
+    const sns = ['RTN-RETURN', 'RTN-D1', 'RTN-D3', 'RTN-TODAY', 'RTN-OVERDUE', 'RTN-OUTSIDE', 'RTN-AFTERSALE', 'TRF-MACHINE', 'RTN-BATCH-1', 'RTN-BATCH-2', 'RTN-BUYOUT-REVERSAL', 'RTN-APPEND-BASE', 'RTN-APPEND-ADDED', 'RTN-APPEND-ROLLBACK', 'RTN-APPEND-ENDED', 'RTN-FIXED-BASE', 'RTN-FIXED-SECOND', 'RTN-FIXED-APPEND', 'RTN-POSTPAID-A', 'RTN-POSTPAID-B', 'RTN-PREPAID-A', originalSn];
     const purchase = await call('purchase-orders', 'POST', {
       supplierId: 'flow-supplier', supplierOrderNo: 'FLOW-PO', purchaseDate: chinaToday, purchasedBy: 'flow-admin',
       status: 'completed', warehouseId: mainWarehouse,
@@ -374,8 +514,8 @@ async function main() {
       (id,rentalNo,inventoryId,sn,brand,model,config,purchasePrice,customerName,customerPhone,customerAddress,rentalStartDate,rentalEndDate,rentalType,rentalUnitPrice,rentalDuration,rentalTotalPrice,deposit,status,deleted,createdBy,createdAt,updatedAt)
       VALUES ('legacy-rental','租LEGACY0001',?,'RTN-OUTSIDE','ThinkPad','X13','16GB / 512GB',1000,'历史客户','10000000000','测试地址',?,?, 'day',10,1,10,100,'returned',0,'flow-admin',?,?)`)
       .run(inventory('RTN-OUTSIDE').id, chinaToday, chinaToday, chinaToday + ' 00:00:00', chinaToday + ' 00:00:00');
-    db.prepare('DELETE FROM schema_migrations WHERE version IN (13, 34)').run();
-    db.exec('DROP TABLE rental_orders');
+    db.prepare('DELETE FROM schema_migrations WHERE version IN (13, 34, 41)').run();
+    db.exec('DROP TABLE rental_settlement_entries; DROP TABLE rental_order_settlements; DROP TABLE rental_orders');
     database.initDatabase();
     const migratedLegacy = db.prepare('SELECT rentalOrderId FROM rental_records WHERE id = ?').get('legacy-rental');
     assert(migratedLegacy.rentalOrderId, 'legacy rental should receive a compatible one-machine rental order');
@@ -760,6 +900,7 @@ async function main() {
     await testRentalWorkspace(call, { groupedAlertOrder, groupedAlertSns, batchRental, batchItems, originalSn, editedSn, chinaToday });
     await testFixedRentals(call, db, inventory, dueThree, shiftDate(4));
     await testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse });
+    await testPostpaidRentalLifecycle(call, inventory, chinaToday, shiftDate, migratedLegacy.rentalOrderId);
 
     token = auth.createSession('flow-manager');
     await call('rentals', 'GET', undefined, 403, '?resource=workspace&view=machines');

@@ -144,6 +144,7 @@ async function main() {
 
     const resources = await call(routes.resources.GET, '/api/data-management/resources');
     assert(resources.some(item => item.key === 'login_events'));
+    assert(resources.some(item => item.key === 'rental_settlement_entries' && !item.creatable && !item.deletable));
     assert.equal(resources.find(item => item.key === 'purchase_orders')?.deletable, true);
     const createdViewer = await call(routes.resource.POST, '/api/data-management/users', 'POST', {
       id: 'dm-viewer', username: 'dm-viewer', role: 'viewer', status: 'active',
@@ -228,6 +229,24 @@ async function main() {
     assert.equal(exportBody.resources.inventory.length, 1);
     assert(!JSON.stringify(exportBody).includes('password'));
     assert(!JSON.stringify(exportBody).includes('tokenHash'));
+
+    const settlementEntry = (id, kind, reversesEntryId = null) => ({
+      id, rentalOrderId: 'dm-rental-order', kind, amountCents: kind === 'payment' ? 12000 : 0,
+      occurredOn: '2026-10-31', reversesEntryId, operationId: `${id}-operation`, requestData: '{}',
+      actorId: adminId, createdAt: '2026-10-31 15:30:00',
+    });
+    const settlementBundle = { resources: {
+      rental_order_settlements: [{ id: 'dm-rental-order', paymentPlan: 'postpaid', collectionDate: '2026-11-03',
+        createdAt: '2026-10-31 15:30:00', updatedAt: '2026-10-31 15:30:00', updatedBy: adminId }],
+      rental_settlement_entries: [settlementEntry('dm-payment', 'payment'), settlementEntry('dm-payment-void', 'reversal', 'dm-payment')],
+    } };
+    const settlementImport = await call(routes.import.POST, '/api/data-management/import', 'POST', { content: settlementBundle });
+    assert.equal(settlementImport.inserted, 3);
+    const settlementExport = await routes.export.GET(request('/api/data-management/export?resource=all&format=json'));
+    assert.equal(settlementExport.status, 200);
+    const rentalExport = JSON.parse(await settlementExport.text()).resources;
+    assert.equal(rentalExport.rental_order_settlements[0]?.collectionDate, '2026-11-03');
+    assert.deepEqual(rentalExport.rental_settlement_entries.map(row => [row.id, row.reversesEntryId]), [['dm-payment', null], ['dm-payment-void', 'dm-payment']]);
 
     const duplicatePreview = await call(routes.importPreview.POST, '/api/data-management/import/preview', 'POST', {
       resource: 'suppliers', mode: 'insert', content: { id: 'dm-supplier', supplierName: '冲突', status: 'active' },

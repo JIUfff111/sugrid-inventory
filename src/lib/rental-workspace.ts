@@ -1,5 +1,7 @@
 import { createPaginatedResponse, parsePaginationParams } from '@/lib/api-helpers';
 import db from '@/lib/db';
+import { parseRentalOrderKey, readRentalOrderInfo } from '@/lib/rental-order-info';
+import { readRentalSettlementEntries, rentalSettlementCtes, rentalSettlementCtesFor, rentalSettlementColumns, serializeRentalSettlement, type RentalSettlement } from '@/lib/rental-settlement';
 
 type RentalRow = {
   id: string;
@@ -13,6 +15,7 @@ type RentalRow = {
 type DueStatus = 'overdue' | 'today' | 'soon' | 'normal';
 type DueFilter = Exclude<DueStatus, 'normal'> | 'all';
 type StatusFilter = 'all' | 'renting' | 'returned' | 'purchased' | 'closed';
+type SettlementFilter = 'all' | 'receipts' | 'pending' | 'completed';
 
 export type RentalWorkspaceOrder = {
   key: string;
@@ -25,12 +28,21 @@ export type RentalWorkspaceOrder = {
   boughtOutCount: number;
   nearestDueDate: string | null;
   latestReturnDate: string | null;
+  startDate: string | null;
+  agreedDueFrom: string | null;
+  agreedDueTo: string | null;
+  actualEndDate: string | null;
+  orderUpdatedAt: string | null;
   totalPrice: number;
+  settlement: RentalSettlement;
 };
+
+type RentalWorkspaceOrderRow = Omit<RentalWorkspaceOrder, 'settlement'> & Parameters<typeof serializeRentalSettlement>[0];
 
 type WorkspaceParams = {
   view: 'orders' | 'machines';
   status: StatusFilter;
+  settlement: SettlementFilter;
   due: DueFilter;
   search: string;
   page: number;
@@ -41,10 +53,12 @@ export function parseRentalWorkspaceParams(params: URLSearchParams): WorkspacePa
   const view = params.get('view')?.trim() || 'orders';
   const status = params.get('status')?.trim() || 'all';
   const due = params.get('due')?.trim() || 'all';
+  const settlement = params.get('settlement')?.trim() || 'all';
   if (view !== 'orders' && view !== 'machines') return null;
   if (status !== 'all' && status !== 'renting' && status !== 'returned' && status !== 'purchased' && status !== 'closed') return null;
   if (due !== 'all' && due !== 'overdue' && due !== 'today' && due !== 'soon') return null;
-  return { view, status, due, search: params.get('search')?.trim() || '', ...parsePaginationParams(params) };
+  if (settlement !== 'all' && settlement !== 'receipts' && settlement !== 'pending' && settlement !== 'completed') return null;
+  return { view, status, settlement, due, search: params.get('search')?.trim() || '', ...parsePaginationParams(params) };
 }
 
 const inventoryJoin = 'LEFT JOIN inventory i ON i.id = r.inventoryId';
@@ -165,7 +179,8 @@ function rentalOrderGroupsSql(matchingRows: string, status: StatusFilter, extraW
     COUNT(CASE WHEN r.status = 'returned' THEN 1 END) AS returnedCount,
     COUNT(CASE WHEN r.status = 'purchased' THEN 1 END) AS boughtOutCount,
     MIN(CASE WHEN r.status = 'renting' THEN ${rentalEndDay} END) AS nearestDueDate,
-    MAX(date(r.returnDate)) AS latestReturnDate,
+    MAX(CASE WHEN r.status IN ('returned', 'purchased') THEN date(r.returnDate) END) AS latestReturnDate,
+    MAX(ro.updatedAt) AS orderUpdatedAt,
     MAX(r.updatedAt) AS newestUpdate
     FROM rental_records r ${orderJoin} ${search ? inventoryJoin : ''}
     WHERE r.deleted = 0 ${extraWhere}
@@ -174,13 +189,28 @@ function rentalOrderGroupsSql(matchingRows: string, status: StatusFilter, extraW
 }
 
 const orderSummaryColumns = `o.key, o.rentalNo, o.customerName, o.totalCount, o.matchedCount, o.activeCount,
-  o.returnedCount, o.boughtOutCount, o.nearestDueDate, o.latestReturnDate,
-  (SELECT ROUND(SUM(ROUND(COALESCE(r.rentalTotalPrice, 0) + ${renewalTotal}, 2)), 2)
-    FROM rental_records r
-    WHERE r.deleted = 0 AND (r.rentalOrderId = o.orderId OR r.id = o.legacyId)) AS totalPrice`;
+  o.returnedCount, o.boughtOutCount, o.nearestDueDate, o.latestReturnDate, o.orderUpdatedAt,
+  s.agreedCents / 100.0 AS totalPrice, ${rentalSettlementColumns}`;
 
-const orderSort = `activeCount = 0, nearestDueDate IS NULL, nearestDueDate,
-  CASE WHEN activeCount = 0 THEN COALESCE(latestReturnDate, date(newestUpdate)) END DESC, newestUpdate DESC, key`;
+const orderSort = `o.activeCount = 0, o.nearestDueDate IS NULL, o.nearestDueDate,
+  CASE WHEN o.activeCount = 0 THEN COALESCE(o.latestReturnDate, date(o.newestUpdate)) END DESC, o.newestUpdate DESC, o.key`;
+
+function orderSettlementSql(filter: SettlementFilter) {
+  switch (filter) {
+    case 'receipts': return 's.ended = 1 AND s.paymentPlan IS NOT NULL AND s.outstandingCents > 0';
+    case 'pending': return 's.ended = 1 AND s.completed = 0';
+    case 'completed': return 's.completed = 1';
+    default: return '1';
+  }
+}
+
+function serializeWorkspaceOrder(row: RentalWorkspaceOrderRow, today: string, entries?: Parameters<typeof serializeRentalSettlement>[2]): RentalWorkspaceOrder {
+  const { key, rentalNo, customerName, totalCount, matchedCount, activeCount, returnedCount, boughtOutCount,
+    nearestDueDate, latestReturnDate, orderUpdatedAt, totalPrice, startDate, agreedDueFrom, agreedDueTo, actualEndDate } = row;
+  return { key, rentalNo, customerName, totalCount, matchedCount, activeCount, returnedCount, boughtOutCount,
+    nearestDueDate, latestReturnDate, orderUpdatedAt, totalPrice, startDate, agreedDueFrom, agreedDueTo, actualEndDate,
+    settlement: serializeRentalSettlement(row, today, entries) };
+}
 
 function machineStatusSql(status: StatusFilter) {
   if (status === 'all') return '1';
@@ -189,7 +219,7 @@ function machineStatusSql(status: StatusFilter) {
 }
 
 export function getRentalWorkspace(params: WorkspaceParams) {
-  const { view, status, due, search, pageSize } = params;
+  const { view, status, settlement, due, search, pageSize } = params;
   const dates = rentalDueRange();
   const pattern = `%${search.replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')}%`;
   const binding = { ...dates, pattern, status, pageSize };
@@ -201,18 +231,23 @@ export function getRentalWorkspace(params: WorkspaceParams) {
         COUNT(CASE WHEN ${rentalEndDay} > @today AND ${rentalEndDay} <= @soon THEN 1 END) AS soon
       FROM rental_records r
       WHERE r.deleted = 0 AND r.status = 'renting'`).get(dates) as Record<Exclude<DueFilter, 'all'>, number>;
+    const settlementSummary = db.prepare(`WITH ${rentalSettlementCtes} SELECT
+      COUNT(CASE WHEN ${orderSettlementSql('receipts')} THEN 1 END) AS pendingReceipts,
+      COUNT(CASE WHEN ${orderSettlementSql('pending')} THEN 1 END) AS pendingSettlements,
+      COUNT(CASE WHEN s.paymentPlan IS NOT NULL AND s.collectionDate < @today AND s.outstandingCents > 0 THEN 1 END) AS overdueReceipts
+      FROM rental_settlement s`).get(dates) as { pendingReceipts: number; pendingSettlements: number; overdueReceipts: number };
 
     if (view === 'orders') {
       const groups = rentalOrderGroupsSql(matchingRows, status, '', search);
-      const { total } = db.prepare(`SELECT COUNT(*) AS total FROM (${groups})`).get(binding) as { total: number };
+      const matchingOrders = `FROM (${groups}) o JOIN rental_settlement s ON s.key = o.key WHERE ${orderSettlementSql(settlement)}`;
+      const { total } = db.prepare(`WITH ${rentalSettlementCtes} SELECT COUNT(*) AS total ${matchingOrders}`).get(binding) as { total: number };
       const page = Math.min(params.page, Math.max(1, Math.ceil(total / pageSize)));
-      const items = db.prepare(`WITH orderPage AS MATERIALIZED (
-          SELECT * FROM (${groups}) ORDER BY ${orderSort} LIMIT @pageSize OFFSET @offset
-        )
-        SELECT ${orderSummaryColumns} FROM orderPage o ORDER BY ${orderSort}`).all({
+      const rows = db.prepare(`WITH ${rentalSettlementCtes} SELECT ${orderSummaryColumns} ${matchingOrders}
+        ORDER BY ${orderSort} LIMIT @pageSize OFFSET @offset`).all({
         ...binding, offset: (page - 1) * pageSize,
-      }) as RentalWorkspaceOrder[];
-      return { ...createPaginatedResponse(items, total, page, pageSize), summary };
+      }) as RentalWorkspaceOrderRow[];
+      const items = rows.map(row => serializeWorkspaceOrder(row, dates.today));
+      return { ...createPaginatedResponse(items, total, page, pageSize), summary, settlementSummary };
     }
 
     const where = `WHERE r.deleted = 0 AND ${machineStatusSql(status)} AND ${matchingRows}`;
@@ -232,24 +267,27 @@ export function getRentalWorkspace(params: WorkspaceParams) {
       dueStatus: rentalDueStatus(row),
       cumulativeRentalAmount: cumulativeRentalAmount(row, row.renewalTotal),
     }));
-    return { ...createPaginatedResponse(items, total, page, pageSize), summary };
+    return { ...createPaginatedResponse(items, total, page, pageSize), summary, settlementSummary };
   })();
 }
 
 export function getRentalOrderDetail(key: string) {
-  const separator = key.indexOf(':');
-  if (separator < 1) return null;
-  const kind = key.slice(0, separator);
-  const id = key.slice(separator + 1);
-  if (!id || (kind !== 'order' && kind !== 'legacy')) return null;
+  const parsed = parseRentalOrderKey(key);
+  if (!parsed) return null;
+  const { kind, id } = parsed;
   const orderMatch = kind === 'order'
     ? 'r.rentalOrderId = @id'
     : "r.id = @id AND NULLIF(r.rentalOrderId, '') IS NULL";
   const binding = { id, ...rentalDueRange() };
   return db.transaction(() => {
     const groups = rentalOrderGroupsSql('1', 'all', `AND ${orderMatch}`);
-    const order = db.prepare(`SELECT ${orderSummaryColumns} FROM (${groups}) o`).get(binding) as RentalWorkspaceOrder | undefined;
-    if (!order) return null;
+    const row = db.prepare(`WITH ${rentalSettlementCtesFor(kind)} SELECT ${orderSummaryColumns}
+      FROM (${groups}) o JOIN rental_settlement s ON s.key = o.key`).get(binding) as RentalWorkspaceOrderRow | undefined;
+    if (!row) return null;
+    const metadata = readRentalOrderInfo(key);
+    if (!metadata) return null;
+    const entries = metadata.orderId ? readRentalSettlementEntries(metadata.orderId) : [];
+    const order = { ...serializeWorkspaceOrder(row, binding.today, entries), info: metadata.info, infoRevision: metadata.infoRevision };
     const rows = db.prepare(`${workspaceRentalRowsSelect} WHERE r.deleted = 0 AND ${orderMatch}
       ORDER BY r.sn COLLATE NOCASE, r.id`).all(binding) as RentalRow[];
     return { order, items: serializeRentalDetails(rows) };

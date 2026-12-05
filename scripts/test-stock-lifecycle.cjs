@@ -27,6 +27,9 @@ async function main() {
     deps['@/lib/machine-scan'] = load('src/lib/machine-scan.ts');
     deps['@/lib/inventory-status'] = load('src/lib/inventory-status.ts', deps);
     deps['@/lib/rental-duration'] = load('src/lib/rental-duration.ts');
+    deps['@/lib/rental-order-info'] = load('src/lib/rental-order-info.ts', deps);
+    deps['@/lib/rental-settlement'] = load('src/lib/rental-settlement.ts', deps);
+    deps['@/lib/rental-term-corrections'] = load('src/lib/rental-term-corrections.ts', deps);
     deps['@/lib/rental-workspace'] = load('src/lib/rental-workspace.ts', deps);
     const routes = Object.fromEntries(['sales', 'purchase-orders', 'returns', 'sales-returns', 'after-sales'].map((name) => [name, load(`src/app/api/${name}/route.ts`, deps)]));
     for (const name of ['rentals', 'transfers', 'inventory/lookup']) routes[name] = load(`src/app/api/${name}/route.ts`, deps);

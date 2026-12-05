@@ -102,6 +102,19 @@ export const DATA_RESOURCES: Record<string, DataResource> = {
     fields: ['id', 'rentalRecordId', 'rentalOrderId', 'eventType', 'note', 'beforeData', 'afterData', 'actorId', 'createdAt'],
     writable: [], deletable: false, creatable: false, searchFields: ['rentalRecordId', 'rentalOrderId', 'eventType', 'note', 'actorId'], orderBy: 'createdAt DESC', required: ['id', 'rentalRecordId', 'eventType', 'actorId', 'createdAt'],
   },
+  rental_order_settlements: {
+    key: 'rental_order_settlements', label: '租赁收款约定', table: 'rental_order_settlements',
+    fields: ['id', 'paymentPlan', 'collectionDate', 'createdAt', 'updatedBy', 'updatedAt'],
+    writable: [], deletable: false, creatable: false, searchFields: ['id', 'paymentPlan', 'collectionDate'], orderBy: 'createdAt ASC, id ASC',
+    required: ['id', 'paymentPlan', 'createdAt', 'updatedBy', 'updatedAt'],
+  },
+  rental_settlement_entries: {
+    key: 'rental_settlement_entries', label: '租赁结算流水', table: 'rental_settlement_entries',
+    fields: ['id', 'rentalOrderId', 'kind', 'amountCents', 'occurredOn', 'note', 'depositRefundedCents', 'depositRetainedCents', 'depositAppliedCents', 'reversesEntryId', 'operationId', 'requestData', 'details', 'actorId', 'createdAt'],
+    writable: [], deletable: false, creatable: false, searchFields: ['id', 'rentalOrderId', 'kind', 'occurredOn', 'note'],
+    orderBy: 'CASE WHEN reversesEntryId IS NULL THEN 0 ELSE 1 END, createdAt ASC, id ASC',
+    required: ['id', 'rentalOrderId', 'kind', 'amountCents', 'occurredOn', 'operationId', 'requestData', 'actorId', 'createdAt'],
+  },
   after_sale_records: {
     key: 'after_sale_records', label: '售后记录', table: 'after_sale_records',
     fields: ['id', 'afterSaleNo', 'inventoryId', 'sn', 'salesRecordId', 'saleOrderNo', 'customerName', 'customerPhone', 'issueType', 'issueDescription', 'resolutionType', 'replacementInventoryId', 'reservedReplacementId', 'reservedReplacementSn', 'shippedReplacementTrackingNo', 'status', 'refundAmount', 'resolutionNote', 'resolvedAt', 'deleted', 'createdBy', 'createdAt', 'updatedAt', 'receivedAt', 'receivedBy', 'receivedCondition', 'receivedNote', 'returnTrackingNo', 'processingAt', 'processingBy', 'processingNote'],
@@ -244,6 +257,8 @@ const IMPORT_USER_REFERENCE_FIELDS: Record<string, string[]> = {
   rental_renewals: ['actorId'],
   rental_orders: ['createdBy'],
   rental_events: ['actorId'],
+  rental_order_settlements: ['updatedBy'],
+  rental_settlement_entries: ['actorId'],
   after_sale_records: ['createdBy', 'receivedBy'],
   after_sale_stock: ['receivedBy'],
   return_orders: ['createdBy'],
@@ -419,6 +434,8 @@ const IMPORT_FOREIGN_KEYS: Record<string, Record<string, { table: string; column
   rental_orders: { createdBy: { table: 'users' } },
   rental_events: { rentalRecordId: { table: 'rental_records' }, rentalOrderId: { table: 'rental_orders' }, actorId: { table: 'users' } },
   rental_renewals: { rentalRecordId: { table: 'rental_records' }, rentalOrderId: { table: 'rental_orders' }, actorId: { table: 'users' } },
+  rental_order_settlements: { id: { table: 'rental_orders' }, updatedBy: { table: 'users' } },
+  rental_settlement_entries: { rentalOrderId: { table: 'rental_orders' }, reversesEntryId: { table: 'rental_settlement_entries' }, actorId: { table: 'users' } },
   after_sale_records: {
     inventoryId: { table: 'inventory' }, salesRecordId: { table: 'sales_records' },
     replacementInventoryId: { table: 'inventory' }, reservedReplacementId: { table: 'inventory' }, createdBy: { table: 'users' },
@@ -813,6 +830,8 @@ export function deletionReferences(resource: DataResource, id: string) {
     rental_orders: [
       { table: 'rental_renewals', field: 'rentalOrderId', label: '续租条款' },
       { table: 'rental_events', field: 'rentalOrderId', label: '租赁操作历史' },
+      { table: 'rental_order_settlements', field: 'id', label: '租赁收款约定' },
+      { table: 'rental_settlement_entries', field: 'rentalOrderId', label: '租赁结算流水' },
     ],
     after_sale_records: [
       { table: 'after_sale_stock', field: 'afterSaleId', label: '售后暂存记录' },

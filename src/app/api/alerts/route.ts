@@ -4,6 +4,7 @@ import { errorResponse, ErrorCode, successResponse } from '@/lib/api-helpers';
 import { AuthError, requireRole } from '@/lib/auth';
 import { formatProductName } from '@/lib/product-name';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
+import { getRentalCollectionReminders } from '@/lib/rental-settlement';
 
 export async function GET() {
   try {
@@ -64,6 +65,16 @@ export async function GET() {
         href: '/rental',
       });
     });
+    for (const order of getRentalCollectionReminders()) {
+      const balance = (order.outstandingCents / 100).toLocaleString('zh-CN', { style: 'currency', currency: 'CNY' });
+      items.push({
+        id: `rental-collection:${order.key}`,
+        kind: 'rental', level: order.overdue ? 'danger' : 'warning',
+        title: `租赁单 ${order.rentalNo} · ${order.overdue ? '收款逾期' : '租赁结束待收款'}`,
+        detail: [order.customerName, `待收租金 ${balance}`, order.collectionDate && `约定收款 ${order.collectionDate}`].filter(Boolean).join(' · '),
+        href: `/rental?orderKey=${encodeURIComponent(order.key)}`,
+      });
+    }
     }
     return NextResponse.json(successResponse({ items }));
   } catch (error) { if (error instanceof AuthError) return NextResponse.json(errorResponse(error.code, error.message), { status: error.status }); return NextResponse.json(errorResponse(ErrorCode.DATABASE_ERROR, error instanceof Error ? error.message : '获取提醒失败'), { status: 500 }); }

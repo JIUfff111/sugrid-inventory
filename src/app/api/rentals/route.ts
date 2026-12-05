@@ -20,6 +20,9 @@ import {
   serializeRentalDetails,
 } from '@/lib/rental-workspace';
 import { addRentalDays, calculateRentalDuration, isValidRentalDate, normalizeRentalPricingMode } from '@/lib/rental-duration';
+import { editRentalOrderInfo, RentalOrderChangeError } from '@/lib/rental-order-info';
+import { assertRentalDueAmountValid, correctRentalPeriods } from '@/lib/rental-term-corrections';
+import { applyRentalSettlementAction, assertRentalTermsCanChange, initializeRentalSettlement, parseRentalPaymentTerms, RentalSettlementError } from '@/lib/rental-settlement';
 
 type InventoryRow = {
   id: string;
@@ -206,6 +209,7 @@ function parseFixedRentalAmount(value: unknown) {
 type RenewalInput = {
   id: string;
   newEndDate: string;
+  expectedPreviousEndDate?: unknown;
   billingUnit?: unknown;
   priceMode?: unknown;
   unitPrice?: unknown;
@@ -238,6 +242,9 @@ function performRenewals(userId: string, inputs: RenewalInput[]) {
       if (!rental) throw new Error(`租赁机器 ${id} 不存在`);
       if (rental.status !== 'renting') throw new Error(`SN [${rental.sn}] 已结束租赁，不能续租`);
       if (rental.inventoryStatus !== 'renting' || rental.rentalRecordId !== id) throw new Error(`SN [${rental.sn}] 的库存租赁关联已变化，请刷新后重试`);
+      if (input.expectedPreviousEndDate !== undefined && input.expectedPreviousEndDate !== rental.rentalEndDate) {
+        throw new RentalOrderChangeError(`SN [${rental.sn}] 的当前到期日已变化，请刷新后重试`, 409);
+      }
       const periodStartDate = addRentalDays(rental.rentalEndDate, 1);
       if (!periodStartDate || !isValidRentalDate(newEndDate) || newEndDate < periodStartDate) {
         throw new Error(`SN [${rental.sn}] 的新到期日必须晚于有效的当前到期日`);
@@ -430,6 +437,7 @@ export async function POST(request: NextRequest) {
         } | undefined
       : undefined;
     if (appendToOrderId && !appendOrder) return jsonError(ErrorCode.NOT_FOUND, '租赁单不存在，无法追加机器', 404);
+    const paymentTerms = appendOrder ? null : parseRentalPaymentTerms(body, 'prepaid');
     const rentalType = normalizeRentalPricingMode(appendOrder ? appendOrder.rentalType : body.rentalType);
     if (!rentalType && (appendOrder || body.rentalType)) return jsonError(ErrorCode.VALIDATION_ERROR, '租赁计费方式无效');
     const billingMode = rentalType ?? 'day';
@@ -505,9 +513,12 @@ export async function POST(request: NextRequest) {
       let orderRemark = String(body.remark || '').trim() || null;
       let nextLineNumber = 1;
       if (appendOrder) {
-        const currentOrder = db.prepare(`SELECT id, rentalNo, rentalStartDate, rentalEndDate, rentalType
-          FROM rental_orders WHERE id = ?`).get(orderId) as { id: string; rentalNo: string; rentalStartDate: string; rentalEndDate: string; rentalType: string } | undefined;
+        const currentOrder = db.prepare(`SELECT id, rentalNo, customerName, customerPhone, customerAddress, handlerUserId, handlerName, salespersonName,
+          sourceType, platformName, platformOrderNo, rentalStartDate, rentalEndDate, rentalType, remark
+          FROM rental_orders WHERE id = ?`).get(orderId) as typeof appendOrder | undefined;
         if (!currentOrder || currentOrder.rentalNo !== appendOrder.rentalNo || normalizeRentalPricingMode(currentOrder.rentalType) !== billingMode) throw new Error('租赁单信息已变化，请刷新后重试');
+        if ((['customerName', 'customerPhone', 'customerAddress', 'handlerUserId', 'handlerName', 'salespersonName', 'sourceType', 'platformName', 'platformOrderNo', 'remark'] as const)
+          .some(field => currentOrder[field] !== appendOrder[field])) throw new RentalOrderChangeError('租赁单客户信息已变化，请刷新后重试', 409);
         const activeItems = db.prepare(`SELECT DISTINCT r.rentalType FROM rental_records r
           JOIN inventory i ON i.id = r.inventoryId
           WHERE r.rentalOrderId = ? AND r.status = 'renting' AND r.deleted = 0 AND i.deleted = 0
@@ -531,6 +542,7 @@ export async function POST(request: NextRequest) {
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(orderId,no,customerName,customerPhone,customerAddress,
           handlerUserId,handlerName,salespersonName,sourceType,sourceType === 'online' ? platformName : null,sourceType === 'online' ? platformOrderNo : null,
           rentalStartDate,rentalEndDate,billingMode,orderRemark,user.id,now,now);
+        if (paymentTerms) initializeRentalSettlement(orderId, paymentTerms, user.id, now);
       }
       const update = db.prepare("UPDATE inventory SET status = 'renting', rentalRecordId = ?, updatedAt = ? WHERE id = ? AND status IN ('in_stock','custom') AND deleted = 0");
       const insertRental = db.prepare(`INSERT INTO rental_records (
@@ -567,6 +579,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(successResponse({ id: appendOrder ? orderId : createdItems.length === 1 ? createdItems[0].id : orderId, rentalOrderId: orderId, rentalNo: no, appended: Boolean(appendOrder), count: lineInputs.length, duration, totalPrice: billingMode === 'fixed' ? roundMoney(orderTotal) : orderTotal, items: createdItems }), { status: 201 });
   } catch (error) {
     const response = authError(error); if (response) return response;
+    if (error instanceof RentalSettlementError || error instanceof RentalOrderChangeError) return jsonError(error.status === 404 ? ErrorCode.NOT_FOUND : ErrorCode.VALIDATION_ERROR, error.message, error.status);
     const message = messageOf(error,'创建租赁记录失败');
     const conflict = /不可参与在库业务|不可参与该项业务|状态已发生变化|租赁条款已被其他操作修改|租赁订单日期已变化|租赁单已结束|租赁单信息已变化|订单计费方式已变化|租赁单日期已变化/.test(message);
     return NextResponse.json(errorResponse(conflict ? ErrorCode.VALIDATION_ERROR : ErrorCode.DATABASE_ERROR, message), { status: conflict ? 400 : 500 });
@@ -579,6 +592,12 @@ export async function PATCH(request: NextRequest) {
     const body = await request.json() as Record<string, unknown>;
     const action = String(body.action || '').trim();
     const now = formatDateTime();
+    if (action === 'edit_order_info') return NextResponse.json(successResponse(editRentalOrderInfo(body, user.id, now)));
+    if (action === 'correct_periods') return NextResponse.json(successResponse(correctRentalPeriods(body, user.id, now)));
+    if (action === 'settlement_terms' || action === 'settlement_payment' || action === 'settlement_refund' || action === 'settlement_adjustment'
+      || action === 'settlement_deposit' || action === 'settlement_reverse') {
+      return NextResponse.json(successResponse(applyRentalSettlementAction(action, body, user.id, now)));
+    }
     if (action === 'renew' || action === 'renew_batch') {
       const rawItems = action === 'renew'
         ? [{ ...body, id: String(body.id || body.rentalId || '') }]
@@ -588,6 +607,7 @@ export async function PATCH(request: NextRequest) {
         return {
           id: String(item.id || item.rentalId || ''),
           newEndDate: String(item.newEndDate || ''),
+          expectedPreviousEndDate: item.expectedPreviousEndDate,
           billingUnit: item.billingUnit,
           priceMode: item.priceMode,
           unitPrice: item.unitPrice,
@@ -715,6 +735,7 @@ export async function PATCH(request: NextRequest) {
       }
       const priceCount = updates.filter(item => item.priceChanged).length;
       db.transaction(() => {
+        assertRentalTermsCanChange(rentalOrderId, updates.some(({ item, totalPrice, priceChanged }) => priceChanged || item.rentalTotalPrice !== totalPrice));
         if (rentalOrderId) {
           const { count } = db.prepare('SELECT COUNT(*) AS count FROM rental_records WHERE rentalOrderId = ? AND deleted = 0').get(rentalOrderId) as { count: number };
           if (count !== orderItems.length) throw new Error('租赁条款已被其他操作修改，请刷新后重试');
@@ -742,6 +763,7 @@ export async function PATCH(request: NextRequest) {
           WHERE id = ? AND rentalStartDate = ? AND rentalEndDate = ?`).run(
           rentalStartDate, rentalEndDate, now, rentalOrderId, orderItems[0].rentalStartDate, orderItems[0].rentalEndDate,
         ).changes !== 1) throw new Error('租赁订单日期已变化，请刷新后重试');
+        assertRentalDueAmountValid(rentalOrderId);
       }).immediate();
       return NextResponse.json(successResponse({ rentalOrderId, rentalStartDate, rentalEndDate, rentalDuration: duration, count: orderItems.length, priceCount }));
     }
@@ -880,6 +902,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json(successResponse({ id, sn: rental.sn, status: 'returned', returnDate: options.returnDate, warehouseId: options.returnWarehouseId }));
   } catch (error) {
     const response = authError(error); if (response) return response;
+    if (error instanceof RentalSettlementError || error instanceof RentalOrderChangeError) return jsonError(error.status === 404 ? ErrorCode.NOT_FOUND : ErrorCode.VALIDATION_ERROR, error.message, error.status);
     const message = messageOf(error, '处理租赁操作失败');
     const validation = /已经结束|已结束|不能续租|已变化|已发生变化|已被其他操作修改|不能继续办理|无效|必须|不能为空|不能超过|不存在|请选择|请填写|早于|晚于/.test(message);
     return NextResponse.json(errorResponse(validation ? ErrorCode.VALIDATION_ERROR : ErrorCode.DATABASE_ERROR, message), { status: validation ? 400 : 500 });

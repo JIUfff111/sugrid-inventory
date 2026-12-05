@@ -12,24 +12,28 @@ import { formatDisplayDateTime } from '@/lib/display-date-time';
 import { formatProductName } from '@/lib/product-name';
 import { formatCPUDisplay } from '@/lib/sku-display';
 import { addRentalDays, addRentalMonths, calculateRentalDuration } from '@/lib/rental-duration';
+import { RentalCollectionFields, RentalDates, RentalInfoChange, RentalInfoForm, RentalPeriodCorrectionForm, RentalSettlementPanel, RentalSettlementStatus, RentalTermChange, type PaymentPlan, type RentalOrderDates, type RentalOrderInfo, type RentalSettlement } from './RentalOrderManagement';
 
 type InventoryItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; storage: string; purchasePrice: number; supplierName: string };
 type Warehouse = { id: string; name: string; status: string };
-type RentalEvent = { id?: string; eventType?: string; note?: string | null; actorName?: string | null; actorId?: string | null; createdAt?: string; afterData?: string | null };
+type RentalEvent = { id?: string; eventType?: string; note?: string | null; actorName?: string | null; actorId?: string | null; createdAt?: string; beforeData?: string | null; afterData?: string | null; machineSn?: string };
 type Billing = 'day' | 'month' | 'fixed';
 type RentalRenewal = { id: string; batchId: string; periodStartDate: string; previousEndDate: string; newEndDate: string; billingUnit: Billing; duration: number; priceMode: string; unitPrice: number; totalAmount: number; depositBefore: number; depositDelta: number; depositAfter: number; depositChangeReason: string | null; note: string | null; actorName: string; createdAt: string };
 type Rental = { id: string; rentalOrderId: string | null; orderKey?: string; rentalNo: string; displayRentalNo?: string; orderMachineCount?: number; inventoryId: string; sn: string; currentInventorySn: string | null; brand: string; model: string; year: number | null; warehouseId: string | null; config: string; customerName: string; customerPhone: string; customerAddress: string; handlerUserId: string | null; handlerName: string | null; salespersonName: string | null; sourceType: string | null; platformName: string | null; platformOrderNo: string | null; rentalStartDate: string; rentalEndDate: string; rentalType: string; rentalUnitPrice: number; rentalDuration: number; rentalTotalPrice: number; renewalTotal?: number; cumulativeRentalAmount?: number; daysUntilDue?: number | null; renewals?: RentalRenewal[]; deposit: number; status: string; returnDate: string | null; returnType: string | null; remark: string | null; salesRecordId?: string | null; saleTransactionType?: string | null; buyoutBuyerName?: string | null; buyoutSource?: string | null; depositRefundAmount?: number; depositAppliedAmount?: number; depositRetainedAmount?: number; settlementAdjustment?: number; settlementNote?: string | null; events?: RentalEvent[] };
 type RentalTerms = { rentalUnitPrice: string; rentalTotalPrice: string; deposit: string };
 type RentalAppendTarget = { orderId: string; orderKey: string; rentalNo: string; customerName: string; rentalType: Billing };
-type OrderSummary = { key: string; rentalNo: string; customerName: string; totalCount: number; matchedCount: number; activeCount: number; returnedCount: number; boughtOutCount: number; nearestDueDate: string | null; latestReturnDate: string | null; totalPrice: number };
+type OrderSummary = RentalOrderDates & { key: string; rentalNo: string; customerName: string; totalCount: number; matchedCount: number; activeCount: number; returnedCount: number; boughtOutCount: number; latestReturnDate: string | null; totalPrice: number; settlement?: RentalSettlement; info?: RentalOrderInfo; infoRevision?: string };
 type OrderDetail = { order: OrderSummary; items: Rental[] };
 type OrderReturn = { orderId: string; items: Rental[] };
 type ListView = 'orders' | 'machines';
 type DueFilter = 'all' | 'overdue' | 'today' | 'soon';
+type SettlementFilter = 'all' | 'pending' | 'receipts' | 'completed';
 type Summary = Record<Exclude<DueFilter, 'all'>, number>;
+type SettlementSummary = { pendingReceipts: number; pendingSettlements: number; overdueReceipts: number };
 type HandlerUser = { id: string; username: string; realName: string | null; status: string };
 type ToastMessage = { text: string; tone: 'success' | 'error' };
-type RentalAction = 'renew' | 'buyout' | 'exception' | 'cancel_buyout' | 'edit_terms' | null;
+type RentalAction = 'renew' | 'buyout' | 'exception' | 'cancel_buyout' | null;
+type OrderPanel = 'info' | 'terms' | 'settlement' | null;
 type RenewalPriceMode = 'original_unit' | 'custom_unit' | 'custom_total';
 type RenewalMode = 'duration' | 'date';
 
@@ -50,6 +54,13 @@ function validMoney(value: string, allowZero = false) { return /^\d+(?:\.\d{1,2}
 function sumMoney(values: number[]) { return values.reduce((sum, value) => sum + Math.round(value * 100), 0) / 100; }
 const BLANK_TERMS: RentalTerms = { rentalUnitPrice: '', rentalTotalPrice: '', deposit: '' };
 const EMPTY_SUMMARY: Summary = { overdue: 0, today: 0, soon: 0 };
+const EMPTY_SETTLEMENT_SUMMARY: SettlementSummary = { pendingReceipts: 0, pendingSettlements: 0, overdueReceipts: 0 };
+const SETTLEMENT_OPTIONS = [
+  { value: 'all', label: '全部结算状态' },
+  { value: 'receipts', label: '租赁结束 · 待收款' },
+  { value: 'pending', label: '租赁结束 · 待结算' },
+  { value: 'completed', label: '订单完结' },
+];
 const PAGE_SIZE_OPTIONS = [10, 20, 50].map(size => ({ value: String(size), label: String(size) }));
 const RENEWAL_UNIT_OPTIONS = [{ value: 'day', label: '天' }, { value: 'month', label: '月' }];
 const RETURN_OPTIONS = ['正常归还', '维修归还', '其他'].map(value => ({ value, label: value }));
@@ -70,21 +81,26 @@ async function rentalResource<T>(params: Record<string, string>, signal?: AbortS
 }
 
 export default function RentalPage() {
-  const { active, user } = useWorkspace();
+  const { active, user, searchParams } = useWorkspace();
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [rentals, setRentals] = useState<Rental[]>([]);
   const [orders, setOrders] = useState<OrderSummary[]>([]);
   const [summary, setSummary] = useState<Summary>(EMPTY_SUMMARY);
+  const [settlementSummary, setSettlementSummary] = useState<SettlementSummary>(EMPTY_SETTLEMENT_SUMMARY);
   const [view, setView] = useState<ListView>('orders');
   const [search, setSearch] = useState('');
   const [machineSearch, setMachineSearch] = useState('');
   const [status, setStatus] = useState('all');
   const [due, setDue] = useState<DueFilter>('all');
+  const [settlementFilter, setSettlementFilter] = useState<SettlementFilter>('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [listMeta, setListMeta] = useState({ total: 0, page: 1, totalPages: 1 });
   const [listError, setListError] = useState('');
   const [openedOrder, setOpenedOrder] = useState<OrderDetail | null>(null);
+  const [orderPanel, setOrderPanel] = useState<OrderPanel>(null);
+  const [correctionMachineId, setCorrectionMachineId] = useState<string>();
+  const [savingOrder, setSavingOrder] = useState(false);
   const [detailPending, setDetailPending] = useState(false);
   const [backToOrder, setBackToOrder] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -108,6 +124,8 @@ export default function RentalPage() {
   const [createStep, setCreateStep] = useState(1);
   const [deposit, setDeposit] = useState('');
   const [remark, setRemark] = useState('');
+  const [paymentPlan, setPaymentPlan] = useState<PaymentPlan | ''>('prepaid');
+  const [collectionDate, setCollectionDate] = useState('');
   const [returnDate, setReturnDate] = useState('');
   const [returnType, setReturnType] = useState('正常归还');
   const [returnWarehouseId, setReturnWarehouseId] = useState('');
@@ -139,11 +157,6 @@ export default function RentalPage() {
   const [buyoutSettlementNote, setBuyoutSettlementNote] = useState('');
   const [buyoutCancelReason, setBuyoutCancelReason] = useState('');
   const [exceptionNote, setExceptionNote] = useState('');
-  const [editRentalStartDate, setEditRentalStartDate] = useState('');
-  const [editRentalEndDate, setEditRentalEndDate] = useState('');
-  const [editRentalPrices, setEditRentalPrices] = useState<Record<string, string>>({});
-  const [editRentalReason, setEditRentalReason] = useState('');
-  const [editScope, setEditScope] = useState<'dates' | 'prices'>('dates');
   const [createOpen, setCreateOpen] = useState(false);
   const [appendTarget, setAppendTarget] = useState<RentalAppendTarget | null>(null);
   const [selectedRental, setSelectedRental] = useState<Rental | null>(null);
@@ -167,30 +180,32 @@ export default function RentalPage() {
 
   const loadController = useRef<AbortController | null>(null);
   const detailController = useRef<AbortController | null>(null);
+  const lastLinkedOrder = useRef<string | null>(null);
   const selectedIdsRef = useRef<string[]>([]);
   const formHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
   useEffect(() => {
-    if (!rentalAction && !returnOpen && !orderReturn && !createOpen) return;
+    if (!rentalAction && !returnOpen && !orderReturn && !createOpen && !orderPanel) return;
     const frame = requestAnimationFrame(() => formHeading.current?.focus());
     return () => cancelAnimationFrame(frame);
-  }, [rentalAction, returnOpen, orderReturn, createOpen, createStep]);
+  }, [rentalAction, returnOpen, orderReturn, createOpen, createStep, orderPanel]);
   const loadData = useCallback(async () => {
     loadController.current?.abort();
     const controller = new AbortController();
     loadController.current = controller;
     setLoading(true); setListError('');
         try {
-      const payload = await rentalResource<{ items: (Rental | OrderSummary)[]; total: number; page: number; totalPages: number; summary: Summary }>({ resource: 'workspace', view, status, due, search, page: String(page), pageSize: String(pageSize) }, controller.signal);
+      const payload = await rentalResource<{ items: (Rental | OrderSummary)[]; total: number; page: number; totalPages: number; summary: Summary; settlementSummary?: SettlementSummary }>({ resource: 'workspace', view, status, due, search, page: String(page), pageSize: String(pageSize), ...(view === 'orders' ? { settlement: settlementFilter } : {}) }, controller.signal);
       if (controller.signal.aborted) return;
       if (view === 'orders') setOrders(payload.items as OrderSummary[]);
       else setRentals(payload.items as Rental[]);
       setSummary(payload.summary);
+      setSettlementSummary(payload.settlementSummary || EMPTY_SETTLEMENT_SUMMARY);
       setListMeta({ total: payload.total, page: payload.page, totalPages: Math.max(1, payload.totalPages) });
     } catch (error) {
       if (!controller.signal.aborted) setListError(error instanceof Error ? error.message : '加载租赁记录失败');
     } finally { if (!controller.signal.aborted) setLoading(false); }
-  }, [view, status, due, search, page, pageSize]);
+  }, [view, status, due, search, page, pageSize, settlementFilter]);
 
   useEffect(() => {
     if (!active) return;
@@ -219,7 +234,7 @@ export default function RentalPage() {
   }, [active, createOpen, createStep, machineSearch]);
 
   useEffect(() => {
-    if (!active || !createOpen || appendTarget) return;
+    if (!active || ((!createOpen || appendTarget) && orderPanel !== 'info')) return;
     const controller = new AbortController();
     fetch('/api/users?status=active', { cache: 'no-store', signal: controller.signal })
       .then(response => response.json().then(payload => {
@@ -229,7 +244,7 @@ export default function RentalPage() {
       }))
       .catch(error => { if (!controller.signal.aborted) setHandlerLoadError(error instanceof Error ? error.message : '加载经手人账号失败'); });
     return () => controller.abort();
-  }, [active, createOpen, appendTarget]);
+  }, [active, createOpen, appendTarget, orderPanel]);
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
@@ -250,20 +265,18 @@ export default function RentalPage() {
   }, [toast]);
 
   const selectedMachines = useMemo(() => inventory.filter(item => selectedIds.includes(item.id)), [inventory, selectedIds]);
-  const selectedRentalOrder = openedOrder;
-  const selectedOrderHasMixedTerms = Boolean(selectedRentalOrder?.items.length && selectedRentalOrder.items.some(item =>
-    item.rentalStartDate !== selectedRentalOrder.items[0].rentalStartDate ||
-    item.rentalEndDate !== selectedRentalOrder.items[0].rentalEndDate ||
-    billingOf(item.rentalType) !== billingOf(selectedRentalOrder.items[0].rentalType)));
-  const selectedOrderCanEditTerms = Boolean(selectedRentalOrder?.items.length && !selectedOrderHasMixedTerms && selectedRentalOrder.items.every(item => item.status === 'renting' && !(item.renewals?.length)));
   const orderActiveItems = openedOrder?.items.filter(item => item.status === 'renting') ?? [];
   const returnOrderId = orderActiveItems[0]?.rentalOrderId;
   const canAppend = Boolean(orderActiveItems[0]?.rentalOrderId && new Set(orderActiveItems.map(item => billingOf(item.rentalType))).size === 1);
+  const orderChanges = openedOrder?.items.flatMap(item => (item.events || [])
+    .filter(event => event.eventType === 'terms_corrected' || event.eventType === 'order_info_changed')
+    .map(event => ({ ...event, ...(event.eventType === 'terms_corrected' ? { machineSn: item.sn } : {}) })))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')) || [];
   const orderRenewalTargets = orderActiveItems.filter(item => selectedRenewalIds.has(item.id));
   const renewingFixed = renewalTargets.some(item => billingOf(item.rentalType) === 'fixed');
   const returnedTo = selectedRental && rentalReturnWarehouse(selectedRental);
   const validity = useMachineEligibility(selectedMachines.map(({ id, sn }) => ({ id, sn })), 'rental');
-  useWorkspaceDirty(Boolean((createOpen && (selectedIds.length || customerName || customerPhone || customerAddress || salespersonName || sourceType || platformName || platformOrderNo || remark || rentalType !== 'day')) || returnOpen || orderReturn || rentalAction));
+  useWorkspaceDirty(Boolean((createOpen && (selectedIds.length || customerName || customerPhone || customerAddress || salespersonName || sourceType || platformName || platformOrderNo || remark || paymentPlan === 'postpaid' || collectionDate || rentalType !== 'day')) || returnOpen || orderReturn || rentalAction || orderPanel === 'info' || orderPanel === 'terms' || savingOrder));
   const duration = calculateRentalDuration(startDate, endDate, rentalType === 'month' ? 'month' : 'day');
   const currentRentField = rentalType === 'fixed' ? 'rentalTotalPrice' : 'rentalUnitPrice';
   const totalPrice = sumMoney(selectedIds.map(id => (Number(rentalTerms[id]?.[currentRentField]) || 0) * (rentalType === 'fixed' ? 1 : duration)));
@@ -275,7 +288,6 @@ export default function RentalPage() {
       : addRentalDays(rental.rentalEndDate, Math.max(1, Number(renewalDuration) || 1)) || ''
     : newEndDate;
   const renewalDurationFor = (rental: Rental) => calculateRentalDuration(rental.rentalEndDate, renewalEndFor(rental), renewalBillingUnit);
-  const editRentalDuration = calculateRentalDuration(editRentalStartDate, editRentalEndDate, billingOf(selectedRental?.rentalType) === 'month' ? 'month' : 'day');
   const renewalAmountFor = (rental: Rental) => {
     const units = renewalDurationFor(rental);
     if (renewalPriceMode === 'custom_total') return Number(renewalTotalPrices[rental.id] || 0);
@@ -304,6 +316,7 @@ export default function RentalPage() {
     setAppendTarget(null); setSelectedIds([]); setRentalTerms({}); setCustomerName(''); setCustomerPhone(''); setCustomerAddress('');
     setHandlerUserId(''); setHandlerName(''); setSalespersonName(''); setSourceType(''); setPlatformName(''); setPlatformOrderNo('');
     setStartDate(dateInput()); setEndDate(dateInput(1)); setRentalType('day'); setUnitPrice(''); setFixedPrice(''); setDeposit(''); setRemark(''); setMachineSearch(''); setCreateStep(1); setInventoryError('');
+    setPaymentPlan('prepaid'); setCollectionDate('');
   };
 
   const addMachine = (item: InventoryItem) => {
@@ -361,13 +374,16 @@ export default function RentalPage() {
       if (!appendTarget && sourceType === 'online' && (!platformName.trim() || !platformOrderNo.trim())) return '线上租赁请填写平台和平台订单号';
       if (!duration) return rentalType === 'month' ? '租期至少需要包含一个完整计费月' : '到期日必须晚于起租日';
     }
-    if (step === 3 && selectedIds.some(id => !validMoney(rentalTerms[id]?.[currentRentField] || '') || !validMoney(rentalTerms[id]?.deposit || '0', true))) return '请填写每台机器有效的租金和押金，金额最多两位小数';
+    if (step === 3) {
+      if (!appendTarget && paymentPlan === 'postpaid' && !collectionDate) return '后结订单请填写约定收款日';
+      if (selectedIds.some(id => !validMoney(rentalTerms[id]?.[currentRentField] || '') || !validMoney(rentalTerms[id]?.deposit || '0', true))) return '请填写每台机器有效的租金和押金，金额最多两位小数';
+    }
     return '';
   };
 
   const closeCreate = () => {
     if (submitting) return;
-    if ((selectedIds.length || customerName && !appendTarget || unitPrice || fixedPrice || salespersonName && !appendTarget || handlerUserId && !appendTarget || sourceType && !appendTarget || rentalType !== 'day' && !appendTarget || remark && !appendTarget) &&
+    if ((selectedIds.length || customerName && !appendTarget || unitPrice || fixedPrice || salespersonName && !appendTarget || handlerUserId && !appendTarget || sourceType && !appendTarget || rentalType !== 'day' && !appendTarget || remark && !appendTarget || paymentPlan === 'postpaid' || collectionDate) &&
         !window.confirm('关闭后将丢弃这次尚未保存的录入，确定关闭吗？')) return;
     setCreateOpen(false); resetCreateForm();
   };
@@ -382,7 +398,7 @@ export default function RentalPage() {
     setSubmitting(true);
     const appendAtSubmit = appendTarget;
     try {
-      const response = await fetch('/api/rentals', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: selectedIds.map(inventoryId => ({ inventoryId, [currentRentField]: Number(rentalTerms[inventoryId]?.[currentRentField]), deposit: Number(rentalTerms[inventoryId]?.deposit || 0) })), ...(appendAtSubmit ? { rentalOrderId: appendAtSubmit.orderId } : { customerName, customerPhone, customerAddress, handlerUserId, salespersonName, sourceType, platformName, platformOrderNo }), rentalStartDate: startDate, rentalEndDate: endDate, rentalType, remark }) });
+      const response = await fetch('/api/rentals', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: selectedIds.map(inventoryId => ({ inventoryId, [currentRentField]: Number(rentalTerms[inventoryId]?.[currentRentField]), deposit: Number(rentalTerms[inventoryId]?.deposit || 0) })), ...(appendAtSubmit ? { rentalOrderId: appendAtSubmit.orderId } : { customerName, customerPhone, customerAddress, handlerUserId, salespersonName, sourceType, platformName, platformOrderNo, ...(paymentPlan ? { paymentPlan, collectionDate: collectionDate || null } : {}) }), rentalStartDate: startDate, rentalEndDate: endDate, rentalType, remark }) });
       const payload = await response.json();
       if (!response.ok || !payload.success) throw new Error(payload.error?.message || '创建租赁记录失败');
       setCreateOpen(false); resetCreateForm(); notify(appendAtSubmit ? `已向租赁单 ${appendAtSubmit.rentalNo} 追加 ${payload.data.count} 台机器` : '租赁单 ' + payload.data.rentalNo + ' 已创建，共 ' + payload.data.count + ' 台');
@@ -497,16 +513,6 @@ export default function RentalPage() {
   const openRentalAction = (action: Exclude<RentalAction, null>) => {
     if (!selectedRental) return;
     if (action === 'renew') { beginRenewal([selectedRental]); return; }
-    if (action === 'edit_terms') {
-      if (!selectedRentalOrder || !selectedOrderCanEditTerms) {
-        notify('订单已有续租记录或已结束，不能覆盖原租赁条款', 'error');
-        return;
-      }
-      setEditRentalStartDate(selectedRentalOrder.items[0].rentalStartDate);
-      setEditRentalEndDate(selectedRentalOrder.items[0].rentalEndDate);
-      setEditRentalPrices(Object.fromEntries(selectedRentalOrder.items.map(item => [item.id, String(billingOf(item.rentalType) === 'fixed' ? item.rentalTotalPrice : item.rentalUnitPrice)])));
-      setEditScope('dates'); setEditRentalReason(''); setRentalAction(action); return;
-    }
     if (action === 'buyout') {
       if (selectedRental.status !== 'renting') return;
       setRentalAction(action); setBuyoutDate(dateInput()); setBuyoutPrice(''); setBuyoutBuyerName(selectedRental.customerName);
@@ -534,7 +540,7 @@ export default function RentalPage() {
         const unitText = renewalUnitPrices[rental.id] ?? '';
         const total = renewalPriceMode === 'custom_total' && totalText.trim() ? Number(totalText) : undefined;
         const unit = renewalPriceMode === 'custom_unit' && unitText.trim() ? Number(unitText) : undefined;
-        return { id: rental.id, newEndDate: endDate, billingUnit: renewalPriceMode === 'custom_total' ? 'fixed' : renewalBillingUnit, priceMode: renewalPriceMode, unitPrice: unit, totalAmount: total, depositDelta: Number(renewalDepositDeltas[rental.id] || 0), depositChangeReason: renewalDepositReason.trim(), note: renewalNote.trim() };
+        return { id: rental.id, expectedPreviousEndDate: rental.rentalEndDate, newEndDate: endDate, billingUnit: renewalPriceMode === 'custom_total' ? 'fixed' : renewalBillingUnit, priceMode: renewalPriceMode, unitPrice: unit, totalAmount: total, depositDelta: Number(renewalDepositDeltas[rental.id] || 0), depositChangeReason: renewalDepositReason.trim(), note: renewalNote.trim() };
       });
       const invalidDate = renewalTargets.find(rental => !renewalEndFor(rental) || renewalEndFor(rental) <= rental.rentalEndDate);
       if (invalidDate) { notify(`SN ${invalidDate.sn} 的新到期日必须晚于当前到期日`, 'error'); return; }
@@ -546,20 +552,6 @@ export default function RentalPage() {
       if (items.some(item => !Number.isFinite(item.depositDelta) || Number(item.depositDelta) + Number(renewalTargets.find(target => target.id === item.id)?.deposit || 0) < 0)) { notify('押金退还金额不能超过当前押金', 'error'); return; }
       if (items.some(item => item.depositDelta !== 0) && !renewalDepositReason.trim()) { notify('请填写押金调整原因', 'error'); return; }
       body = items.length === 1 ? { action: 'renew', ...items[0] } : { action: 'renew_batch', items };
-    } else if (rentalAction === 'edit_terms') {
-      const orderItems = selectedRentalOrder?.items || [];
-      if (!orderItems.length || !selectedOrderCanEditTerms) { notify('订单已有续租记录或已结束，不能覆盖原租赁条款', 'error'); return; }
-      if (!editRentalReason.trim()) { notify('请填写条款更正原因', 'error'); return; }
-      if (editScope === 'dates' && !editRentalDuration) { notify('到期日必须晚于起租日；按月计费需至少一个完整计费月', 'error'); return; }
-      const fixed = billingOf(selectedRental.rentalType) === 'fixed';
-      if (editScope === 'prices' && orderItems.some(item => !validMoney(editRentalPrices[item.id] || ''))) { notify('请为每台机器填写大于 0 的有效租金', 'error'); return; }
-      body = {
-        id: selectedRental.id, action: 'edit_terms',
-        rentalStartDate: editScope === 'dates' ? editRentalStartDate : selectedRentalOrder?.items[0].rentalStartDate,
-        rentalEndDate: editScope === 'dates' ? editRentalEndDate : selectedRentalOrder?.items[0].rentalEndDate,
-        reason: editRentalReason.trim(), note: editRentalReason.trim(),
-        items: editScope === 'dates' ? [] : orderItems.map(item => ({ id: item.id, [fixed ? 'rentalTotalPrice' : 'rentalUnitPrice']: Number(editRentalPrices[item.id]) })),
-      };
     } else if (rentalAction === 'buyout') {
       const refund = Number(buyoutDepositRefund); const applied = Number(buyoutDepositApplied); const retained = Number(buyoutDepositRetained);
       if (!buyoutBuyerName.trim() || !buyoutSource.trim()) { notify('请填写买断方和买断来源/渠道', 'error'); return; }
@@ -579,7 +571,7 @@ export default function RentalPage() {
       const response = await fetch('/api/rentals', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const payload = await response.json();
       if (!response.ok || !payload.success) throw new Error(payload.error?.message || '处理失败');
-      const actionLabel = rentalAction === 'renew' ? `续租已登记 ${renewalTargets.length} 台` : rentalAction === 'buyout' ? '买断出库已完成' : rentalAction === 'cancel_buyout' ? '买断已撤销，机器恢复租赁中' : rentalAction === 'edit_terms' ? `已保存租赁更正 · ${payload.data.count} 台` : '异常跟进已记录';
+      const actionLabel = rentalAction === 'renew' ? `续租已登记 ${renewalTargets.length} 台` : rentalAction === 'buyout' ? '买断出库已完成' : rentalAction === 'cancel_buyout' ? '买断已撤销，机器恢复租赁中' : '异常跟进已记录';
       setRentalAction(null);
       setRenewalTargets([]); setSelectedRenewalIds(new Set());
       notify(actionLabel);
@@ -589,7 +581,7 @@ export default function RentalPage() {
     finally { setSavingAction(false); }
   };
 
-  const fetchOrder = (key: string, signal?: AbortSignal) => rentalResource<OrderDetail>({ resource: 'order-detail', orderKey: key }, signal);
+  const fetchOrder = useCallback((key: string, signal?: AbortSignal) => rentalResource<OrderDetail>({ resource: 'order-detail', orderKey: key }, signal), []);
   const fetchMachine = (id: string, signal?: AbortSignal) => rentalResource<Rental>({ resource: 'machine-detail', id }, signal);
   const orderKeyOf = (item: Rental) => item.orderKey || (item.rentalOrderId ? `order:${item.rentalOrderId}` : `legacy:${item.id}`);
   const refreshOrder = async (key: string) => {
@@ -606,7 +598,7 @@ export default function RentalPage() {
       if (machine) setSelectedRental(current => current?.id === rental.id ? machine : current);
     } catch { notify('操作已保存，详情刷新失败，请重新打开记录', 'error'); }
   };
-  const openOrder = async (key: string) => {
+  const openOrder = useCallback(async (key: string, panel: OrderPanel = null, initialMachineId?: string) => {
     detailController.current?.abort();
     const controller = new AbortController(); detailController.current = controller;
     setDetailPending(true);
@@ -614,10 +606,36 @@ export default function RentalPage() {
       const next = await fetchOrder(key, controller.signal);
       if (controller.signal.aborted) return;
       setSelectedRental(null); setOpenedOrder(next); setSelectedRenewalIds(new Set());
+      setOrderPanel(panel); setCorrectionMachineId(initialMachineId);
       setRenewalTargets([]); setReturnOpen(false); setRentalAction(null); setBackToOrder(false);
     } catch (error) {
-      if (!controller.signal.aborted) notify(error instanceof Error ? error.message : '加载订单失败', 'error');
+      if (!controller.signal.aborted) setToast({ text: error instanceof Error ? error.message : '加载订单失败', tone: 'error' });
     } finally { if (!controller.signal.aborted) setDetailPending(false); }
+  }, [fetchOrder]);
+
+  const linkedOrder = searchParams.get('orderKey');
+  useEffect(() => {
+    if (!active) return;
+    if (linkedOrder === lastLinkedOrder.current) return;
+    lastLinkedOrder.current = linkedOrder;
+    if (linkedOrder) void openOrder(linkedOrder, 'settlement');
+  }, [active, linkedOrder, openOrder]);
+
+  const saveOrderPanel = async (body: Record<string, unknown>, message: string) => {
+    if (!openedOrder || savingOrder) return;
+    const key = openedOrder.order.key;
+    setSavingOrder(true);
+    try {
+      const response = await fetch('/api/rentals', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) throw new Error(payload.error?.message || '保存失败，请重试');
+      if (orderPanel !== 'settlement') setOrderPanel(null);
+      notify(message);
+      try {
+        const [next] = await Promise.all([fetchOrder(payload.data?.orderKey || key), loadData()]);
+        setOpenedOrder(current => current?.order.key === key ? next : current);
+      } catch { notify('改动已保存，订单详情刷新失败，请重新打开订单', 'error'); }
+    } finally { setSavingOrder(false); }
   };
   const openRentalDetail = async (rental: Rental, fromOrder = false) => {
     detailController.current?.abort();
@@ -650,14 +668,15 @@ export default function RentalPage() {
   });
   const switchView = (next: ListView) => {
     if (view === next) return;
-    setView(next); setStatus('all'); setPage(1); setLoading(true); setSelectedRenewalIds(new Set());
+    setView(next); setStatus('all'); setSettlementFilter('all'); setPage(1); setLoading(true); setSelectedRenewalIds(new Set());
     try { window.localStorage.setItem('sugrid-rental-view', next); } catch { /* browser storage is optional */ }
   };
   useEffect(() => {
     try { if (window.localStorage.getItem('sugrid-rental-view') === 'machines') setView('machines'); } catch { /* browser storage is optional */ }
   }, []);
-  const updateDue = (next: DueFilter) => { setDue(next); if (next !== 'all') setStatus('all'); setPage(1); setLoading(true); };
-  const clearFilters = () => { setSearch(''); setStatus('all'); setDue('all'); setPage(1); setLoading(true); };
+  const updateDue = (next: DueFilter) => { setDue(next); if (next !== 'all') { setStatus('all'); setSettlementFilter('all'); } setPage(1); setLoading(true); };
+  const updateSettlement = (next: SettlementFilter) => { setView('orders'); setSettlementFilter(next); if (next !== 'all') { setStatus('all'); setDue('all'); } setPage(1); setLoading(true); };
+  const clearFilters = () => { setSearch(''); setStatus('all'); setDue('all'); setSettlementFilter('all'); setPage(1); setLoading(true); };
   const copySN = async (sn: string) => {
     if (!sn) return;
     try { await navigator.clipboard.writeText(sn); notify('已复制 SN'); }
@@ -679,15 +698,9 @@ export default function RentalPage() {
     ...handlerUsers.filter(entry => entry.id !== user?.id).map(entry => ({ value: entry.id, label: `${entry.realName || entry.username}（${entry.username}）` })),
   ];
   const rows = view === 'orders' ? orders : rentals;
-  const filtered = Boolean(search.trim() || status !== 'all' || due !== 'all');
-  const orderEdit = () => {
-    if (!openedOrder?.items[0] || !selectedOrderCanEditTerms) return;
-    const items = openedOrder.items;
-    listActionRef.current = 'order'; setBackToOrder(true); setSelectedRental(items[0]);
-    setEditRentalStartDate(items[0].rentalStartDate); setEditRentalEndDate(items[0].rentalEndDate);
-    setEditRentalPrices(Object.fromEntries(items.map(item => [item.id, String(billingOf(item.rentalType) === 'fixed' ? item.rentalTotalPrice : item.rentalUnitPrice)])));
-    setEditScope('dates'); setEditRentalReason(''); setRentalAction('edit_terms');
-  };
+  const filtered = Boolean(search.trim() || status !== 'all' || due !== 'all' || settlementFilter !== 'all');
+  const openOrderPanel = (panel: OrderPanel) => { setCorrectionMachineId(undefined); setOrderPanel(panel); };
+  const closeOrderPanel = () => { if (!savingOrder) setOrderPanel(null); };
   const createSteps = ['选择机器', '客户与租期', '费用确认'];
   const listedInventory = inventory.filter(item => !selectedIds.includes(item.id));
   const applyBulkTerms = () => setRentalTerms(current => Object.fromEntries(selectedIds.map(id => [id, {
@@ -703,8 +716,9 @@ export default function RentalPage() {
       <div><h1 className="text-2xl font-bold tracking-tight">租赁管理</h1><p className="mt-1 hidden text-sm text-ink-soft sm:block">查看租赁进度、跟进到期和处理归还</p></div>
       <button type="button" onClick={() => { resetCreateForm(); setCreateOpen(true); }} className="btn-primary inline-flex items-center gap-1.5 transition-transform active:scale-[0.98]"><Plus className="h-4 w-4" />新建租赁</button>
     </header>
-    <section aria-label="到期待办" className="grid grid-cols-3 divide-x divide-line overflow-hidden rounded-xl border border-line bg-white/95">
+    <section aria-label="租赁待办" className="grid grid-cols-2 overflow-hidden rounded-xl border border-line bg-white/95 sm:grid-cols-4 sm:divide-x sm:divide-line">
       {([{ key: 'overdue', label: '已逾期', color: 'text-danger' }, { key: 'today', label: '今日到期', color: 'text-amber-700' }, { key: 'soon', label: '未来 3 天', color: 'text-primary' }] as const).map(({ key, label, color }) => <button type="button" key={key} onClick={() => updateDue(due === key ? 'all' : key)} aria-pressed={due === key} className={`flex min-h-12 flex-wrap items-center gap-x-2 px-2.5 py-2 text-left transition-colors hover:bg-blue-50 sm:px-4 ${due === key ? 'bg-blue-50 ring-1 ring-inset ring-primary/40' : ''}`}><span className="text-xs text-ink-soft sm:text-sm">{label}</span><span className={`whitespace-nowrap text-sm font-semibold tabular-nums sm:ml-auto sm:text-base ${summary[key] ? color : 'text-ink-soft'}`}>{summary[key]} 台</span></button>)}
+      <button type="button" onClick={() => updateSettlement(settlementFilter === 'receipts' ? 'all' : 'receipts')} aria-pressed={settlementFilter === 'receipts'} className={`flex min-h-12 flex-wrap items-center gap-x-2 px-2.5 py-2 text-left hover:bg-amber-50 sm:px-4 ${settlementFilter === 'receipts' ? 'bg-amber-50 ring-1 ring-inset ring-amber-700/40' : ''}`}><span className="text-xs text-ink-soft sm:text-sm">结束待收款</span><span className={`whitespace-nowrap text-sm font-semibold tabular-nums sm:ml-auto sm:text-base ${settlementSummary.pendingReceipts ? 'text-amber-800' : 'text-ink-soft'}`}>{settlementSummary.pendingReceipts} 单</span></button>
     </section>
     <section aria-label="租赁记录" className="overflow-hidden rounded-xl border border-line bg-white/95 shadow-sm">
       <div className="flex flex-wrap items-center gap-2.5 border-b border-line px-3 py-3 sm:px-4">
@@ -719,23 +733,25 @@ export default function RentalPage() {
         <div className="ml-auto flex items-center gap-1">
           <CustomSelect aria-label="租赁状态" value={status} options={statusOptions} highlighted={status !== 'all'}
             onChange={value => { if (value !== status) { setStatus(value); setDue('all'); setPage(1); setLoading(true); } }} />
+          {view === 'orders' && <CustomSelect aria-label="结算状态" value={settlementFilter} options={SETTLEMENT_OPTIONS} highlighted={settlementFilter !== 'all'}
+            onChange={value => { if (value !== settlementFilter) updateSettlement(value as SettlementFilter); }} />}
           <button type="button" aria-label="刷新租赁列表" title="刷新" disabled={loading} onClick={() => void loadData()} className="btn-ghost !p-2 text-ink-soft"><RotateCcw className={`h-4 w-4 ${loading ? 'motion-safe:animate-spin' : ''}`} /></button>
         </div>
       </div>
-      {filtered && <div className="flex justify-between gap-2 border-b border-line px-4 py-2 text-xs text-ink-soft"><span>{due !== 'all' ? `到期筛选：${due === 'overdue' ? '已逾期' : due === 'today' ? '今日到期' : '未来 3 天'}` : '筛选结果'}</span><button type="button" onClick={clearFilters} className="text-primary hover:underline">清除筛选</button></div>}
+      {filtered && <div className="flex justify-between gap-2 border-b border-line px-4 py-2 text-xs text-ink-soft"><span>{due !== 'all' ? `到期筛选：${due === 'overdue' ? '已逾期' : due === 'today' ? '今日到期' : '未来 3 天'}` : settlementFilter !== 'all' ? SETTLEMENT_OPTIONS.find(option => option.value === settlementFilter)?.label : '筛选结果'}</span><button type="button" onClick={clearFilters} className="text-primary hover:underline">清除筛选</button></div>}
       <div aria-busy={loading || detailPending} className="min-h-36">
       {loading ? <p role="status" className="p-10 text-center text-sm text-ink-soft">正在加载租赁记录…</p> : listError ? <div role="alert" className="space-y-2 p-8 text-center text-sm text-danger"><p>{listError}</p><button type="button" onClick={() => void loadData()} className="btn-secondary">重试</button></div> : !rows.length ? <div className="space-y-2 p-8 text-center text-sm"><p className="font-medium">{filtered ? '没有符合条件的租赁记录' : '暂无租赁记录'}</p><p className="text-ink-soft">{filtered ? '更换搜索词或清除筛选后再试。' : '新建租赁后，即可在这里跟进机器。'}</p></div> : <>
         <div aria-hidden="true" className={`${grid} hidden border-b border-line bg-slate-50 py-2.5 text-xs font-medium text-ink-soft md:grid`}><span>{view === 'orders' ? '客户 / 租赁单号' : '机器 / SN'}</span><span>{view === 'orders' ? '机器进度' : '客户 / 所属订单'}</span><span>状态 / 关键日期</span><span>约定租金</span><span className="text-right">操作</span></div>
         <ul className="divide-y divide-line/80">{view === 'orders' ? orders.map(order => <li key={order.key} className={`${grid} grid py-3 transition-colors hover:bg-blue-50/30`}>
           <div className="min-w-0"><p className="truncate text-sm font-semibold" title={order.customerName}>{order.customerName || '客户未记录'}</p><p className="mt-0.5 break-all font-mono text-xs text-ink-soft">{order.rentalNo}</p></div>
-          <div className="col-start-1 row-start-2 text-xs text-ink-soft md:col-auto md:row-auto"><b className="text-ink-deep">共 {order.totalCount} 台</b> · {orderProgress(order)}{order.matchedCount !== order.totalCount && <p className="mt-0.5 text-primary">命中 {order.matchedCount} 台，共 {order.totalCount} 台</p>}</div>
-          <div className="col-start-1 row-start-3 text-xs md:col-auto md:row-auto"><DueDate dueDate={order.nearestDueDate} returnDate={order.latestReturnDate} active={order.activeCount > 0} label="结单" /></div>
-          <div className="col-start-2 row-start-1 text-right text-sm font-semibold tabular-nums md:col-auto md:row-auto md:text-left">{money(order.totalPrice)}</div>
+          <div className="col-start-1 row-start-2 space-y-1 text-xs text-ink-soft md:col-auto md:row-auto"><p><b className="text-ink-deep">共 {order.totalCount} 台</b> · {orderProgress(order)}</p><RentalSettlementStatus settlement={order.settlement} active={order.activeCount > 0} highlight />{order.matchedCount !== order.totalCount && <p className="mt-0.5 text-primary">命中 {order.matchedCount} 台，共 {order.totalCount} 台</p>}</div>
+          <div className="col-start-1 row-start-3 text-xs md:col-auto md:row-auto"><RentalDates {...order} />{order.activeCount > 0 && <RentalDueNotice date={order.nearestDueDate} />}</div>
+          <div className="col-start-2 row-start-1 text-right text-sm font-semibold tabular-nums md:col-auto md:row-auto md:text-left">{money(order.totalPrice)}{order.settlement?.plan === 'postpaid' && <p className="mt-1 text-xs font-normal text-ink-soft">后结{order.settlement.collectionDate ? ` · ${order.settlement.collectionDate}` : ''}</p>}</div>
           <button type="button" disabled={detailPending} onClick={() => void openOrder(order.key)} aria-label={`查看订单 ${order.rentalNo}`} className="col-start-2 row-start-2 justify-self-end whitespace-nowrap rounded-md px-1.5 py-2 text-xs font-medium text-primary hover:bg-blue-50 md:col-auto md:row-auto">查看订单 <ChevronRight className="inline h-3.5 w-3.5" /></button>
         </li>) : rentals.map(item => <li key={item.id} className={`${grid} grid py-3 transition-colors hover:bg-blue-50/30`}>
           <div className="min-w-0"><p className="truncate text-sm font-semibold" title={productName(item)}>{productName(item)}</p><SNButton value={item.sn} onCopy={copySN} />{item.currentInventorySn && item.currentInventorySn !== item.sn && <p className="break-all text-[11px] text-ink-soft">当前 SN：{item.currentInventorySn}</p>}</div>
           <div className="col-start-1 row-start-2 min-w-0 text-xs md:col-auto md:row-auto"><p className="truncate">{item.customerName}</p><button type="button" disabled={detailPending} onClick={() => void openOrder(orderKeyOf(item))} className="mt-0.5 break-all text-left font-mono text-primary hover:underline">{item.displayRentalNo || item.rentalNo}</button></div>
-          <div className="col-start-1 row-start-3 text-xs md:col-auto md:row-auto"><p className="font-medium">{rentalStatusLabel(item.status)}</p><DueDate dueDate={item.rentalEndDate} returnDate={item.returnDate} active={item.status === 'renting'} label={item.status === 'purchased' ? '买断' : '归还'} days={item.daysUntilDue} /></div>
+          <div className="col-start-1 row-start-3 space-y-0.5 text-xs md:col-auto md:row-auto"><p className="font-medium">{rentalStatusLabel(item.status)}</p><RentalDates startDate={item.rentalStartDate} agreedDueFrom={item.rentalEndDate} agreedDueTo={item.rentalEndDate} nearestDueDate={null} actualEndDate={item.status === 'renting' ? null : item.returnDate} />{item.status === 'renting' && <RentalDueNotice date={item.rentalEndDate} days={item.daysUntilDue} />}</div>
           <div className="col-start-2 row-start-1 text-right text-sm font-semibold tabular-nums md:col-auto md:row-auto md:text-left">{money(item.cumulativeRentalAmount ?? item.rentalTotalPrice)}</div>
           <button type="button" disabled={detailPending} onClick={() => void openRentalDetail(item)} aria-label={`查看机器 ${item.sn}`} className="col-start-2 row-start-2 justify-self-end whitespace-nowrap rounded-md px-1.5 py-2 text-xs font-medium text-primary hover:bg-blue-50 md:col-auto md:row-auto">查看机器 <ChevronRight className="inline h-3.5 w-3.5" /></button>
         </li>)}</ul>
@@ -756,17 +772,20 @@ export default function RentalPage() {
     </section>
 
     {openedOrder && !selectedRental && !createOpen && <ModalShell wide
-      title={orderReturn ? '全部归还' : openedOrder.order.customerName || '租赁订单'}
-      subtitle={`租赁单 ${openedOrder.order.rentalNo}${orderReturn && openedOrder.order.customerName ? ` · ${openedOrder.order.customerName}` : ''}`}
-      onClose={orderReturn ? closeOrderReturn : () => { setOpenedOrder(null); setSelectedRenewalIds(new Set()); }}
+      title={orderReturn ? '全部归还' : orderPanel === 'info' ? '编辑订单信息' : orderPanel === 'terms' ? '更正租赁条款' : orderPanel === 'settlement' ? '收款与结算' : openedOrder.order.customerName || '租赁订单'}
+      subtitle={`租赁单 ${openedOrder.order.rentalNo}${(orderReturn || orderPanel) && openedOrder.order.customerName ? ` · ${openedOrder.order.customerName}` : ''}`}
+      onClose={orderReturn ? closeOrderReturn : orderPanel ? closeOrderPanel : () => { setOpenedOrder(null); setSelectedRenewalIds(new Set()); }}
       footer={orderReturn ? <>
         <button type="button" disabled={returning} onClick={closeOrderReturn} className="btn-ghost">返回订单</button>
         {orderReturnStale
           ? <button type="button" disabled={returning} onClick={() => void reloadOrderForReturn()} className="btn-primary">刷新订单</button>
           : <button type="submit" form="rental-order-return-form" disabled={returning || !returnWarehouseId} className="btn-primary">{returning ? '处理中…' : `确认归还 ${orderReturn.items.length} 台`}</button>}
+      </> : orderPanel ? <>
+        <button type="button" disabled={savingOrder} onClick={closeOrderPanel} className="btn-ghost">返回订单</button>
+        {orderPanel !== 'settlement' && <button type="submit" form={orderPanel === 'info' ? 'rental-info-form' : 'rental-period-form'} disabled={savingOrder} className="btn-primary">{savingOrder ? '保存中…' : orderPanel === 'info' ? '保存订单信息' : '保存租赁更正'}</button>}
       </> : <>
         <button type="button" onClick={() => setOpenedOrder(null)} className="btn-ghost">关闭</button>
-        {selectedOrderCanEditTerms && <button type="button" onClick={orderEdit} className="btn-secondary">更正条款</button>}
+        <button type="button" onClick={() => openOrderPanel('terms')} className="btn-secondary">更正条款</button>
         {orderRenewalTargets.length > 0 && <button type="button" className="btn-secondary" onClick={() => { listActionRef.current = 'order'; setBackToOrder(true); beginRenewal(orderRenewalTargets); }}>续租所选 {orderRenewalTargets.length} 台</button>}
         {canAppend && <button type="button" onClick={() => openAppendMachines(openedOrder)} className="btn-secondary">追加机器</button>}
         {returnOrderId && <button type="button" onClick={beginOrderReturn} className="btn-primary inline-flex items-center gap-1"><RotateCcw aria-hidden className="h-4 w-4" />全部归还</button>}
@@ -788,11 +807,27 @@ export default function RentalPage() {
             warehouses={warehouses} warehouseError={warehouseLoadError} disabled={returning || orderReturnStale} />
         </section>
         {orderReturnError && <p role="alert" className="rounded-lg border border-danger/20 bg-danger/5 p-3 text-sm text-danger">{orderReturnError}</p>}
-      </form> : <div className="space-y-4"><section className="grid gap-3 rounded-xl border border-line bg-white p-4 sm:grid-cols-3"><DetailValue label="整单进度" value={`共 ${openedOrder.order.totalCount} 台 · ${orderProgress(openedOrder.order)}`} /><div><p className="mb-1 text-xs text-ink-soft">关键日期</p><DueDate dueDate={openedOrder.order.nearestDueDate} returnDate={openedOrder.order.latestReturnDate} active={openedOrder.order.activeCount > 0} label="结单" /></div><DetailValue label="整单累计约定租金" value={money(openedOrder.order.totalPrice)} /></section>
-      {openedOrder.items[0] && <details className="rounded-lg border border-line bg-white p-3"><summary className="cursor-pointer text-sm font-semibold">客户与经办信息</summary><CustomerInfo item={openedOrder.items[0]} /></details>}
+      </form> : orderPanel === 'info' && openedOrder.order.info && openedOrder.order.infoRevision ? <RentalInfoForm orderKey={openedOrder.order.key} initial={openedOrder.order.info} revision={openedOrder.order.infoRevision}
+        handlerOptions={handlerOptions} handlerError={handlerLoadError} saving={savingOrder} onSubmit={saveOrderPanel} />
+        : orderPanel === 'terms' ? <RentalPeriodCorrectionForm machines={openedOrder.items} initialMachineId={correctionMachineId} orderKey={openedOrder.order.key}
+          saving={savingOrder} rentPaid={openedOrder.order.settlement?.rentStatus === 'paid' || openedOrder.order.settlement?.status === 'completed'}
+          onSubmit={saveOrderPanel} onOpenSettlement={() => openOrderPanel('settlement')} />
+        : orderPanel === 'settlement' && openedOrder.order.settlement ? <RentalSettlementPanel settlement={openedOrder.order.settlement} rentalOrderId={openedOrder.items[0]?.rentalOrderId ?? null}
+          today={dateInput()} saving={savingOrder} onSubmit={saveOrderPanel} />
+        : <div className="space-y-4">
+          <section className="space-y-3 rounded-xl border border-line bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2"><RentalSettlementStatus settlement={openedOrder.order.settlement} active={openedOrder.order.activeCount > 0} highlight />
+              {openedOrder.order.settlement && <button type="button" onClick={() => openOrderPanel('settlement')} className="btn-secondary inline-flex items-center gap-1"><CircleDollarSign className="h-4 w-4" />收款与结算</button>}</div>
+            <div className="grid gap-3 sm:grid-cols-3"><dl><DetailValue label="整单进度" value={`共 ${openedOrder.order.totalCount} 台 · ${orderProgress(openedOrder.order)}`} /></dl><RentalDates {...openedOrder.order} /><dl><DetailValue label="整单累计约定租金" value={money(openedOrder.order.totalPrice)} />
+              {openedOrder.order.settlement?.completedAt && <DetailValue label="完结时间" value={formatDisplayDateTime(openedOrder.order.settlement.completedAt)} />}</dl></div>
+          </section>
+          {openedOrder.items[0] && <section className="rounded-lg border border-line bg-white p-3"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">客户与经办信息</h3>
+            {openedOrder.order.info && openedOrder.order.infoRevision && <button type="button" onClick={() => openOrderPanel('info')} className="btn-secondary inline-flex items-center gap-1"><Pencil className="h-4 w-4" />编辑订单信息</button>}</div><CustomerInfo item={openedOrder.order.info || openedOrder.items[0]} /></section>}
       <section><div className="mb-2 flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">本单机器</h3>{orderActiveItems.length > 0 && <label className="inline-flex items-center gap-2 text-xs text-ink-soft"><input type="checkbox" checked={orderRenewalTargets.length === orderActiveItems.length} onChange={event => setSelectedRenewalIds(event.target.checked ? new Set(orderActiveItems.map(item => item.id)) : new Set())} className="accent-primary" />全选在租机器（用于续租）</label>}</div>
-        <ul className="divide-y divide-line rounded-lg border border-line bg-white">{openedOrder.items.map(item => <li key={item.id} className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 py-2.5 ${machineMatches(item, search, due) && (search.trim() || due !== 'all') ? 'bg-blue-50/70' : ''}`}><div className="w-4">{item.status === 'renting' && <input type="checkbox" checked={selectedRenewalIds.has(item.id)} onChange={() => toggleRenewalSelection(item.id)} aria-label={`选择 ${item.sn} 续租`} className="accent-primary" />}</div><div className="min-w-0"><p className="truncate text-sm font-medium">{productName(item)}</p><SNButton value={item.sn} onCopy={copySN} /><p className="text-xs text-ink-soft">{dueLabel(item) || rentalStatusLabel(item.status)} · {money(item.cumulativeRentalAmount ?? item.rentalTotalPrice)}</p></div><button type="button" onClick={() => void openRentalDetail(item, true)} aria-label={`查看机器 ${item.sn}`} className="rounded-md px-2 py-2 text-xs font-medium text-primary hover:bg-blue-50">详情 <ChevronRight className="inline h-3.5 w-3.5" /></button></li>)}</ul>
-      </section></div>}
+        <ul className="divide-y divide-line rounded-lg border border-line bg-white">{openedOrder.items.map(item => <li key={item.id} className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 py-2.5 ${machineMatches(item, search, due) && (search.trim() || due !== 'all') ? 'bg-blue-50/70' : ''}`}><div className="w-4">{item.status === 'renting' && <input type="checkbox" checked={selectedRenewalIds.has(item.id)} onChange={() => toggleRenewalSelection(item.id)} aria-label={`选择 ${item.sn} 续租`} className="accent-primary" />}</div><div className="min-w-0"><p className="truncate text-sm font-medium">{productName(item)}</p><SNButton value={item.sn} onCopy={copySN} /><p className="text-xs text-ink-soft">{dueLabel(item) || rentalStatusLabel(item.status)} · {money(item.cumulativeRentalAmount ?? item.rentalTotalPrice)}</p><p className="mt-0.5 text-xs tabular-nums text-ink-soft">{item.rentalStartDate || '起租未记录'} 至 {item.rentalEndDate || '约定到期未记录'}</p></div><button type="button" onClick={() => void openRentalDetail(item, true)} aria-label={`查看机器 ${item.sn}`} className="rounded-md px-2 py-2 text-xs font-medium text-primary hover:bg-blue-50">详情 <ChevronRight className="inline h-3.5 w-3.5" /></button></li>)}</ul>
+       </section>
+       {orderChanges.length > 0 && <RentalHistory events={orderChanges} title="订单更正记录" />}
+       </div>}
     </ModalShell>}
 
     {createOpen && <ModalShell wide title={appendTarget ? '追加机器' : '新建租赁'} subtitle={appendTarget ? `${appendTarget.rentalNo} · ${appendTarget.customerName}` : undefined} onClose={closeCreate} footer={<>
@@ -837,6 +872,7 @@ export default function RentalPage() {
             {appendTarget ? <p className="text-sm">{billingLabel(rentalType)} · 沿用原单</p> : <div className="flex flex-wrap gap-2">{typeOptions.map(option => <label key={option.value} className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-2 text-xs ${rentalType === option.value ? 'border-primary/40 bg-blue-50 text-primary' : 'border-line bg-white'}`}><input type="radio" name="rental-billing" value={option.value} checked={rentalType === option.value} onChange={() => setRentalType(billingOf(option.value))} className="accent-primary" />{option.label}</label>)}</div>}
             <p className="mt-2 text-xs text-ink-soft">{rentalType === 'fixed' ? '填写每台机器谈好的本期金额，租期变化不会自动重算。' : duration ? `本期计费 ${duration} ${rentalType === 'month' ? '个月' : '天'}。` : '当前租期不足一个完整计费月，请调整租期。'}</p>
           </fieldset>
+           {!appendTarget && <RentalCollectionFields plan={paymentPlan} collectionDate={collectionDate} onPlan={setPaymentPlan} onCollectionDate={setCollectionDate} disabled={submitting} />}
           {selectedIds.length > 1 && <div className="grid grid-cols-2 gap-2 rounded-lg border border-line bg-white p-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end"><label className="min-w-0 text-xs">批量填{priceHeading}<input type="number" min="0.01" step="0.01" value={rentalType === 'fixed' ? fixedPrice : unitPrice} onChange={event => rentalType === 'fixed' ? setFixedPrice(event.target.value) : setUnitPrice(event.target.value)} className="field mt-1" /></label><label className="min-w-0 text-xs">批量填押金<input type="number" min="0" step="0.01" value={deposit} onChange={event => setDeposit(event.target.value)} className="field mt-1" /></label><button type="button" onClick={applyBulkTerms} className="btn-secondary col-span-2 sm:col-auto">应用到 {selectedIds.length} 台</button></div>}
           <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-white">{selectedMachines.map(item => { const terms = rentalTerms[item.id] || BLANK_TERMS; return <li key={item.id} className="grid grid-cols-2 items-center gap-2 px-3 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(110px,.65fr)_minmax(95px,.55fr)]"><div className="col-span-2 min-w-0 sm:col-auto"><p className="truncate text-sm font-medium">{productName(item)}</p><p className="break-all font-mono text-xs text-ink-soft">{item.sn}</p></div><label className="min-w-0 text-xs">{priceHeading}<input type="number" min="0.01" step="0.01" aria-label={`${item.sn} ${priceHeading}`} value={terms[currentRentField]} onChange={event => updateRentalTerm(item.id, currentRentField, event.target.value)} className="field mt-1" required /></label><label className="min-w-0 text-xs">押金<input type="number" min="0" step="0.01" aria-label={`${item.sn} 押金`} value={terms.deposit} onChange={event => updateRentalTerm(item.id, 'deposit', event.target.value)} className="field mt-1" placeholder="0" /></label></li>; })}</ul>
         </>}
@@ -845,7 +881,7 @@ export default function RentalPage() {
 
     {selectedRental && <ModalShell wide title={returnOpen ? '登记归还' : rentalAction ? actionTitle(rentalAction) : productName(selectedRental)} subtitle={`${selectedRental.displayRentalNo || selectedRental.rentalNo} · ${renewalTargets.length > 1 ? `${renewalTargets.length} 台机器` : selectedRental.sn}`} onClose={closeMachine} footer={
       returnOpen ? <><button type="button" disabled={returning} onClick={exitAction} className="btn-ghost">返回详情</button><button form="rental-return-form" type="submit" disabled={returning || !returnWarehouseId} className="btn-primary">{returning ? '处理中…' : '确认归还'}</button></> :
-      rentalAction ? <><button type="button" disabled={savingAction} onClick={exitAction} className="btn-ghost">取消</button><button form="rental-action-form" type="submit" disabled={savingAction} className="btn-primary">{savingAction ? '处理中…' : rentalAction === 'renew' ? `确认续租 ${renewalTargets.length} 台` : rentalAction === 'edit_terms' ? '保存租赁更正' : rentalAction === 'buyout' ? '确认买断出库' : rentalAction === 'cancel_buyout' ? '确认撤销买断' : '保存跟进'}</button></> :
+      rentalAction ? <><button type="button" disabled={savingAction} onClick={exitAction} className="btn-ghost">取消</button><button form="rental-action-form" type="submit" disabled={savingAction} className="btn-primary">{savingAction ? '处理中…' : rentalAction === 'renew' ? `确认续租 ${renewalTargets.length} 台` : rentalAction === 'buyout' ? '确认买断出库' : rentalAction === 'cancel_buyout' ? '确认撤销买断' : '保存跟进'}</button></> :
       <><button type="button" onClick={closeMachine} className="btn-ghost">{backToOrder ? '返回订单' : '关闭'}</button>{selectedRental.status === 'renting' && <><button type="button" onClick={() => openRentalAction('renew')} className="btn-secondary inline-flex items-center gap-1"><CalendarPlus className="h-4 w-4" />续租</button><button type="button" onClick={() => { setRentalAction(null); resetReturnFields(); setReturnOpen(true); }} className="btn-primary inline-flex items-center gap-1"><RotateCcw className="h-4 w-4" />归还</button></>}</>
     }>
       <div className="space-y-4">
@@ -865,26 +901,16 @@ export default function RentalPage() {
             {!!selectedRental.renewals?.length && <ol className="mt-4 space-y-3">{selectedRental.renewals.map(renewal => <li key={renewal.id} className="border-l border-primary/25 pl-3 text-xs"><p className="font-medium">{renewal.periodStartDate} 至 {renewal.newEndDate} · {money(renewal.totalAmount)}</p><p className="mt-1 text-ink-soft">{renewal.priceMode === 'custom_total' ? '约定续租金额' : `${billingLabel(renewal.billingUnit)} · 单价 ${money(renewal.unitPrice)}`} · {renewal.actorName} · {formatDisplayDateTime(renewal.createdAt)}</p>{renewal.depositDelta !== 0 && <p className="mt-1 text-ink-soft">押金 {money(renewal.depositBefore)} → {money(renewal.depositAfter)} · {renewal.depositChangeReason}</p>}{renewal.note && <p className="mt-1 whitespace-pre-wrap text-ink-soft">{renewal.note}</p>}</li>)}</ol>}
           </details>
           <details className="rounded-lg border border-line bg-white p-3"><summary className="cursor-pointer text-sm font-semibold">客户与经办信息</summary><CustomerInfo item={selectedRental} /></details>
-          {(selectedRental.status === 'renting' || selectedRental.returnType === '客户买断') && <details className="rounded-lg border border-line bg-white p-3"><summary className="cursor-pointer text-sm font-semibold">更多操作</summary><div className="mt-2 flex flex-wrap gap-2">{selectedRental.status === 'renting' ? <>
+           <details className="rounded-lg border border-line bg-white p-3"><summary className="cursor-pointer text-sm font-semibold">更多操作</summary><div className="mt-2 flex flex-wrap gap-2">
+             <button type="button" onClick={() => void openOrder(orderKeyOf(selectedRental), 'terms', selectedRental.id)} className="btn-secondary inline-flex items-center gap-1"><Pencil className="h-4 w-4" />更正条款</button>
+             <button type="button" onClick={() => void openOrder(orderKeyOf(selectedRental), 'settlement')} className="btn-secondary">查看订单结算</button>
+             {selectedRental.status === 'renting' ? <>
             <button type="button" onClick={() => openRentalAction('buyout')} className="btn-secondary inline-flex items-center gap-1"><CircleDollarSign className="h-4 w-4" />买断</button>
             <button type="button" onClick={() => openRentalAction('exception')} className="btn-secondary inline-flex items-center gap-1"><MessageSquareText className="h-4 w-4" />异常跟进</button>
-            <button type="button" onClick={() => { if (selectedOrderCanEditTerms) openRentalAction('edit_terms'); else void openOrder(orderKeyOf(selectedRental)); }} className="btn-secondary inline-flex items-center gap-1"><Pencil className="h-4 w-4" />{selectedOrderCanEditTerms ? '更正条款' : '查看所属订单'}</button>
-          </> : <button type="button" onClick={() => openRentalAction('cancel_buyout')} className="btn-secondary text-danger">撤销买断</button>}</div></details>}
+           </> : selectedRental.returnType === '客户买断' && <button type="button" onClick={() => openRentalAction('cancel_buyout')} className="btn-secondary text-danger">撤销买断</button>}</div></details>
           {selectedRental.returnType === '客户买断' && <section className="rounded-xl border border-line bg-white p-4"><h3 className="mb-2 text-sm font-semibold">买断结算</h3><dl className="grid grid-cols-2 gap-3"><DetailValue label="买断方" value={selectedRental.buyoutBuyerName || selectedRental.customerName} /><DetailValue label="买断来源" value={selectedRental.buyoutSource || '历史未记录'} /><DetailValue label="退还押金" value={money(selectedRental.depositRefundAmount || 0)} /><DetailValue label="押金抵扣 / 留存" value={`${money(selectedRental.depositAppliedAmount || 0)} / ${money(selectedRental.depositRetainedAmount || 0)}`} /><DetailValue label="结算调整" value={money(selectedRental.settlementAdjustment || 0)} />{selectedRental.settlementNote && <DetailValue label="结算说明" value={selectedRental.settlementNote} />}</dl></section>}
         </>}
         {(rentalAction || returnOpen) && <h3 ref={formHeading} tabIndex={-1} className="text-sm font-semibold outline-none">{returnOpen ? '填写归还信息' : actionTitle(rentalAction!)} · {renewalTargets.length > 1 ? `${renewalTargets.length} 台机器` : selectedRental.sn}</h3>}
-        {rentalAction === 'edit_terms' && <form id="rental-action-form" onSubmit={submitRentalAction} className="space-y-4">
-          <div role="group" aria-label="更正内容" className="flex gap-2"><button type="button" aria-pressed={editScope === 'dates'} onClick={() => setEditScope('dates')} className={`btn-secondary ${editScope === 'dates' ? 'border-primary text-primary' : ''}`}>更正租期</button><button type="button" aria-pressed={editScope === 'prices'} onClick={() => setEditScope('prices')} className={`btn-secondary ${editScope === 'prices' ? 'border-primary text-primary' : ''}`}>更正租金</button></div>
-          <p className="text-sm text-ink-soft">本单共 {selectedRentalOrder?.items.length || 1} 台。{editScope === 'dates' ? billingOf(selectedRental.rentalType) === 'fixed' ? '只更新租期，固定租金不变。' : '按原有单价和更正后的租期重算。' : '保留原租期，只更正租金。'}</p>
-          {editScope === 'dates' && <section className="grid gap-3 sm:grid-cols-2"><label className="text-sm">新起租日<input type="date" value={editRentalStartDate} onChange={event => setEditRentalStartDate(event.target.value)} className="field mt-1" required /></label><label className="text-sm">新到期日<input type="date" value={editRentalEndDate} min={addRentalDays(editRentalStartDate, 1) || undefined} onChange={event => setEditRentalEndDate(event.target.value)} className="field mt-1" required /></label></section>}
-          <ul className="divide-y divide-line rounded-lg border border-line bg-white">{selectedRentalOrder?.items.map(item => {
-            const fixed = billingOf(item.rentalType) === 'fixed';
-            const value = editRentalPrices[item.id] ?? '';
-            const next = editScope === 'dates' ? fixed ? item.rentalTotalPrice : item.rentalUnitPrice * editRentalDuration : fixed ? Number(value) : Number(value) * item.rentalDuration;
-            return <li key={item.id} className="grid items-center gap-2 p-3 sm:grid-cols-[1fr_1fr]"><div className="min-w-0"><p className="text-sm font-medium">{productName(item)}</p><p className="break-all font-mono text-xs text-ink-soft">{item.sn}</p><p className="mt-1 text-xs text-ink-soft">{editScope === 'dates' ? `${item.rentalStartDate} 至 ${item.rentalEndDate} → ${editRentalStartDate || '—'} 至 ${editRentalEndDate || '—'}` : `原租金 ${money(item.rentalTotalPrice)}`}</p></div>{editScope === 'prices' && <label className="min-w-0 text-xs">{fixed ? '本期固定租金' : billingOf(item.rentalType) === 'month' ? '每月租金' : '每日租金'}<input aria-label={`${item.sn} 新租金`} type="number" min="0.01" step="0.01" value={value} onChange={event => setEditRentalPrices(current => ({ ...current, [item.id]: event.target.value }))} className="field mt-1" required /></label>}<p className="text-xs text-ink-soft sm:col-span-2">本期金额：{money(item.rentalTotalPrice)} → {money(next)}</p></li>;
-          })}</ul>
-          <label className="block text-sm">更正原因<textarea value={editRentalReason} onChange={event => setEditRentalReason(event.target.value)} className="field mt-1 min-h-20 resize-y" maxLength={500} required /></label>
-        </form>}
         {rentalAction === 'renew' && <form id="rental-action-form" onSubmit={submitRentalAction} className="space-y-4">
           <p className="text-sm text-ink-soft">续租从各台机器当前到期日的次日开始，原租金保留。{renewingFixed && '请填写每台机器本次另谈的金额。'}</p>
           {!renewingFixed && <fieldset><legend className="mb-1 text-sm">延长方式</legend><div className="flex gap-2"><button type="button" aria-pressed={renewalMode === 'duration'} onClick={() => setRenewalMode('duration')} className={`btn-secondary ${renewalMode === 'duration' ? 'border-primary text-primary' : ''}`}>延长时长</button><button type="button" aria-pressed={renewalMode === 'date'} onClick={() => setRenewalMode('date')} className={`btn-secondary ${renewalMode === 'date' ? 'border-primary text-primary' : ''}`}>指定到期日</button></div></fieldset>}
@@ -925,7 +951,7 @@ export default function RentalPage() {
             warehouses={warehouses} warehouseError={warehouseLoadError} disabled={returning}
             originId={selectedRental.warehouseId} /></div>
         </form>}
-        {!rentalAction && !returnOpen && <section className="rounded-xl border border-line/70 bg-white/35 p-4"><div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold text-ink-deep">租赁跟进记录</h3><span className="text-[11px] text-ink-soft">{selectedRental.events?.length || 0} 条</span></div>{selectedRental.events?.length ? <ol className="mt-3 space-y-3">{selectedRental.events.map((event, index) => <li key={event.id || `${event.createdAt || ''}-${index}`} className="relative border-l border-primary/20 pb-1 pl-4 last:border-0"><span className="absolute -left-[4px] top-1 h-2 w-2 rounded-full bg-primary/70" /><p className="text-xs font-medium text-ink-deep">{rentalEventLabel(event.eventType)}</p>{event.note && <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-ink-soft">{event.note}</p>}<p className="mt-1 text-[10px] text-ink-soft">{formatDisplayDateTime(event.createdAt, '时间未记录')}{(event.actorName || event.actorId) ? ` · ${event.actorName || event.actorId}` : ''}</p></li>)}</ol> : <p className="mt-3 text-xs text-ink-soft">暂无租赁跟进记录</p>}</section>}
+         {!rentalAction && !returnOpen && <RentalHistory events={selectedRental.events || []} />}
       </div>
     </ModalShell>}
 
@@ -988,17 +1014,17 @@ function machineMatches(item: Rental, search: string, due: DueFilter) {
   return matchesSearch && matchesDue;
 }
 
-function DueDate({ dueDate, returnDate, active, label = '归还', days }: { dueDate: string | null; returnDate: string | null; active: boolean; label?: string; days?: number | null }) {
-  if (!active) return <span className="text-ink-soft">{returnDate ? `${label} ${returnDate}` : '已结束 · 日期未记录'}</span>;
-  const due = dueText(dueDate, days);
-  return <><span className={due ? `font-semibold ${due.startsWith('已逾期') || due === '今日到期' ? 'text-danger' : 'text-amber-800'}` : 'text-ink-soft'}>{due || (dueDate ? '到期' : '到期日未记录')}</span>{dueDate && <span className="ml-1 whitespace-nowrap tabular-nums text-ink-soft">{dueDate}</span>}</>;
+function RentalDueNotice({ date, days }: { date: string | null; days?: number | null }) {
+  const due = dueText(date, days);
+  if (!due) return null;
+  return <p className={`font-semibold ${due.startsWith('已逾期') || due === '今日到期' ? 'text-danger' : 'text-amber-800'}`}>{due}</p>;
 }
 
 function SNButton({ value, onCopy }: { value: string; onCopy: (value: string) => void }) {
   return <button type="button" onClick={() => onCopy(value)} aria-label={`复制 SN ${value}`} title={`复制 ${value}`} className="mt-0.5 inline-flex max-w-full items-center gap-1 text-left font-mono text-xs text-ink-soft hover:text-primary"><span className="truncate">{value}</span><Copy className="h-3 w-3 shrink-0" aria-hidden="true" /></button>;
 }
 
-function CustomerInfo({ item }: { item: Rental }) {
+function CustomerInfo({ item }: { item: RentalOrderInfo }) {
   return <dl className="mt-3 grid gap-3 sm:grid-cols-2">
     <DetailValue label="客户" value={item.customerName || '未记录'} /><DetailValue label="联系电话" value={item.customerPhone || '未记录'} /><DetailValue label="客户地址" value={item.customerAddress || '未记录'} />
     <DetailValue label="经手账号" value={item.handlerName || '历史未记录'} /><DetailValue label="业务员" value={item.salespersonName || '历史未记录'} />
@@ -1008,7 +1034,7 @@ function CustomerInfo({ item }: { item: Rental }) {
 }
 
 function actionTitle(action: Exclude<RentalAction, null>) {
-  return { renew: '登记续租', buyout: '租赁转买断', exception: '异常跟进', cancel_buyout: '撤销租赁买断', edit_terms: '更正租赁条款' }[action];
+  return { renew: '登记续租', buyout: '租赁转买断', exception: '异常跟进', cancel_buyout: '撤销租赁买断' }[action];
 }
 
 function DetailValue({ label, value }: { label: string; value: string }) {
@@ -1020,6 +1046,7 @@ function rentalEventLabel(eventType?: string) {
     created: '创建租赁',
     item_added: '追加机器',
     terms_corrected: '更正租赁条款',
+    order_info_changed: '修改订单信息',
     renewed: '续租',
     returned: '完成归还',
     buyout: '客户买断',
@@ -1027,5 +1054,18 @@ function rentalEventLabel(eventType?: string) {
     exception_followup: '异常跟进',
   };
   return (eventType && labels[eventType]) || eventType || '租赁变更';
+}
+
+function RentalHistory({ events, title = '租赁跟进记录' }: { events: RentalEvent[]; title?: string }) {
+  return <section className="rounded-xl border border-line/70 bg-white/35 p-4">
+    <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold text-ink-deep">{title}</h3><span className="text-xs text-ink-soft">{events.length} 条</span></div>
+    {events.length ? <ol className="mt-3 space-y-3">{events.map((event, index) => <li key={event.id || `${event.createdAt || ''}-${index}`} className="border-l border-primary/20 pb-1 pl-3">
+      <p className="text-xs font-medium text-ink-deep">{rentalEventLabel(event.eventType)}{event.machineSn && <span className="break-all font-mono font-normal text-ink-soft"> · {event.machineSn}</span>}</p>
+      {event.eventType === 'terms_corrected' && <RentalTermChange before={event.beforeData} after={event.afterData} />}
+      {event.eventType === 'order_info_changed' && <RentalInfoChange before={event.beforeData} after={event.afterData} />}
+      {event.note && <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-ink-soft">{event.note}</p>}
+      <p className="mt-1 text-xs text-ink-soft">{formatDisplayDateTime(event.createdAt, '时间未记录')}{(event.actorName || event.actorId) ? ` · ${event.actorName || event.actorId}` : ''}</p>
+    </li>)}</ol> : <p className="mt-3 text-xs text-ink-soft">暂无租赁跟进记录</p>}
+  </section>;
 }
 

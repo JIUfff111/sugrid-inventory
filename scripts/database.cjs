@@ -1369,6 +1369,45 @@ function applyVersionedMigrations(db) {
       );
     `);
   });
+  migrate(41, 'record rental settlement terms and ledger', () => {
+    db.exec(`
+      CREATE TABLE rental_order_settlements (
+        id TEXT PRIMARY KEY REFERENCES rental_orders(id),
+        paymentPlan TEXT NOT NULL CHECK(paymentPlan IN ('prepaid', 'postpaid')),
+        collectionDate TEXT,
+        createdAt TEXT NOT NULL,
+        updatedBy TEXT NOT NULL REFERENCES users(id),
+        updatedAt TEXT NOT NULL,
+        CHECK(paymentPlan <> 'postpaid' OR collectionDate IS NOT NULL)
+      );
+      CREATE TABLE rental_settlement_entries (
+        id TEXT PRIMARY KEY,
+        rentalOrderId TEXT NOT NULL REFERENCES rental_orders(id),
+        kind TEXT NOT NULL CHECK(kind IN ('payment', 'refund', 'adjustment', 'deposit', 'reversal', 'terms')),
+        amountCents INTEGER NOT NULL DEFAULT 0,
+        occurredOn TEXT NOT NULL,
+        note TEXT,
+        depositRefundedCents INTEGER NOT NULL DEFAULT 0 CHECK(depositRefundedCents >= 0),
+        depositRetainedCents INTEGER NOT NULL DEFAULT 0 CHECK(depositRetainedCents >= 0),
+        depositAppliedCents INTEGER NOT NULL DEFAULT 0 CHECK(depositAppliedCents >= 0),
+        reversesEntryId TEXT UNIQUE,
+        operationId TEXT NOT NULL,
+        requestData TEXT NOT NULL,
+        details TEXT,
+        actorId TEXT NOT NULL REFERENCES users(id),
+        createdAt TEXT NOT NULL,
+        CHECK((kind = 'reversal') = (reversesEntryId IS NOT NULL)),
+        CHECK(CASE WHEN kind IN ('payment', 'refund', 'deposit') THEN amountCents > 0
+          WHEN kind = 'adjustment' THEN amountCents <> 0 ELSE amountCents = 0 END),
+        CHECK(depositRefundedCents + depositRetainedCents + depositAppliedCents = CASE WHEN kind = 'deposit' THEN amountCents ELSE 0 END),
+        UNIQUE(rentalOrderId, operationId),
+        UNIQUE(rentalOrderId, id),
+        FOREIGN KEY (rentalOrderId, reversesEntryId) REFERENCES rental_settlement_entries(rentalOrderId, id)
+      );
+      CREATE INDEX idx_rental_settlement_entries_order_time
+        ON rental_settlement_entries(rentalOrderId, createdAt);
+    `);
+  });
 }
 
 module.exports = { initDatabase, seedDatabase };
