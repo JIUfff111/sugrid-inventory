@@ -6,7 +6,7 @@ export const committedCellOption = 'sugridCommittedWorkbookCell';
 
 const metadataFields = ['p', 'f', 'ft', 'fd', 'ref', 'xf', 'si', 'custom'] as const;
 
-function replacementCell(cell: WorkbookCellChange['cell']): ICellData | null {
+export function replacementCell(cell: WorkbookCellChange['cell']): ICellData | null {
   if (!cell) return null;
   // The Univer mutation merges patches. Null fields explicitly remove previous
   // content (including rich text and formula metadata) on an authoritative update.

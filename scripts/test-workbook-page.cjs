@@ -103,8 +103,8 @@ assert.match(openHeader, /下载当前内容/);
 assert.match(openHeader, /下载原文件/);
 const readHeader = renderHeader({ editing: false, canEdit: false, canDownload: false, toolsVisible: false });
 assert.match(readHeader, /只读/);
-assert.match(readHeader, /aria-label="展开公式栏" aria-expanded="false"/);
-assert.doesNotMatch(readHeader, /格式与批量操作/);
+assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
+assert.doesNotMatch(readHeader, /整表操作/);
 assert.doesNotMatch(readHeader, /aria-label="保存"|取得编辑权|导出 Excel|下载原文件/);
 const lockInfo = { editorName: '同名测试用户', expiresAt: '2026-12-04T09:30:00Z' };
 const lockedHeader = owner => renderHeader({
@@ -143,7 +143,8 @@ const collaborators = [
 ];
 const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, collaborators });
 assert.match(viewingCollaboration, /协作编辑/);
-assert.match(viewingCollaboration, /aria-label="格式与批量操作"/);
+assert.match(viewingCollaboration, /aria-label="收起表格工具栏"/);
+assert.match(viewingCollaboration, /整表操作/);
 assert.match(viewingCollaboration, /aria-label="3 个在线页面"/);
 assert.match(viewingCollaboration, /aria-label="在线协作者"/);
 assert.match(viewingCollaboration, /QA 同事.*正在编辑 · 每日记录 B7/);

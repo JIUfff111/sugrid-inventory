@@ -21,6 +21,7 @@ export type WorkbookCellState = {
   editorName: string;
 };
 export type WorkbookCellConflict = WorkbookCellState;
+export type WorkbookCellSaveResult = { change: WorkbookCellChange; previousCell?: ICellData | null };
 export type WorkbookCellClaim = {
   lockToken: string;
   expiresAt: string;
@@ -66,6 +67,7 @@ export type WorkbookCollaborationState = {
   presence: WorkbookCollaboratorPresence[];
   changes: WorkbookCellChange[];
   requiresReload: boolean;
+  reloadOrigin?: 'same-account' | 'other-account';
   exclusiveLock: WorkbookLock | null;
 };
 export type WorkbookSummary = {
@@ -86,6 +88,8 @@ export type WorkbookDetail = WorkbookSummary & {
   snapshot: WorkbookSnapshot;
   permissions: WorkbookPermission;
 };
+
+export type WorkbookToolsSave = { workbook: WorkbookDetail; merged: boolean };
 
 export type WorkbookVersion = {
   version: number;

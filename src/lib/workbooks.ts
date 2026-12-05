@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import db from '@/lib/db';
 import { getWorkbookPermission, WORKBOOK_CATEGORIES, type WorkbookCategory } from '@/lib/workbook-access';
 import { getUserById, type AuthUser } from '@/lib/auth';
-import type { WorkbookCellChange, WorkbookCellClaim, WorkbookCellLock, WorkbookCellState, WorkbookCellValue, WorkbookCollaborationState, WorkbookCollaboratorPresence, WorkbookDetail, WorkbookLease, WorkbookLock, WorkbookLockStatus, WorkbookPresenceSelection, WorkbookSnapshot, WorkbookSummary, WorkbookVersion } from '@/lib/workbook-contract';
+import type { WorkbookCellChange, WorkbookCellClaim, WorkbookCellLock, WorkbookCellState, WorkbookCellValue, WorkbookCollaborationState, WorkbookCollaboratorPresence, WorkbookDetail, WorkbookLease, WorkbookLock, WorkbookLockStatus, WorkbookPresenceSelection, WorkbookSnapshot, WorkbookSummary, WorkbookToolsSave, WorkbookVersion } from '@/lib/workbook-contract';
 import type { ICellData } from '@univerjs/core';
 
 export const MAX_WORKBOOK_BYTES = 12 * 1024 * 1024;
@@ -14,6 +15,7 @@ const WORKBOOK_PRESENCE_MS = 15_000;
 const WORKBOOK_PRESENCE_REVISION_MS = 60_000;
 const MAX_WORKBOOK_PRESENCE_ENTRIES = 4096;
 const MAX_PRESENCE_SHEET_CACHE = 128;
+const protectionResourceNames = new Set(['SHEET_RANGE_PROTECTION_PLUGIN', 'SHEET_WORKSHEET_PROTECTION_PLUGIN', 'SHEET_WORKSHEET_PROTECTION_POINT_PLUGIN']);
 type Actor = Pick<AuthUser, 'id' | 'role' | 'username' | 'realName' | 'workbookPermissions'>;
 type Row = {
   id: string; category: WorkbookCategory; name: string; version: number;
@@ -223,12 +225,16 @@ function protectionResourceHasRules(value: unknown): boolean {
   if (typeof value !== 'object') return true;
   return Object.values(value).some(protectionResourceHasRules);
 }
+function readProtectionResource(data: string): unknown {
+  // Univer writes an empty resource string when no range protection is configured.
+  return data.trim() ? JSON.parse(data) : null;
+}
 function hasWorkbookCellProtection(snapshot: WorkbookSnapshot, sheetId: string, row: number, col: number): boolean {
   if (!Array.isArray(snapshot.resources)) return false;
   for (const resource of snapshot.resources) {
-    if (!['SHEET_RANGE_PROTECTION_PLUGIN','SHEET_WORKSHEET_PROTECTION_PLUGIN','SHEET_WORKSHEET_PROTECTION_POINT_PLUGIN'].includes(resource.name)) continue;
+    if (!protectionResourceNames.has(resource.name)) continue;
     let value: unknown;
-    try { value = JSON.parse(resource.data); } catch { return true; }
+    try { value = readProtectionResource(resource.data); } catch { return true; }
     if (!protectionResourceHasRules(value)) continue;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return true;
     const data = value as Record<string, unknown>;
@@ -367,8 +373,17 @@ export function getWorkbookCollaborationState(requestActor: Actor, id: string, s
       .map(lease => collaborationCellLock(id,lease,actor,sessionId,pageId));
     const changes = requiresReload ? null : readCellChanges(id,since,summaryRow.version,actor.id,sessionId,pageId);
     const presence = readWorkbookPresence(actor, summaryRow, sessionId, pageId, state.structuralVersion);
-    return {version:summaryRow.version,structuralVersion:state.structuralVersion,locks,presence,changes:changes ?? [],requiresReload:changes === null,exclusiveLock};
+    const reloadOrigin = changes === null ? workbookReloadOrigin(id, since, summaryRow.version, state.historyFloor, actor.id) : undefined;
+    return {version:summaryRow.version,structuralVersion:state.structuralVersion,locks,presence,changes:changes ?? [],requiresReload:changes === null,reloadOrigin,exclusiveLock};
   })();
+}
+
+function workbookReloadOrigin(id: string, since: number, version: number, floor: number, actorId: string): NonNullable<WorkbookCollaborationState['reloadOrigin']> {
+  if (since < floor || since >= version) return 'other-account';
+  const otherAuthor = db.prepare(`SELECT 1 FROM workbook_versions WHERE workbookId=? AND version>? AND version<=? AND createdBy IS NOT ?
+    UNION ALL SELECT 1 FROM workbook_cell_changes WHERE workbookId=? AND version>? AND version<=? AND createdBy IS NOT ? LIMIT 1`)
+    .get(id, since, version, actorId, id, since, version, actorId);
+  return otherAuthor ? 'other-account' : 'same-account';
 }
 function readCellChanges(workbookId: string, since: number, through: number, actorId: string, sessionId: string, pageId: string): WorkbookCellChange[] | null {
   const rows = db.prepare(`SELECT version,sheetId,rowIndex,columnIndex,cell,pageId,sessionId,createdBy FROM workbook_cell_changes
@@ -624,7 +639,8 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
           return fail('WORKBOOK_CELL_CONFLICT','该单元格已有新内容，请核对双方内容后再保存',409,current);
         }
       }
-      return recordWorkbookCellChange(row,key,snapshot,cellWithValue(current.cell,value),value,version!,operationId!,operationHash,sessionId,actor);
+      const saved = recordWorkbookCellChange(row,key,snapshot,cellWithValue(current.cell,value),value,version!,operationId!,operationHash,sessionId,actor);
+      return { ...saved, previousCell: current.cell };
     }
     removeExpiredCellLeases(id);
     const lease = getCellLease(id,key);
@@ -800,6 +816,103 @@ export function saveWorkbook(requestActor: Actor, id: string, sessionId: string,
     return readWorkbook(actor, id, sessionId);
   }).immediate();
 }
+
+function workbookGridMatches(first: WorkbookSnapshot, second: WorkbookSnapshot): boolean {
+  return isDeepStrictEqual(first.sheetOrder, second.sheetOrder) && first.sheetOrder.every(id => {
+    const a = first.sheets[id], b = second.sheets[id];
+    return a.rowCount === b.rowCount && a.columnCount === b.columnCount &&
+      isDeepStrictEqual(a.mergeData ?? [], b.mergeData ?? []);
+  });
+}
+
+function mergeWorkbookValue<T>(base: T, current: T, proposed: T, conflict: () => never): T {
+  if (isDeepStrictEqual(base, proposed)) return current;
+  if (isDeepStrictEqual(base, current) || isDeepStrictEqual(current, proposed)) return proposed;
+  return conflict();
+}
+
+function mergeWorkbookRecord<T>(base: Record<string, T> | undefined, current: Record<string, T> | undefined,
+  proposed: Record<string, T> | undefined, merge: (base: T | undefined, current: T | undefined, proposed: T | undefined) => T | undefined): Record<string, T> {
+  const keys = new Set([...Object.keys(base ?? {}), ...Object.keys(current ?? {}), ...Object.keys(proposed ?? {})]);
+  const own = (record: Record<string, T> | undefined, key: string) => record && Object.hasOwn(record, key) ? record[key] : undefined;
+  const entries: [string, T][] = [];
+  for (const key of keys) {
+    const merged = merge(own(base, key), own(current, key), own(proposed, key));
+    if (merged !== undefined) entries.push([key, merged]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function mergeToolCell(base: ICellData | undefined, current: ICellData | undefined, proposed: ICellData | undefined,
+  conflict: () => never): ICellData | undefined {
+  const { s: baseStyle = null, ...baseContent } = base ?? {};
+  const { s: currentStyle = null, ...currentContent } = current ?? {};
+  const { s: proposedStyle = null, ...proposedContent } = proposed ?? {};
+  const style = mergeWorkbookValue(baseStyle, currentStyle, proposedStyle, conflict);
+  const content = mergeWorkbookValue(baseContent, currentContent, proposedContent, conflict);
+  return style ? { ...content, s: style } : Object.keys(content).length ? content : undefined;
+}
+
+function mergeToolsSnapshot(base: WorkbookSnapshot, current: WorkbookSnapshot, proposed: WorkbookSnapshot, conflict: () => never): WorkbookSnapshot {
+  if (!workbookGridMatches(base, current) || !workbookGridMatches(base, proposed)) return conflict();
+  const { sheets: baseSheets, styles: baseStyles, ...baseMetadata } = base;
+  const { sheets: currentSheets, styles: currentStyles, ...currentMetadata } = current;
+  const { sheets: proposedSheets, styles: proposedStyles, ...proposedMetadata } = proposed;
+  const sheets = Object.fromEntries(base.sheetOrder.map(id => {
+    const { cellData: before, ...baseSheet } = baseSheets[id];
+    const { cellData: actual, ...currentSheet } = currentSheets[id];
+    const { cellData: draft, ...proposedSheet } = proposedSheets[id];
+    const cellData = mergeWorkbookRecord<StoredCellData[number]>(before as StoredCellData | undefined,
+      actual as StoredCellData | undefined, draft as StoredCellData | undefined, (baseRow, currentRow, proposedRow) => {
+      const cells = mergeWorkbookRecord<ICellData>(baseRow, currentRow, proposedRow, (a, b, c) => mergeToolCell(a, b, c, conflict));
+      return Object.keys(cells).length ? cells : undefined;
+    });
+    return [id, { ...mergeWorkbookValue(baseSheet, currentSheet, proposedSheet, conflict), cellData }];
+  }));
+  const styles = mergeWorkbookRecord(baseStyles, currentStyles, proposedStyles, (before, actual, draft) => {
+    // A shared style ID also affects other cells that reference it.
+    if (before !== undefined && (!isDeepStrictEqual(before, actual) || !isDeepStrictEqual(before, draft))) return conflict();
+    return mergeWorkbookValue(before, actual, draft, conflict);
+  });
+  return { ...mergeWorkbookValue(baseMetadata, currentMetadata, proposedMetadata, conflict), sheets, styles };
+}
+
+export function saveWorkbookTools(requestActor: Actor, id: string, sessionId: string, body: Record<string, unknown>): WorkbookToolsSave {
+  const proposed = validateWorkbookSnapshot(body.snapshot), baseVersion = validateVersion(body.baseVersion);
+  return db.transaction(() => {
+    const actor = currentWorkbookActor(requestActor, sessionId);
+    const row = getRow(actor, id);
+    assertCategory(actor, row.category, true);
+    if (activeLease(id)) fail('WORKBOOK_LOCKED', '当前有页面正在进行整表编辑', 409, summarizeLock(row, actor, sessionId));
+    const conflict = () => fail('WORKBOOK_VERSION_CONFLICT', '工作簿有并发修改，当前操作已保留。请查看最新内容后重试', 409, { version: row.version });
+    if (baseVersion > row.version) return conflict();
+    const current = versionSnapshot(id, row.version);
+    if (proposed.id !== current.id) fail('VALIDATION_ERROR', '工作簿标识无效');
+    invalidateFormulaCaches(proposed);
+    invalidateFormulaCaches(current);
+    if (isDeepStrictEqual(proposed, current)) return { workbook: readWorkbook(actor, id, sessionId), merged: false };
+    if (current.resources?.some(resource => {
+      if (!protectionResourceNames.has(resource.name)) return false;
+      try { return protectionResourceHasRules(readProtectionResource(resource.data)); }
+      catch { return true; }
+    })) fail('WORKBOOK_CELL_UNSUPPORTED', '包含保护区域的工作簿请使用「整表操作」修改格式或批量内容', 422);
+    const { historyFloor } = getCollaborationRow(id);
+    if (baseVersion < historyFloor) return conflict();
+    const base = baseVersion === row.version ? current : versionSnapshot(id, baseVersion);
+    invalidateFormulaCaches(base);
+    const snapshot = baseVersion === row.version ? proposed : mergeToolsSnapshot(base, current, proposed, conflict);
+    const merged = !isDeepStrictEqual(proposed, snapshot);
+    if (!isDeepStrictEqual(current, snapshot)) {
+      validateWorkbookSnapshot(snapshot);
+      const version = row.version + 1;
+      addVersion(id, version, snapshot, actor, 'save');
+      db.prepare('UPDATE workbooks SET version=?,updatedBy=?,updatedAt=? WHERE id=?').run(version, actor.id, now(), id);
+      setStructuralVersion(id, version);
+    }
+    return { workbook: readWorkbook(actor, id, sessionId), merged };
+  }).immediate();
+}
+
 export function renameWorkbook(requestActor: Actor, id: string, name: string, sessionId?: string) {
   return db.transaction(() => {
     const actor = currentWorkbookActor(requestActor, sessionId);

@@ -3,11 +3,11 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { flushSync } from 'react-dom';
 import BusinessDialog from '@/components/BusinessDialog';
-import type { WorkbookCellState } from '@/lib/workbook-contract';
+import type { WorkbookCellSaveResult, WorkbookCellState } from '@/lib/workbook-contract';
 import { CommandType, LocaleType, createUniver, defaultTheme, mergeLocales, type IWorkbookData } from '@univerjs/presets';
-import { CanceledError, CellValueType, Direction, DOCS_NORMAL_EDITOR_UNIT_ID_KEY, ICommandService, IPermissionService, type ICellData, type IDisposable } from '@univerjs/core';
+import { CanceledError, CellValueType, Direction, DOCS_NORMAL_EDITOR_UNIT_ID_KEY, ICommandService, IUndoRedoService, type ICellData, type IDisposable } from '@univerjs/core';
 import { IRenderManagerService } from '@univerjs/engine-render';
-import { SheetInterceptorService, SetRangeValuesMutation } from '@univerjs/sheets';
+import { SheetInterceptorService, SetRangeValuesMutation, type ISetRangeValuesMutationParams } from '@univerjs/sheets';
 import { IMarkSelectionService, MoveSelectionCommand, ScrollCommand, SetCellEditVisibleOperation, SheetSkeletonManagerService, getViewportByCell } from '@univerjs/sheets-ui';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
@@ -23,7 +23,7 @@ import '@univerjs/preset-sheets-sort/lib/index.css';
 import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
 import { attachPersonalWorkbookFilters, type WorkbookPersonalFilter, type WorkbookPersonalFilterContext } from './workbook-personal-filter';
 import { inlineWorkbookCellValue, newWorkbookOperationId, workbookCellAddress, workbookCellKey, type WorkbookCellValue, type WorkbookCollaborativeLockMarker, type WorkbookCellChange, type WorkbookCellCoordinate, type WorkbookCellInput, type WorkbookCellMove, type WorkbookCellSelection } from './workbook-cell-client';
-import { applyCommittedCells, committedCellOption } from './workbook-editor-collaboration';
+import { applyCommittedCells, committedCellOption, replacementCell } from './workbook-editor-collaboration';
 import { attachWorkbookViewPosition, type WorkbookViewPosition } from './workbook-view-position';
 
 export type { WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './workbook-personal-filter';
@@ -42,8 +42,10 @@ export interface WorkbookEditorCollaboration {
   onDraftChange?(location: WorkbookCellCoordinate | null): void;
   onSelection(location: WorkbookCellSelection | null): void;
   onBlocked?(message: string): void;
+  getToolsBlockReason?(): string | undefined;
+  onToolsChange(snapshot: IWorkbookData): void;
   beginEdit(location: WorkbookCellInput): Promise<WorkbookCellState | null>;
-  commitEdit(input: { location: WorkbookCellInput; baseVersion: number; operationId: string; value: WorkbookCellValue }): Promise<WorkbookCellChange>;
+  commitEdit(input: { location: WorkbookCellInput; baseVersion: number; operationId: string; value: WorkbookCellValue }): Promise<WorkbookCellSaveResult>;
   acceptCellVersion(location: WorkbookCellCoordinate, state: WorkbookCellState): void;
   afterCommit(): void;
   presence: readonly WorkbookCollaborativeLockMarker[];
@@ -81,7 +83,6 @@ const zh = mergeLocales(coreZh, filterZh, sortZh, conditionalFormattingZh, {
   'sheets-filter-ui': { toolbar: { 'smart-toggle-filter-tooltip': '共享筛选' } },
 });
 const localPermissionResource = 'SHEET_AuthzIoMockService_PLUGIN';
-const collaborativeWriteMessage = '批量粘贴、填充及结构调整请使用「整表操作」。';
 const gridSelector = '[data-range-selector], canvas[data-u-comp="render-canvas"]';
 const hiddenCellEditorId = '__editor_' + DOCS_NORMAL_EDITOR_UNIT_ID_KEY;
 const cellDirections = { up: Direction.UP, down: Direction.DOWN, left: Direction.LEFT, right: Direction.RIGHT };
@@ -157,11 +158,11 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const callbacks = useRef({ onChange, onReady, onViewPosition });
   const savedView = useRef(initialViewPosition ?? null);
   const collaborationRef = useRef(collaboration);
-  const permissionService = useRef<IPermissionService | null>(null);
   const syncPresenceMarkers = useRef<(() => void) | null>(null);
   const cursorRef = useRef<{ sheetId: string; row: number; col: number } | null>(null);
   const openCollaborativeEdit = useRef<((input: WorkbookCellInput, cell: ICellData | null, preferText: boolean) => void) | null>(null);
   const applyChangesRef = useRef<WorkbookEditorHandle['applyCollaborativeChanges'] | null>(null);
+  const recordCellUndo = useRef<((saved: WorkbookCellSaveResult) => void) | null>(null);
   const draftRef = useRef<CollaborativeDraft | null>(null);
   const draftController = useRef<WorkbookEditorCollaboration | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -190,7 +191,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const [cellStyle, setCellStyle] = useState<CSSProperties>();
   const [collaborationNotice, setCollaborationNotice] = useState('');
   const collaborative = Boolean(collaboration);
-  const nativeReadonly = readonly || collaborative;
+  const nativeReadonly = collaboration ? collaboration.canEdit !== true : readonly;
 
   useEffect(() => {
     callbacks.current = { onChange, onReady, onViewPosition };
@@ -311,7 +312,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
     const commit = () => controller.commitEdit({
       location: current.location, baseVersion, operationId, value,
     });
-    let committed: WorkbookCellChange;
+    let committed: WorkbookCellSaveResult;
     try {
       try { committed = await commit(); }
       catch (cause) {
@@ -330,7 +331,9 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       return;
     }
     if (!alive.current) return;
-    try { applyChangesRef.current?.([committed]); }
+    try {
+      if (applyChangesRef.current?.([committed.change])) recordCellUndo.current?.(committed);
+    }
     catch { /* The collaboration feed retries applying the saved change. */ }
     const stillFocused = returnFocus && document.activeElement === input.current;
     closeDraft(stillFocused ? move : undefined, stillFocused);
@@ -421,16 +424,24 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       dispose = () => univer.dispose();
       setToolsVisibility.current = visible => {
         const parts = univerAPI.Enum.BuiltInUIPart;
-        univerAPI.setUIVisible(parts.TOOLBAR, visible && !collaborationRef.current).setUIVisible(parts.HEADER, visible);
+        univerAPI.setUIVisible(parts.TOOLBAR, visible).setUIVisible(parts.HEADER, visible);
       };
       const workbook = univerAPI.createWorkbook(durableWorkbookSnapshot(structuredClone(initialData.current)));
       workbookRef.current = workbook;
       alive.current = true;
       durableState.current = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
       const injector = univer.__getInjector();
-      permissionService.current = injector.get(IPermissionService);
       const personalFilters = attachPersonalWorkbookFilters(injector.get(SheetInterceptorService), workbook.getWorkbook());
       const collaborationService = injector.get(ICommandService);
+      const undoRedo = injector.get(IUndoRedoService);
+      recordCellUndo.current = ({ change, previousCell }) => {
+        if (previousCell === undefined || JSON.stringify(previousCell) === JSON.stringify(change.cell)) return;
+        const { sheetId, row, col } = change;
+        const mutation = (cell: ICellData | null) => ({ id: SetRangeValuesMutation.id, params: {
+          unitId: workbook.id, subUnitId: sheetId, cellValue: { [row]: { [col]: replacementCell(cell) } }, isOverrideStyle: true,
+        } satisfies ISetRangeValuesMutationParams });
+        undoRedo.pushUndoRedo({ unitID: workbook.id, undoMutations: [mutation(previousCell)], redoMutations: [mutation(change.cell)] });
+      };
       const renders = injector.get(IRenderManagerService);
       let editorFocus: HTMLElement | null = null;
       let selectionEngaged = false;
@@ -533,13 +544,8 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       const openSelectedCell = (intent: Pick<WorkbookCellInput, 'input' | 'clear'> = {}, pointer = false) => {
         const sheet = workbook.getActiveSheet();
         const active = workbook.getActiveCell();
-        const range = workbook.getActiveRange()?.getRange();
         const cursor = cursorRef.current;
         if (!sheet || !active) return;
-        if (intent.clear && range && (range.startRow !== range.endRow || range.startColumn !== range.endColumn)) {
-          reportCollaborationNotice(collaborativeWriteMessage);
-          return;
-        }
         const sheetId = sheet.getSheetId();
         const fromPointer = pointer && cursor?.sheetId === sheetId;
         const row = fromPointer ? cursor.row : active.getRow();
@@ -563,17 +569,28 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         });
       });
       openNextCell.current = text => openSelectedCell({ input: text });
+      const toolsBlockReason = () => {
+        const controller = collaborationRef.current;
+        if (!controller) return;
+        if (controller.canEdit !== true) return '当前工作簿暂时无法编辑。';
+        return controller.getToolsBlockReason?.();
+      };
       const guardNativeWrite = collaborationService.beforeCommandExecuted((command, options) => {
         if (!collaborationRef.current || options?.[committedCellOption]) return;
         if (command.id === SetCellEditVisibleOperation.id && (command.params as { visible?: boolean } | undefined)?.visible) throw new CanceledError();
-        if (command.type !== CommandType.MUTATION || !command.id.startsWith('sheet.mutation.')) return;
+        if (command.type !== CommandType.MUTATION || options?.fromCollab || options?.onlyLocal || !command.id.startsWith('sheet')) return;
         if (command.id === SetRangeValuesMutation.id && command.params && 'sourceFormulaData' in command.params && command.params.sourceFormulaData) return;
-        throw new CanceledError();
+        const blocked = toolsBlockReason();
+        if (blocked) {
+          if (collaborationRef.current.canEdit === true) reportCollaborationNotice(blocked);
+          throw new CanceledError();
+        }
       });
       const clipboard = univerAPI.addEvent(univerAPI.Event.BeforeClipboardPaste, event => {
-        if (!collaborationRef.current) return;
+        const blocked = toolsBlockReason();
+        if (!blocked) return;
         event.cancel = true;
-        if (collaborationRef.current.canEdit !== false) reportCollaborationNotice(collaborativeWriteMessage);
+        if (collaborationRef.current?.canEdit === true) reportCollaborationNotice(blocked);
       });
       const onDoubleClick = (event: MouseEvent) => {
         if (!collaborationRef.current || collaborationRef.current.canEdit === false || !(event.target instanceof HTMLCanvasElement) || !event.target.closest('[data-range-selector]')) return;
@@ -588,14 +605,10 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         if (collaborationRef.current?.canEdit !== true || !isGridInput(event.target)) return;
         selectionEngaged = true;
         const key = event.key;
-        if ((event.ctrlKey || event.metaKey) && ['v', 'x', 'z', 'y', 'd', 'r'].includes(key.toLowerCase())) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          reportCollaborationNotice(collaborativeWriteMessage);
-          return;
-        }
         if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
         const clear = key === 'Delete' || key === 'Backspace';
+        const range = clear && workbook.getActiveRange()?.getRange();
+        if (range && (range.startRow !== range.endRow || range.startColumn !== range.endColumn)) return;
         const text = Array.from(key).length === 1 ? key : undefined;
         if (!clear && text === undefined && key !== 'F2') return;
         event.preventDefault();
@@ -635,17 +648,27 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
           if (personalFilters.recalculate(sheetId)) refreshRows(sheetId);
         });
       };
+      let nativeSnapshotQueued = false;
       const subscription = univerAPI.addEvent(univerAPI.Event.CommandExecuted, event => {
         if (event.id === SetCellEditVisibleOperation.id) queueMicrotask(() => {
           // Univer clears temporary selection shapes when its native editor opens or closes.
           if (syncPresenceMarkers.current === updatePresenceMarkers) updatePresenceMarkers();
         });
-        if (event.type !== CommandType.MUTATION || event.options?.fromCollab || event.options?.onlyLocal || collaborationRef.current) return;
-        const next = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
-        if (next === durableState.current) return;
-        durableState.current = next;
-        recalculatePersonalFilter();
-        callbacks.current.onChange();
+        if (event.type !== CommandType.MUTATION || event.options?.fromCollab || event.options?.onlyLocal || nativeSnapshotQueued) return;
+        if (collaborationRef.current && (!event.id.startsWith('sheet') || event.options?.[committedCellOption])) return;
+        nativeSnapshotQueued = true;
+        queueMicrotask(() => {
+          nativeSnapshotQueued = false;
+          if (!alive.current) return;
+          const snapshot = durableWorkbookSnapshot(workbook.save());
+          const next = JSON.stringify(snapshot);
+          if (next === durableState.current) return;
+          durableState.current = next;
+          recalculatePersonalFilter();
+          const controller = collaborationRef.current;
+          if (controller) controller.onToolsChange(snapshot);
+          else callbacks.current.onChange();
+        });
       });
       const activateSheet = univerAPI.addEvent(univerAPI.Event.ActiveSheetChanged, () => {
         cursorRef.current = null;
@@ -668,6 +691,8 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
           return false;
         }
         for (const [key, change] of latest) appliedVersions.set(key, change.version);
+        if ([...latest.values()].some(change => change.origin !== 'same-page')) undoRedo.clearUndoRedo(workbook.id);
+        if (latest.size) durableState.current = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
         for (const sheetId of new Set([...latest.values()].map(change => change.sheetId))) {
           try { personalFilters.recalculate(sheetId); } catch { /* The saved value is already applied to the sheet. */ }
           try { refreshRows(sheetId); } catch { /* The grid will redraw on its next render cycle. */ }
@@ -694,6 +719,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         for (const marker of visibleMarkers.values()) disposePresenceMarker(marker);
         syncPresenceMarkers.current = null;
         applyChangesRef.current = null;
+        recordCellUndo.current = null;
         activateSheet.dispose();
         subscription.dispose();
         personalFilters.dispose();
@@ -739,18 +765,12 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
       modeVersion.current += 1;
       callbacks.current.onReady(null);
       workbookRef.current = null;
-      permissionService.current = null;
       setToolsVisibility.current = null;
       dispose?.();
     };
   }, []);
 
   useEffect(() => { syncPresenceMarkers.current?.(); }, [collaboration?.presence]);
-
-  useEffect(() => {
-    // The collaboration layer reports permission errors while the native grid stays read-only.
-    permissionService.current?.setShowComponents(!collaborative);
-  }, [collaborative]);
 
   useEffect(() => {
     setToolsVisibility.current?.(toolsVisible);

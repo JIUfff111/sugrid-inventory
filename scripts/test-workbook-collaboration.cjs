@@ -126,6 +126,37 @@ test('workbook cell collaboration', async t => {
   const { admin, editors, reader, denied, newPage, setAccess, workbook, call, act, claim, select, readChanges, xlsx } = setup(db);
   const [first, second] = editors;
 
+  await t.test('shared toolbar saves preserve independent changes, retain history and fence conflicting writes', async () => {
+    const doc = workbook('共享工具栏', (sheet, snapshot) => {
+      sheet.cellData = { 0: { 0: { v: '原内容', t: 4 } } };
+      snapshot.resources = [{ name: 'SHEET_RANGE_PROTECTION_PLUGIN', data: '' }];
+    });
+    const submit = (page, snapshot, status, code) => call(page, doc, 'collaboration', 'PUT', { body: { baseVersion: doc.version, snapshot }, status, code });
+    const styled = structuredClone(doc.snapshot);
+    styled.sheets[doc.sheetId].cellData[0][0].s = { bl: 1 };
+    const pasted = structuredClone(doc.snapshot);
+    pasted.sheets[doc.sheetId].cellData[0][0].v = '更新内容';
+    pasted.sheets[doc.sheetId].cellData[1] = { 0: { v: '第二行', t: 4 }, 1: { v: '第二列', t: 4 } };
+    await submit(reader, styled, 403, 'FORBIDDEN');
+    const firstSave = await submit(first, styled);
+    assert.equal(firstSave.merged, false);
+    assert.equal((await readChanges(newPage(first.id), doc, doc.version)).reloadOrigin, 'same-account');
+    assert.equal((await readChanges(second, doc, doc.version)).reloadOrigin, 'other-account');
+    assert.equal((await act(second, doc, 'read-cell', 0, 0, { workbookVersion: firstSave.workbook.version })).cell.v, '原内容');
+    const both = await submit(second, pasted);
+    assert.equal(both.merged, true);
+    assert.deepEqual(both.workbook.snapshot.sheets[doc.sheetId].cellData[0][0], { v: '更新内容', t: 4, s: { bl: 1 } });
+    assert.deepEqual(both.workbook.snapshot.sheets[doc.sheetId].cellData[1], pasted.sheets[doc.sheetId].cellData[1]);
+    const conflicting = structuredClone(doc.snapshot);
+    conflicting.sheets[doc.sheetId].cellData[0][0].v = '另一修改';
+    await submit(first, conflicting, 409, 'WORKBOOK_VERSION_CONFLICT');
+    const history = await call(admin, doc, 'history', 'GET');
+    assert.deepEqual(history.items.map(item => item.version), [3, 2, 1]);
+    const lease = await call(first, doc, 'lock', 'POST', { body: {} });
+    await submit(second, pasted, 409, 'WORKBOOK_LOCKED');
+    await call(first, doc, 'lock', 'DELETE', { body: { lockToken: lease.token } });
+  });
+
   await t.test('selection and editing presence is shared before a write without creating an exclusive cell lease', async () => {
     const doc = workbook('共享选区状态', sheet => {
       sheet.mergeData = [{ startRow: 2, endRow: 2, startColumn: 1, endColumn: 2 }];
@@ -187,7 +218,9 @@ test('workbook cell collaboration', async t => {
       act(second, doc, 'save-cell', 1, 1, otherPayload),
     ]);
     assert.notEqual(saved.change.version, other.change.version);
-    assert.deepEqual(await act(first, doc, 'save-cell', 0, 0, firstPayload), saved, 'network retry is idempotent');
+    assert.deepEqual(saved.previousCell, firstDraft.cell, 'undo receives the value before this edit');
+    assert.equal(other.previousCell, null);
+    assert.deepEqual((await act(first, doc, 'save-cell', 0, 0, firstPayload)).change, saved.change, 'network retry is idempotent');
     const proposal = { baseVersion: secondDraft.baseVersion, operationId: randomUUID(), value: '同事二' };
     const conflict = await act(second, doc, 'save-cell', 0, 0, proposal, 409, 'WORKBOOK_CELL_CONFLICT');
     assert.deepEqual(conflict.details, { baseVersion: saved.change.version, cell: saved.change.cell, editorName: 'QA 1' });

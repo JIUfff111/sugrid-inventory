@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { ArrowLeft, Check, Clock3, Download, Ellipsis, ExternalLink, Funnel, History, LoaderCircle, LockKeyhole, Maximize2, Minimize2, PanelTopClose, PanelTopOpen, Save, Sheet } from 'lucide-react';
+import { ArrowLeft, Check, Clock3, Download, Ellipsis, ExternalLink, Funnel, History, LoaderCircle, LockKeyhole, Maximize2, Minimize2, PanelTopClose, PanelTopOpen, Save } from 'lucide-react';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
 import type { WorkbookLock, WorkbookSummary } from '@/lib/workbook-contract';
 
@@ -85,7 +85,7 @@ export default function WorkbookHeader({
   const stateTitle = lockText ? stateLabel + ' · ' + lockText : stateLabel;
   const StatusIcon = readOnly ? LockKeyhole : status === 'saving' ? LoaderCircle : status === 'saved' ? Check : Clock3;
   const statusColor = readOnly ? 'text-ink-soft' : status === 'error' ? 'text-danger' : status === 'saved' ? 'text-success' : 'text-warn';
-  const toolsLabel = editing ? (toolsVisible ? '收起表格工具栏' : '展开表格工具栏') : (toolsVisible ? '收起公式栏' : '展开公式栏');
+  const toolsLabel = toolsVisible ? '收起表格工具栏' : '展开表格工具栏';
 
   return (
     <header className="relative z-20 flex min-h-10 shrink-0 items-center gap-1 rounded-md border border-line bg-white px-1 sm:gap-2 sm:px-2" aria-label="工作簿操作">
@@ -124,10 +124,6 @@ export default function WorkbookHeader({
         </ul>
       </details>}
       {(newerVersion || reloadRequired) && !editing && !dirty && <button type="button" className={iconButton + ' px-1.5 text-xs text-primary sm:px-2'} disabled={busy} onClick={onRefreshVersion}>{newerVersion ? '查看新版' : '更新表格'}</button>}
-      {!editing && onEnterExclusive && <button type="button" className={iconButton + ' gap-1 px-1.5 sm:px-2'} disabled={busy || !!workbook.lock}
-        title="在整表操作中使用格式、批量粘贴和撤销" aria-label="格式与批量操作" onClick={onEnterExclusive}>
-        <Sheet className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs lg:inline">格式与批量操作</span>
-      </button>}
       {onPersonalFilter && <button type="button" className={iconButton + (personalFilterCount ? ' bg-primary/8 text-primary' : '') + ' gap-1 px-1.5 sm:px-2'} disabled={busy} aria-label="个人筛选" title={personalFilterCount ? '个人筛选已启用 · 仅自己可见' : '个人筛选 · 仅自己可见'} onClick={onPersonalFilter}>
         <Funnel className="h-4 w-4" aria-hidden="true" /><span className="hidden text-xs sm:inline">个人筛选</span>
       </button>}
@@ -156,6 +152,7 @@ export default function WorkbookHeader({
             <p className="break-words">{workbook.updatedByName}</p>
             {lockText && <p className="break-words">{lockText}</p>}
           </div>
+          {!editing && onEnterExclusive && <button type="button" className={menuButton} disabled={busy || !!workbook.lock || dirty} onClick={() => closeOptions(onEnterExclusive)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />整表操作</button>}
           {editing && onReleaseEdit && <button type="button" className={menuButton} disabled={busy || status === 'saving'} onClick={() => closeOptions(onReleaseEdit)}><LockKeyhole className="h-4 w-4" aria-hidden="true" />{dirty ? '保存并释放编辑权' : '释放编辑权'}</button>}
           <button type="button" className={menuButton} onClick={() => closeOptions(onHistory)}><History className="h-4 w-4" aria-hidden="true" />历史版本</button>
           {canDownload && <button type="button" className={menuButton} disabled={busy} onClick={() => closeOptions(onExport)}><Download className="h-4 w-4" aria-hidden="true" />{dirty ? '下载当前内容' : '导出 Excel'}</button>}
