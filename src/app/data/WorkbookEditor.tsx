@@ -6,7 +6,7 @@ import { CommandType, LocaleType, createUniver, defaultTheme, mergeLocales, type
 import { CanceledError, CellValueType, Direction, DOCS_NORMAL_EDITOR_UNIT_ID_KEY, ICommandService, IPermissionService, type ICellData, type IDisposable } from '@univerjs/core';
 import { IRenderManagerService } from '@univerjs/engine-render';
 import { SheetInterceptorService, SetRangeValuesMutation } from '@univerjs/sheets';
-import { MoveSelectionCommand, ScrollCommand, SetCellEditVisibleOperation, SheetSkeletonManagerService, getViewportByCell } from '@univerjs/sheets-ui';
+import { IMarkSelectionService, MoveSelectionCommand, ScrollCommand, SetCellEditVisibleOperation, SheetSkeletonManagerService, getViewportByCell } from '@univerjs/sheets-ui';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
 import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort';
@@ -89,10 +89,19 @@ function initialCellText(cell: ICellData | null) {
   return String(cell.v);
 }
 
-function CellLockLabel({ popup }: { popup: { extraProps?: { editorName?: string; address?: string } } }) {
-  const { editorName, address } = popup.extraProps ?? {};
-  return <span className="pointer-events-none block max-w-44 truncate rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-white shadow-sm"
-    aria-hidden="true" title={address + ' · ' + editorName + ' 已占位'}>{editorName}</span>;
+function letClicksReachGrid(label: HTMLSpanElement | null) {
+  const popup = label?.closest<HTMLElement>('[data-u-comp="rect-popup"]');
+  if (popup) popup.style.pointerEvents = 'none';
+}
+
+function CellLockLabel({ popup }: { popup: { extraProps?: { editorName?: string; address?: string; color?: string } } }) {
+  const { editorName, address, color } = popup.extraProps ?? {};
+  return <span ref={letClicksReachGrid} aria-hidden="true" title={`${address} · ${editorName} 已占位`}
+    className="pointer-events-none flex max-w-44 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold leading-4 whitespace-nowrap text-white shadow-sm"
+    style={{ backgroundColor: color }}>
+    <span className="truncate">{editorName}</span>
+    <span className="shrink-0 border-l border-white/50 pl-1">已占位</span>
+  </span>;
 }
 
 /** Univer's local role map belongs to this editor session, not the saved document. */
@@ -109,7 +118,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
   const savedView = useRef(initialViewPosition ?? null);
   const collaborationRef = useRef(collaboration);
   const permissionService = useRef<IPermissionService | null>(null);
-  const syncLockLabels = useRef<(() => void) | null>(null);
+  const syncLockMarkers = useRef<(() => void) | null>(null);
   const cursorRef = useRef<{ sheetId: string; row: number; col: number } | null>(null);
   const openCollaborativeEdit = useRef<((input: WorkbookCellInput, cell: ICellData | null, preferText: boolean) => void) | null>(null);
   const applyChangesRef = useRef<WorkbookEditorHandle['applyCollaborativeChanges'] | null>(null);
@@ -422,34 +431,49 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         workbook, univerAPI, container: target, scrollCommandId: ScrollCommand.id, position: savedView.current,
         onPosition: position => callbacks.current.onViewPosition?.(position),
       });
-      const visibleMarkers = new Map<string, IDisposable>();
-      const updateLockLabels = () => {
+      const markSelections = injector.get(IMarkSelectionService);
+      let markerZIndex = 10_001;
+      const visibleMarkers = new Map<string, { shapeId?: string; label?: IDisposable }>();
+      const disposeLockMarker = (marker: { shapeId?: string; label?: IDisposable }) => {
+        if (marker.shapeId) markSelections.removeShape(marker.shapeId);
+        marker.label?.dispose();
+      };
+      const updateLockMarkers = () => {
         const sheet = workbook.getActiveSheet();
-        if (!sheet) return;
-        const sheetId = sheet.getSheetId();
-        const required = new Set<string>();
-        for (const lock of collaborationRef.current?.locks ?? []) {
-          if (lock.sheetId !== sheetId || lock.row >= sheet.getMaxRows() || lock.col >= sheet.getMaxColumns()) continue;
-          const key = JSON.stringify([sheetId, lock.row, lock.col, lock.editorName]);
-          required.add(key);
-          if (visibleMarkers.has(key)) continue;
-          const marker = sheet.getRange(lock.row, lock.col).attachPopup({
-            componentKey: CellLockLabel,
-            direction: 'top-right',
-            constrainToCanvas: true,
-            hideOnInvisible: true,
-            showOnSelectionMoving: true,
-            extraProps: { editorName: lock.editorName, address: workbookCellAddress(lock.row, lock.col) },
-          });
-          if (marker) visibleMarkers.set(key, marker);
+        const required = new Map<string, WorkbookCollaborativeLockMarker>();
+        if (sheet) for (const lock of collaborationRef.current?.locks ?? []) {
+          if (lock.sheetId !== sheet.getSheetId() || lock.row < 0 || lock.col < 0 || lock.row >= sheet.getMaxRows() || lock.col >= sheet.getMaxColumns()) continue;
+          required.set(JSON.stringify([workbookCellKey(lock), lock.editorName, lock.color]), lock);
         }
         for (const [key, marker] of visibleMarkers) {
           if (required.has(key)) continue;
-          marker.dispose();
+          disposeLockMarker(marker);
           visibleMarkers.delete(key);
         }
+        if (!sheet) return;
+        let refreshShapes = false;
+        for (const [key, lock] of required) {
+          const marker = visibleMarkers.get(key) ?? {};
+          const range = sheet.getRange(lock.row, lock.col);
+          if (!marker.shapeId || !markSelections.getShapeMap().has(marker.shapeId)) {
+            // Univer derives each canvas selection's object keys from its z-index.
+            marker.shapeId = markSelections.addShapeWithNoFresh({ range: range.getRange(), primary: null,
+              style: { stroke: lock.color, strokeWidth: 2, fill: `${lock.color}14`, widgets: {} } }, [], markerZIndex++) ?? undefined;
+            if (marker.shapeId) refreshShapes = true;
+          }
+          marker.label ??= range.attachPopup({
+            componentKey: CellLockLabel,
+            direction: 'vertical-right',
+            constrainToCanvas: true,
+            hideOnInvisible: true,
+            showOnSelectionMoving: true,
+            extraProps: { editorName: lock.editorName, address: workbookCellAddress(lock.row, lock.col), color: lock.color },
+          }) ?? undefined;
+          visibleMarkers.set(key, marker);
+        }
+        if (refreshShapes) markSelections.refreshShapes();
       };
-      syncLockLabels.current = updateLockLabels;
+      syncLockMarkers.current = updateLockMarkers;
       const openSelectedCell = (intent: Pick<WorkbookCellInput, 'input' | 'clear'> = {}, pointer = false) => {
         const sheet = workbook.getActiveSheet();
         const active = workbook.getActiveCell();
@@ -561,6 +585,10 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         });
       };
       const subscription = univerAPI.addEvent(univerAPI.Event.CommandExecuted, event => {
+        if (event.id === SetCellEditVisibleOperation.id) queueMicrotask(() => {
+          // Univer clears temporary selection shapes when its native editor opens or closes.
+          if (syncLockMarkers.current === updateLockMarkers) updateLockMarkers();
+        });
         if (event.type !== CommandType.MUTATION || event.options?.fromCollab || event.options?.onlyLocal || collaborationRef.current) return;
         const next = JSON.stringify(durableWorkbookSnapshot(workbook.save()));
         if (next === durableState.current) return;
@@ -572,7 +600,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         cursorRef.current = null;
         if (draftRef.current) void submitCollaborativeEdit();
         recalculatePersonalFilter();
-        updateLockLabels();
+        updateLockMarkers();
         emitSelection();
       });
       const appliedVersions = new Map<string, number>();
@@ -612,8 +640,8 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
         pointer.dispose();
         clipboard.dispose();
         guardNativeWrite.dispose();
-        for (const marker of visibleMarkers.values()) marker.dispose();
-        syncLockLabels.current = null;
+        for (const marker of visibleMarkers.values()) disposeLockMarker(marker);
+        syncLockMarkers.current = null;
         applyChangesRef.current = null;
         activateSheet.dispose();
         subscription.dispose();
@@ -646,7 +674,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
           const sheetId = filter?.sheetId ?? workbook.getActiveSheet()?.getSheetId();
           if (!sheetId || !personalFilters.set(sheetId, filter)) return false;
           refreshRows(sheetId);
-          updateLockLabels();
+          updateLockMarkers();
           return true;
         },
       });
@@ -673,7 +701,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
     };
   }, []);
 
-  useEffect(() => { syncLockLabels.current?.(); }, [collaboration?.locks]);
+  useEffect(() => { syncLockMarkers.current?.(); }, [collaboration?.locks]);
 
   useEffect(() => {
     // The collaboration layer reports permission errors while the native grid stays read-only.

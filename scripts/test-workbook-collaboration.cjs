@@ -195,6 +195,43 @@ test('workbook cell collaboration', async t => {
     assert(!serialized.includes(sessionId), 'responses do not expose the submitter’s session identifier');
   });
 
+  await t.test('lock color keys identify the same collaborator within a workbook without exposing identifiers', async t => {
+    const [owner, sameName] = editors.slice(2, 4);
+    const rename = db.prepare('UPDATE users SET realName=? WHERE id=?');
+    const getName = db.prepare('SELECT realName FROM users WHERE id=?');
+    const originalNames = [owner, sameName].map(page => getName.get(page.id).realName);
+    t.after(() => [owner, sameName].forEach((page, index) => rename.run(originalNames[index], page.id)));
+    rename.run('QA 同名', owner.id);
+    rename.run('QA 同名', sameName.id);
+    const ownerOtherPage = newPage(owner.id);
+    const doc = workbook('同名协作者的占位颜色');
+    const otherDoc = workbook('另一份工作簿的占位颜色');
+    await select(owner, doc, 1, 0);
+    await select(ownerOtherPage, doc, 2, 0);
+    await select(sameName, doc, 3, 0);
+    await select(owner, otherDoc, 1, 0);
+
+    const feed = await readChanges(first, doc, doc.version);
+    const ownerLock = feed.locks.find(lock => lock.row === 1);
+    const otherPageLock = feed.locks.find(lock => lock.row === 2);
+    const sameNameLock = feed.locks.find(lock => lock.row === 3);
+    assert.equal(feed.locks.length, 3);
+    assert.match(ownerLock.colorKey, /^[a-f0-9]{12}$/u);
+    assert.equal(ownerLock.colorKey, otherPageLock.colorKey);
+    assert.equal(ownerLock.editorName, sameNameLock.editorName);
+    assert.notEqual(ownerLock.colorKey, sameNameLock.colorKey);
+    assert.notEqual(ownerLock.colorKey, (await readChanges(first, otherDoc, otherDoc.version)).locks[0].colorKey);
+
+    const conflict = await select(ownerOtherPage, doc, 1, 0, {}, 409, 'WORKBOOK_CELL_LOCKED');
+    assert.equal(conflict.details.owner, 'same-account');
+    assert.equal(conflict.details.colorKey, ownerLock.colorKey);
+    const sessionIds = db.prepare('SELECT sessionId FROM workbook_cell_leases WHERE workbookId=?').all(doc.id);
+    const serialized = JSON.stringify([feed.locks, conflict.details]);
+    for (const identifier of [owner.id, sameName.id, owner.pageId, ownerOtherPage.pageId, sameName.pageId, ...sessionIds.map(lease => lease.sessionId)]) {
+      assert(!serialized.includes(identifier));
+    }
+  });
+
   await t.test('one coordinate is exclusive across users, tabs and sessions, then can be claimed again', async () => {
     const doc = workbook('同格编辑权交接');
     const sameTabSession = { ...first, pageId: randomUUID() };

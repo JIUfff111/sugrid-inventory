@@ -14,7 +14,7 @@ import type { WorkbookEditorCollaboration, WorkbookEditorHandle, WorkbookPersona
 import WorkbookHeader, { workbookLockText, type WorkbookSaveStatus } from './WorkbookHeader';
 import WorkbookPersonalFilterDialog from './WorkbookPersonalFilterDialog';
 import type { WorkbookCellCoordinate } from './workbook-cell-client';
-import { newWorkbookOperationId, planWorkbookCellSync, workbookCellAddress, workbookCellKey } from './workbook-cell-client';
+import { newWorkbookOperationId, planWorkbookCellSync, workbookCellAddress, workbookCellKey, workbookCollaboratorColor } from './workbook-cell-client';
 import { clearWorkbookView, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition } from './workbook-view-position';
 
 const WorkbookEditor = dynamic(() => import('./WorkbookEditor'), {
@@ -727,6 +727,7 @@ export default function DataPage() {
     row: lock.row,
     col: lock.col,
     editorName: lock.owner === 'same-account' ? '你的另一个页面' : lock.editorName,
+    color: workbookCollaboratorColor(lock.colorKey),
   }));
   const collaborationProps: WorkbookEditorCollaboration | undefined = detail && !lease ? {
     canEdit: canCollaborate && !detail.lock && !collaborationStatus?.exclusiveLock && !collaborationStatus?.requiresReload && !busy,
@@ -864,8 +865,10 @@ export default function DataPage() {
       <WorkbookHeader workbook={detail} status={saveStatus} dirty={dirty} editing={Boolean(lease) && access.access === 'edit'}
         canEdit={access.access === 'edit' && !detail.lock}
         canDownload={access.canDownload} busy={opening || busy || releasing} toolsVisible={visibleTools} fullscreen={fullscreen}
-        collaborativeMode={canCollaborate && !detail.lock} occupiedCells={cellMarkers.map(lock =>
-          (detail.snapshot.sheets[lock.sheetId]?.name ?? '工作表') + ' ' + workbookCellAddress(lock.row, lock.col) + ' · ' + lock.editorName)}
+        collaborativeMode={canCollaborate && !detail.lock} occupiedCells={cellMarkers.map(lock => ({
+          key: workbookCellKey(lock), editorName: lock.editorName, color: lock.color,
+          sheetName: detail.snapshot.sheets[lock.sheetId]?.name ?? '工作表', address: workbookCellAddress(lock.row, lock.col),
+        }))}
         onEnterExclusive={access.access === 'edit' ? () => {
           if (cellDraft || cellRequesting.current) {
             setNotice({ message: '请按 Enter 提交或按 Esc 取消当前单元格，再打开整表操作。', error: true });

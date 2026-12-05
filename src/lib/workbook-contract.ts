@@ -26,6 +26,7 @@ export type WorkbookCellLock = {
   row: number;
   col: number;
   editorName: string;
+  colorKey: string;
   expiresAt: string;
   owner: 'self' | 'same-account' | 'other';
 };

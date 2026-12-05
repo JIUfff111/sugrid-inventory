@@ -315,9 +315,17 @@ function assertPlainCollaborationCell(cell: ICellData|null) {
     fail('WORKBOOK_CELL_UNSUPPORTED', '含公式、富文本或其他高级属性的单元格暂不能通过并行编辑修改',422);
   }
 }
-function collaborationCellLock(row: CellLeaseRow & { sheetId: string; rowIndex: number; columnIndex: number; editorName: string }, actor: Actor, sessionId: string, pageId: string): WorkbookCellLock {
+function collaborationCellLock(workbookId: string, row: CellLeaseRow & { sheetId: string; rowIndex: number; columnIndex: number; editorName: string }, actor: Actor, sessionId: string, pageId: string): WorkbookCellLock {
   const owner = row.userId !== actor.id ? 'other' : row.sessionId !== sessionId ? 'same-account' : 'self';
-  return { sheetId: row.sheetId, row: row.rowIndex, col: row.columnIndex, editorName: row.editorName, expiresAt: row.expiresAt, owner: owner === 'self' && row.pageId === pageId ? 'self' : owner === 'self' ? 'same-account' : owner };
+  return {
+    sheetId: row.sheetId,
+    row: row.rowIndex,
+    col: row.columnIndex,
+    editorName: row.editorName,
+    colorKey: hash(JSON.stringify(['workbook-collaborator-color', workbookId, row.userId])).slice(0, 12),
+    expiresAt: row.expiresAt,
+    owner: owner === 'self' && row.pageId === pageId ? 'self' : owner === 'self' ? 'same-account' : owner,
+  };
 }
 export function getWorkbookCollaborationState(requestActor: Actor, id: string, sessionId: string, sinceValue: unknown, pageIdValue: unknown): WorkbookCollaborationState {
   if (!Number.isSafeInteger(sinceValue) || Number(sinceValue) < 0) return fail('VALIDATION_ERROR', '同步版本号无效');
@@ -334,7 +342,7 @@ export function getWorkbookCollaborationState(requestActor: Actor, id: string, s
       .all(id,time,time,summaryRow.category) as (CellLeaseRow & {sheetId:string;rowIndex:number;columnIndex:number;editorName:string})[];
     const exclusiveLock = summarizeLock(summaryRow,actor,sessionId);
     const locks = leases.filter(lease => lease.userId !== actor.id || lease.sessionId !== sessionId || lease.pageId !== pageId)
-      .map(lease => collaborationCellLock(lease,actor,sessionId,pageId));
+      .map(lease => collaborationCellLock(id,lease,actor,sessionId,pageId));
     const changes = requiresReload ? null : readCellChanges(id,since,summaryRow.version,actor.id,sessionId,pageId);
     return {version:summaryRow.version,structuralVersion:state.structuralVersion,locks,changes:changes ?? [],requiresReload:changes === null,exclusiveLock};
   })();
@@ -444,7 +452,7 @@ export function applyWorkbookCollaborationAction(requestActor: Actor, id: string
       if (previousToken) releasePreviousCellLease(id,key,actor,sessionId,previousToken);
       try {
         const ownSelection = selecting && lease?.userId === actor.id && lease.sessionId === sessionId && lease.pageId === key.pageId;
-        if (lease && !ownSelection) fail('WORKBOOK_CELL_LOCKED','该单元格正在编辑',409,collaborationCellLock(lease,actor,sessionId,key.pageId));
+        if (lease && !ownSelection) fail('WORKBOOK_CELL_LOCKED','该单元格正在编辑',409,collaborationCellLock(id,lease,actor,sessionId,key.pageId));
         if (selecting && db.prepare(`SELECT 1 FROM workbook_cell_leases WHERE workbookId=? AND userId=? AND sessionId=? AND pageId=?
           AND (sheetId<>? OR rowIndex<>? OR columnIndex<>?)`).get(id,actor.id,sessionId,key.pageId,key.sheetId,key.row,key.col)) {
           fail('WORKBOOK_CELL_LOCK_LOST','页面的单元格占位已更换，请重新选择',409);

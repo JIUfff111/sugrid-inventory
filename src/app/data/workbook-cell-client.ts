@@ -12,14 +12,29 @@ export type WorkbookCellInput = WorkbookCellCoordinate & {
   clear?: boolean;
 };
 
-export type WorkbookCollaborativeLockMarker = {
-  sheetId: string;
-  row: number;
-  col: number;
+export type WorkbookCollaborativeLockMarker = WorkbookCellCoordinate & {
   editorName: string;
+  color: string;
 };
 
 export type WorkbookCellMove = 'down' | 'up' | 'left' | 'right';
+
+export function workbookCollaboratorColor(colorKey?: string): string {
+  const colorSeed = Number.parseInt(colorKey?.slice(0, 8) ?? '', 16);
+  if (!Number.isFinite(colorSeed)) return '#215175';
+  const hue = colorSeed % 360 / 30;
+  const shade = Math.floor(colorSeed / 360);
+  const saturation = (56 + shade % 13) / 100;
+  // Keep white text legible on every collaborator color, including yellow and green.
+  const lightness = (24 + Math.floor(shade / 13) % 5) / 100;
+  const amplitude = saturation * lightness;
+  const channels = [0, 8, 4].map(offset => {
+    const phase = (offset + hue) % 12;
+    const component = lightness - amplitude * Math.max(-1, Math.min(phase - 3, 9 - phase, 1));
+    return Math.round(255 * component).toString(16).padStart(2, '0');
+  });
+  return '#' + channels.join('');
+}
 
 export function workbookCellKey({ sheetId, row, col }: WorkbookCellCoordinate): string {
   return JSON.stringify([sheetId, row, col]);

@@ -28,7 +28,7 @@ let workspaceSearch;
 let workspaceHref;
 const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
-const { planWorkbookCellSync, workbookCellKey } = load('src/app/data/workbook-cell-client.ts', {});
+const { planWorkbookCellSync, workbookCellKey, workbookCollaboratorColor } = load('src/app/data/workbook-cell-client.ts', {});
 const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
 const DataPage = load('src/app/data/page.tsx', {
   'next/dynamic': { __esModule: true, default: () => noop },
@@ -123,11 +123,31 @@ const structuralUpdate = renderHeader({ editing: false, reloadRequired: true, on
 assert.match(structuralUpdate, /更新表格/);
 assert.doesNotMatch(structuralUpdate, /查看新版/);
 assert.doesNotMatch(renderHeader({ editing: false, dirty: true, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
-const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, occupiedCells: ['每日记录 B7 · QA 同事'] });
+const firstColor = workbookCollaboratorColor('12345678abcdef');
+const secondColor = workbookCollaboratorColor('e3bc4567abcd');
+assert.equal(workbookCollaboratorColor('12345678abcdef'), firstColor);
+assert.notEqual(firstColor, secondColor);
+for (let hue = 0; hue < 360; hue++) {
+  const brightest = 360 * (4 * 13 + 12) + hue;
+  const color = workbookCollaboratorColor(brightest.toString(16).padStart(8, '0'));
+  const channels = color.slice(1).match(/../g).map(pair => parseInt(pair, 16) / 255);
+  const [red, green, blue] = channels.map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+  const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  assert.ok(1.05 / (luminance + 0.05) >= 4.5, `white labels must remain readable on ${color}`);
+}
+const occupiedCells = [
+  { key: 'daily-B7', sheetName: '每日记录', address: 'B7', editorName: 'QA 同事', color: firstColor },
+  { key: 'follow-D9', sheetName: '跟进', address: 'D9', editorName: '你的另一个页面', color: secondColor },
+];
+const viewingCollaboration = renderHeader({ editing: false, canEdit: true, collaborativeMode: true, onEnterExclusive: noop, occupiedCells });
 assert.match(viewingCollaboration, /协作编辑/);
 assert.match(viewingCollaboration, /整表操作/);
-assert.match(viewingCollaboration, /每日记录 B7 · QA 同事/);
-assert.match(viewingCollaboration, /1 格已占位/);
+assert.match(viewingCollaboration, /aria-label="2 格已占位，QA 同事 · 每日记录 B7"/);
+assert.match(viewingCollaboration, /aria-label="已占位的单元格"/);
+assert.match(viewingCollaboration, /你的另一个页面.*跟进 D9/);
+assert.ok(viewingCollaboration.includes(`background-color:${firstColor}`));
+assert.ok(viewingCollaboration.includes(`background-color:${secondColor}`));
+assert.doesNotMatch(renderHeader({ editing: false }), /格已占位/);
 assert.doesNotMatch(viewingCollaboration, /取得编辑权|开始编辑|退出协作/);
 assert.match(renderHeader({ editing: false, canEdit: true }), /可编辑/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
