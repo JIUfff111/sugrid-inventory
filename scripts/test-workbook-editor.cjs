@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
 const ts = require('typescript');
-const { ICommandService, Univer, UniverInstanceType } = require('@univerjs/core');
+const { CellValueType, CustomCommandExecutionError, ICommandService, LocaleType, Univer, UniverInstanceType } = require('@univerjs/core');
 const { FUniver } = require('@univerjs/core/facade');
-const { SetRangeValuesMutation, SheetInterceptorService, UniverSheetsPlugin } = require('@univerjs/sheets');
+const { SetRangeValuesCommand, SetRangeValuesMutation, SheetInterceptorService, UniverSheetsPlugin } = require('@univerjs/sheets');
 const { SHEET_FILTER_SNAPSHOT_ID, UniverSheetsFilterPlugin } = require('@univerjs/sheets-filter');
 require('@univerjs/sheets/facade');
 
@@ -27,7 +27,7 @@ function load(file, overrides = {}) {
 }
 const personalFilter = load('workbook-personal-filter.ts');
 const cellClient = load('workbook-cell-client.ts');
-const { applyCommittedCells } = load('workbook-editor-collaboration.ts');
+const { applyCommittedCells, committedCellOption } = load('workbook-editor-collaboration.ts');
 const preset = () => ({});
 const { durableWorkbookSnapshot } = load('WorkbookEditor.tsx', {
   '@/components/BusinessDialog': { __esModule: true, default: () => null },
@@ -57,14 +57,14 @@ assert.equal(source.resources.length, 2, 'live Univer state is not mutated');
 assert.equal(durableWorkbookSnapshot(durable), durable, 'clean snapshots do not receive unnecessary copies');
 
 function openFixture(initial) {
-  const univer = new Univer();
+  const univer = new Univer({ locale: LocaleType.EN_US, locales: { [LocaleType.EN_US]: {} } });
   univer.registerPlugin(UniverSheetsPlugin);
   univer.registerPlugin(UniverSheetsFilterPlugin);
   const workbook = univer.createUnit(UniverInstanceType.UNIVER_SHEET, structuredClone(initial));
   const facade = FUniver.newAPI(univer).getWorkbook(workbook.getUnitId());
   const injector = univer.__getInjector();
   const filters = personalFilter.attachPersonalWorkbookFilters(injector.get(SheetInterceptorService), workbook);
-  return { workbook, filters, commands: injector.get(ICommandService), save: () => durableWorkbookSnapshot(facade.save()), dispose() { filters.dispose(); univer.dispose(); } };
+  return { workbook, facade, filters, commands: injector.get(ICommandService), save: () => durableWorkbookSnapshot(facade.save()), dispose() { filters.dispose(); univer.dispose(); } };
 }
 
 const fixture = {
@@ -119,8 +119,12 @@ try {
   assert.equal(sheet.getRowVisible(3), false, 'clearing a personal filter keeps the shared filter');
   assert.deepEqual(first.save(), saved);
 
+  second.facade.setEditable(false);
+  assert.equal(second.commands.syncExecuteCommand(SetRangeValuesCommand.id, {
+    unitId: fixture.id, subUnitId: 'sheet', range: { startRow: 1, endRow: 1, startColumn: 1, endColumn: 1 }, value: { v: 'Blocked' },
+  }), false, 'native input is blocked in the collaborative grid');
   const changes = [
-    { sheetId: 'sheet', row: 1, col: 1, version: 10, cell: { v: 'Grape', t: 1 } },
+    { sheetId: 'sheet', row: 1, col: 1, version: 10, cell: { v: 'Grape', t: CellValueType.FORCE_STRING } },
     { sheetId: 'sheet2', row: 1, col: 1, version: 11, cell: null },
   ];
   assert.equal(applyCommittedCells(second.commands, second.workbook, changes), true);
@@ -128,7 +132,7 @@ try {
   assert.equal(second.save().sheets.sheet2.cellData[1]?.[1], undefined);
   assert.equal(first.save().sheets.sheet.cellData[1][1].v, 'Apple');
   assert.deepEqual(second.save().resources, baseline.resources);
-  const laterChange = [{ ...changes[0], version: 12, cell: { v: 'Apricot', t: 1 } }];
+  const laterChange = [{ ...changes[0], version: 12, cell: { v: 'response QA', t: CellValueType.FORCE_STRING } }];
   assert.equal(applyCommittedCells({ syncExecuteCommand() { return false; } }, second.workbook, laterChange), false,
     'a locally refused write needs a fresh server snapshot');
   assert.equal(applyCommittedCells({ syncExecuteCommand() { throw new Error('permission rejected locally'); } }, second.workbook, laterChange), false,
@@ -138,9 +142,29 @@ try {
     { ...changes[1], row: 9999 },
   ]), false);
   assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'Grape');
-  const failingRender = { syncExecuteCommand(...args) { second.commands.syncExecuteCommand(...args); throw new Error('render failed'); } };
-  assert.equal(applyCommittedCells(failingRender, second.workbook, laterChange), true);
-  assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'Apricot');
+  let receivedOptions;
+  const failingRender = second.commands.onCommandExecuted((command, options) => {
+    if (command.id !== SetRangeValuesMutation.id) return;
+    receivedOptions = options;
+    throw new Error('render failed');
+  });
+  assert.equal(applyCommittedCells(second.commands, second.workbook, laterChange), true,
+    'a text commit remains applied when a render listener throws after the write');
+  assert.equal(receivedOptions[committedCellOption], true);
+  assert.equal(receivedOptions.fromCollab, true);
+  assert.equal(second.save().sheets.sheet.cellData[1][1].v, 'response QA');
+  failingRender.dispose();
+
+  const canceledRender = second.commands.onCommandExecuted(command => {
+    if (command.id === SetRangeValuesMutation.id) throw new CustomCommandExecutionError('render canceled');
+  });
+  const booleanChange = { ...changes[0], version: 13, cell: { v: false, t: CellValueType.BOOLEAN } };
+  assert.equal(applyCommittedCells(second.commands, second.workbook, [booleanChange]), true,
+    'a false command result after writing a boolean still reflects the server value');
+  assert.deepEqual(second.save().sheets.sheet.cellData[1][1], { v: 0, t: CellValueType.BOOLEAN });
+  assert.equal(applyCommittedCells(second.commands, second.workbook, [{ ...booleanChange, version: 14, cell: null }]), true);
+  assert.equal(second.save().sheets.sheet.cellData[1]?.[1], undefined);
+  canceledRender.dispose();
   assert.equal(cellClient.workbookCellAddress(10, 26), 'AA11');
   assert.equal(cellClient.inlineWorkbookCellValue('000123', false), '000123');
   assert.equal(cellClient.inlineWorkbookCellValue('1234567891234567', false), '1234567891234567');
