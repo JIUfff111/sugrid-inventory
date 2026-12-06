@@ -1,9 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, ExternalLink, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus, RefreshCw, Search, Upload } from 'lucide-react';
 import BusinessDialog from '@/components/BusinessDialog';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
@@ -13,7 +13,9 @@ import type { WorkbookCellChange, WorkbookCellSaveResult, WorkbookCellState, Wor
 import { mapWorkbookToolIndex, workbookToolAxisChanges } from '@/lib/workbook-tool-coordinates';
 import type { WorkbookEditorCollaboration, WorkbookEditorHandle, WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './WorkbookEditor';
 import WorkbookHeader, { workbookLockText, type WorkbookSaveStatus } from './WorkbookHeader';
+import WorkbookListActions from './WorkbookListActions';
 import WorkbookPersonalFilterDialog from './WorkbookPersonalFilterDialog';
+import { closeDisclosureMenuOnOutsidePointer, isWorkbookSaveShortcut } from './workbook-ui-interactions';
 import type { WorkbookCellCoordinate, WorkbookCellSelection } from './workbook-cell-client';
 import { createWorkbookToolSyncGate, groupWorkbookReplay, newWorkbookOperationId, planWorkbookCellSync, workbookCellAddress, workbookCellKey, workbookCollaboratorColor } from './workbook-cell-client';
 import { clearWorkbookView, readWorkbookView, rememberWorkbookDocument, writeWorkbookViewPosition } from './workbook-view-position';
@@ -36,6 +38,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 const json = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const fileName = (value: string) => value.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100) || '工作簿';
 const workbookTabHref = (id: string) => `/data?workbook=${encodeURIComponent(id)}`;
+const workbookCategoryTabId = (category: WorkbookCategory) => `workbook-category-${category}`;
+const workbookCategoryPanelId = 'workbook-panel';
 const workbookApi = (id: string) => '/api/workbooks/' + encodeURIComponent(id);
 const cellApi = (id: string) => workbookApi(id) + '/collaboration';
 const cellBody = ({ sheetId, row, col }: WorkbookCellCoordinate, pageId: string) => ({ sheetId, row, col, pageId });
@@ -256,6 +260,17 @@ export default function DataPage() {
     const timer = window.setTimeout(() => setNotice(null), notice.error ? 7000 : 5000);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  useEffect(() => {
+    const closeListMenus = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return;
+      document.querySelectorAll<HTMLDetailsElement>('[data-workbook-list-menu]').forEach(menu => {
+        closeDisclosureMenuOnOutsidePointer(menu, event.target);
+      });
+    };
+    window.addEventListener('pointerdown', closeListMenus);
+    return () => window.removeEventListener('pointerdown', closeListMenus);
+  }, []);
 
   useEffect(() => {
     alive.current = true;
@@ -534,6 +549,21 @@ export default function DataPage() {
     setQuery('');
     setRecycle(false);
   });
+  const handleCategoryKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | undefined;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % allowed.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + allowed.length) % allowed.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = allowed.length - 1;
+    if (nextIndex === undefined) return;
+
+    const nextCategory = allowed[nextIndex];
+    if (!nextCategory) return;
+    event.preventDefault();
+    const tablist = event.currentTarget.closest<HTMLElement>('[role="tablist"]');
+    switchCategory(nextCategory);
+    window.requestAnimationFrame(() => tablist?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus());
+  };
   const onChanged = () => {
     if (!leaseRef.current || !editor.current) return;
     editSequence.current += 1;
@@ -664,11 +694,10 @@ export default function DataPage() {
   useEffect(() => {
     if (!active || access.access !== 'edit') return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-        event.preventDefault();
-        if (lease) void save();
-        else if (!toolsConflict) void saveTools();
-      }
+      if (!isWorkbookSaveShortcut(event)) return;
+      event.preventDefault();
+      if (lease) void save();
+      else if (!toolsConflict) void saveTools();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -992,9 +1021,15 @@ export default function DataPage() {
   return <div className={detail ? `flex h-full min-h-0 flex-col${fullscreen ? ' workbook-fullscreen' : ''}` : 'mx-auto flex h-full min-h-[420px] max-w-[1800px] flex-col gap-3 px-2 py-3 sm:px-4 sm:py-4 lg:px-6 lg:py-5'}>
     {!detail && <>
       <h1 className="shrink-0 text-xl font-semibold text-ink-deep">数据</h1>
-      <nav aria-label="数据分类" className="flex shrink-0 gap-1 border-b border-line/70">
-        {allowed.map(item => <button key={item} type="button" role="tab" aria-selected={category === item} onClick={() => switchCategory(item)}
-          className={`border-b-2 px-4 py-2.5 text-sm font-medium ${category === item ? 'border-primary text-primary' : 'border-transparent text-ink-soft hover:text-ink-deep'}`}>{WORKBOOK_CATEGORY_LABELS[item]}</button>)}
+      <nav aria-label="数据分类" className="shrink-0 border-b border-line/70">
+        {allowed.length > 1 ? <div role="tablist" aria-orientation="horizontal" className="flex gap-1">
+          {allowed.map((item, index) => <button key={item} id={workbookCategoryTabId(item)} type="button" role="tab"
+            aria-selected={category === item} aria-controls={workbookCategoryPanelId} tabIndex={category === item ? 0 : -1}
+            onClick={() => switchCategory(item)} onKeyDown={event => handleCategoryKeyDown(event, index)}
+            className={`border-b-2 px-4 py-3 text-sm font-medium ${category === item ? 'border-primary text-primary' : 'border-transparent text-ink-soft hover:text-ink-deep'}`}>
+            {WORKBOOK_CATEGORY_LABELS[item]}
+          </button>)}
+        </div> : <p className="px-4 py-3 text-sm font-medium text-ink-deep">{WORKBOOK_CATEGORY_LABELS[category]}</p>}
       </nav>
     </>}
     {detail && access.access === 'none' ? <div className="glass p-5">
@@ -1045,36 +1080,48 @@ export default function DataPage() {
           {user?.role === 'admin' && lease && item.version !== detail.version && <button type="button" className="btn-ghost" disabled={busy || dirty} onClick={() => setConfirmAction({ title: `恢复版本 ${item.version}？`, message: '恢复后会生成新版本。请先保存当前修改。', action: () => void restoreVersion(item.version) })}>恢复</button>}
         </div>)}{!history.length && <p className="py-5 text-center text-ink-soft">暂无历史版本</p>}{dirty && <p className="text-warn">请先保存当前修改，再恢复历史版本。</p>}</div>
       </BusinessDialog>}
-    </section> : <section className="glass flex min-h-0 flex-1 flex-col overflow-hidden">
+    </section> : <section id={allowed.length > 1 ? workbookCategoryPanelId : undefined}
+      role={allowed.length > 1 ? 'tabpanel' : undefined} aria-labelledby={allowed.length > 1 ? workbookCategoryTabId(category) : undefined}
+      tabIndex={allowed.length > 1 ? 0 : undefined} className="glass flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line/70 p-4">
         <div className="relative min-w-48 flex-1"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-soft" />
           <input value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} aria-label="搜索工作簿名称" placeholder="搜索工作簿名称" className="input w-full pl-9" /></div>
-        {user?.role === 'admin' && <button type="button" className={`btn-ghost text-xs ${recycle ? 'text-primary' : ''}`} onClick={() => { setRecycle(current => !current); setPage(1); }}>{recycle ? '返回工作簿' : '回收站'}</button>}
-        <button type="button" className="btn-ghost p-2" aria-label="刷新工作簿列表" onClick={() => setListVersion(current => current + 1)}><RefreshCw className="h-4 w-4" /></button>
-        {!recycle && permission.access === 'edit' && <><button type="button" className="btn-primary inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => { setName(''); setDialog({ mode: 'create' }); }}><Plus className="h-4 w-4" />新建文档</button>
-          <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-xs" disabled={busy} onClick={() => fileInput.current?.click()}><Upload className="h-4 w-4" />导入 Excel</button>
+        {user?.role === 'admin' && <button type="button" className={`btn-ghost min-h-11 px-3 text-xs ${recycle ? 'text-primary' : ''}`} onClick={() => { setRecycle(current => !current); setPage(1); }}>{recycle ? '返回工作簿' : '回收站'}</button>}
+        <button type="button" className="btn-ghost inline-flex min-h-11 min-w-11 items-center justify-center" aria-label="刷新工作簿列表" onClick={() => setListVersion(current => current + 1)}><RefreshCw className="h-4 w-4" aria-hidden="true" /></button>
+        {!recycle && permission.access === 'edit' && <><button type="button" className="btn-primary inline-flex min-h-11 items-center gap-1.5 text-xs" disabled={busy} onClick={() => { setName(''); setDialog({ mode: 'create' }); }}><Plus className="h-4 w-4" />新建文档</button>
+          <button type="button" className="btn-ghost inline-flex min-h-11 items-center gap-1.5 text-xs" disabled={busy} onClick={() => fileInput.current?.click()}><Upload className="h-4 w-4" aria-hidden="true" />导入 Excel</button>
           <input ref={fileInput} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" className="hidden" aria-label="选择 Excel 工作簿" onChange={event => void importFile(event.target.files?.[0])} /></>}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {listError && <p role="alert" className="m-4 rounded-lg bg-danger/5 p-3 text-sm text-danger">{listError}</p>}
         {listLoading && <p className="p-8 text-center text-sm text-ink-soft">正在加载工作簿…</p>}
-        {!listLoading && !list.items.length && !listError && <div className="grid min-h-60 place-content-center gap-2 text-center text-sm text-ink-soft"><FileSpreadsheet className="mx-auto h-8 w-8 text-primary/50" />{recycle ? '回收站为空' : query ? '没有找到匹配的工作簿' : permission.access === 'edit' ? '还没有工作簿，可新建或导入 Excel 文件' : '暂无工作簿'}</div>}
+        {!listLoading && !list.items.length && !listError && <div className="grid min-h-60 place-content-center justify-items-center gap-2 px-4 text-center text-sm text-ink-soft">
+          <FileSpreadsheet className="h-8 w-8 text-primary/50" aria-hidden="true" />
+          <p>{recycle ? '回收站为空' : query ? '没有找到匹配的工作簿' : permission.access === 'edit' ? '还没有工作簿' : '暂无工作簿'}</p>
+          {!recycle && !query && permission.access === 'edit' && <div className="mt-2 flex flex-wrap justify-center gap-2">
+            <button type="button" className="btn-primary inline-flex min-h-11 items-center gap-1.5" disabled={busy} onClick={() => { setName(''); setDialog({ mode: 'create' }); }}>
+              <Plus className="h-4 w-4" aria-hidden="true" />新建文档
+            </button>
+            <button type="button" className="btn-ghost inline-flex min-h-11 items-center gap-1.5" disabled={busy} onClick={() => fileInput.current?.click()}>
+              <Upload className="h-4 w-4" aria-hidden="true" />导入 Excel
+            </button>
+          </div>}
+        </div>}
         {!listLoading && <div className="divide-y divide-line/60">{list.items.map(row => <article key={row.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-white/40">
           <button type="button" className="min-w-40 flex-1 text-left" disabled={opening || recycle} onClick={() => guard(() => void openDocument(row.id))}>
             <span className="flex items-center gap-2 text-sm font-medium text-ink-deep"><FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />{row.name}</span>
             <span className="mt-1 block pl-6 text-[11px] text-ink-soft">版本 {row.version} · {row.updatedByName} · {formatDisplayDateTime(row.updatedAt)}</span>
           </button>
           {row.lock && <span className="text-xs text-warn"><LockKeyhole className="mr-1 inline h-3.5 w-3.5" />{workbookLockText(row.lock)}</span>}
-          {!recycle && <button type="button" className="btn-ghost text-xs" disabled={opening} onClick={() => guard(() => void openDocument(row.id))}>打开</button>}
-          {!recycle && <a href={workbookTabHref(row.id)} target="_blank" rel="noopener noreferrer" className="btn-ghost inline-flex items-center p-2" title="在新标签页打开" aria-label={`在新标签页打开 ${row.name}`}><ExternalLink className="h-3.5 w-3.5" aria-hidden="true" /></a>}
-          {!recycle && permission.access === 'edit' && <button type="button" className="btn-ghost text-xs" onClick={() => { setName(row.name); setDialog({ mode: 'rename', row }); }}>重命名</button>}
-          {user?.role === 'admin' && <button type="button" className="btn-ghost inline-flex items-center gap-1 text-xs" onClick={() => setConfirmAction({
-            title: recycle ? '恢复工作簿？' : '移入回收站？',
-            message: recycle ? `恢复“${row.name}”后，原有内容与版本仍可使用。` : `将“${row.name}”移入回收站，管理员之后可以恢复。`,
-            action: () => void recycleOrRestore(row, recycle), danger: !recycle,
-          })}>{recycle ? <RotateCcw className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}{recycle ? '恢复' : '回收'}</button>}
+          <WorkbookListActions workbook={row} inRecycleBin={recycle} canRename={permission.access === 'edit'}
+            canChangeRecycleState={user?.role === 'admin'} onRename={() => { setName(row.name); setDialog({ mode: 'rename', row }); }}
+            onChangeRecycleState={() => setConfirmAction({
+              title: recycle ? '恢复工作簿？' : '移入回收站？',
+              message: recycle ? `恢复“${row.name}”后，原有内容与版本仍可使用。` : `将“${row.name}”移入回收站，管理员之后可以恢复。`,
+              action: () => void recycleOrRestore(row, recycle), danger: !recycle,
+            })} />
         </article>)}</div>}
-        {list.total > list.pageSize && <div className="flex items-center justify-center gap-3 p-4 text-xs text-ink-soft"><button type="button" className="btn-ghost" disabled={page <= 1} onClick={() => setPage(current => current - 1)}>上一页</button>第 {page} / {Math.ceil(list.total / list.pageSize)} 页<button type="button" className="btn-ghost" disabled={page * list.pageSize >= list.total} onClick={() => setPage(current => current + 1)}>下一页</button></div>}
+        {list.total > list.pageSize && <div className="flex items-center justify-center gap-3 p-4 text-xs text-ink-soft"><button type="button" className="btn-ghost min-h-11 px-2" disabled={page <= 1} onClick={() => setPage(current => current - 1)}>上一页</button>第 {page} / {Math.ceil(list.total / list.pageSize)} 页<button type="button" className="btn-ghost min-h-11 px-2" disabled={page * list.pageSize >= list.total} onClick={() => setPage(current => current + 1)}>下一页</button></div>}
       </div>
     </section>}
     {dialog && <BusinessDialog title={dialog.mode === 'create' ? '新建工作簿' : '重命名工作簿'} onClose={() => !busy && setDialog(null)} footer={<><button type="button" className="btn-ghost" disabled={busy} onClick={() => setDialog(null)}>取消</button><button type="button" className="btn-primary" disabled={busy || !name.trim()} onClick={() => void submitName()}>{busy ? '处理中…' : '确定'}</button></>}>

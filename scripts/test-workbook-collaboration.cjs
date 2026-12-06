@@ -757,11 +757,19 @@ test('schema 37 workbooks and whole-sheet history are readable after the collabo
     body: { snapshot: secondSnapshot, version: doc.version, lockToken: whole.token },
   });
   await call(admin, doc, 'lock', 'DELETE', { body: { lockToken: whole.token } });
-  db.exec('DROP TABLE workbook_tool_operations; DROP TABLE workbook_cell_changes; DROP TABLE workbook_cell_leases; DROP TABLE workbook_collaboration_state; DELETE FROM schema_migrations WHERE version IN (38,39,40)');
+  db.exec(`
+    DROP TABLE workbook_tool_operations;
+    DROP TABLE workbook_cell_changes;
+    DROP TABLE workbook_cell_leases;
+    DROP TABLE workbook_collaboration_state;
+    DROP TABLE rental_settlement_entries;
+    DROP TABLE rental_order_settlements;
+    DELETE FROM schema_migrations WHERE version > 37
+  `);
   assert.equal(db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get().version, 37);
   initDatabase(db);
   initDatabase(db);
-  assert.equal(db.prepare('SELECT COUNT(*) AS copies FROM schema_migrations WHERE version IN (38,39,40)').get().copies, 3);
+  assert.deepEqual(db.prepare('SELECT version FROM schema_migrations WHERE version > 37 ORDER BY version').pluck().all(), [38, 39, 40, 41]);
   const old = await call(editors[0], doc, 'detail', 'GET');
   assert.equal(old.version, secondVersion.version);
   assert.equal(old.snapshot.sheets[doc.sheetId].cellData[0][0].v, '旧库第二版');

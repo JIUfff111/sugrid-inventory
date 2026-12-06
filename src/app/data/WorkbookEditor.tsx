@@ -85,7 +85,7 @@ interface Props {
 }
 
 const zh = mergeLocales(coreZh, filterZh, sortZh, conditionalFormattingZh, {
-  'sheets-filter-ui': { toolbar: { 'smart-toggle-filter-tooltip': '共享筛选' } },
+  'sheets-filter-ui': { toolbar: { 'smart-toggle-filter-tooltip': '共享筛选 · 协作者可见' } },
 });
 const localPermissionResource = 'SHEET_AuthzIoMockService_PLUGIN';
 const gridSelector = '[data-range-selector], canvas[data-u-comp="render-canvas"]';

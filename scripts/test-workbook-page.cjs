@@ -31,7 +31,15 @@ const noop = () => null;
 const displayDateTime = { formatDisplayDateTime: value => value };
 const { createWorkbookToolSyncGate, groupWorkbookReplay, planWorkbookCellSync, workbookCellKey, workbookCollaboratorColor } = load('src/app/data/workbook-cell-client.ts', {});
 const toolCoordinates = load('src/lib/workbook-tool-coordinates.ts', {});
-const headerModule = load('src/app/data/WorkbookHeader.tsx', { '@/lib/display-date-time': displayDateTime });
+const workbookInteractions = load('src/app/data/workbook-ui-interactions.ts', {});
+const headerModule = load('src/app/data/WorkbookHeader.tsx', {
+  '@/lib/display-date-time': displayDateTime,
+  './workbook-ui-interactions': workbookInteractions,
+});
+const listActionsModule = load('src/app/data/WorkbookListActions.tsx', {
+  '@/lib/workbook-contract': {},
+  './workbook-ui-interactions': workbookInteractions,
+});
 const DataPage = load('src/app/data/page.tsx', {
   'next/dynamic': { __esModule: true, default: () => noop },
   'next/navigation': { useRouter: () => ({ push: noop, replace: noop }) },
@@ -45,7 +53,9 @@ const DataPage = load('src/app/data/page.tsx', {
   '@/lib/workbook-access': access,
   '@/lib/workbook-tool-coordinates': toolCoordinates,
   './WorkbookHeader': headerModule,
+  './WorkbookListActions': listActionsModule,
   './workbook-cell-client': load('src/app/data/workbook-cell-client.ts', {}),
+  './workbook-ui-interactions': workbookInteractions,
   './workbook-view-position': load('src/app/data/workbook-view-position.ts', { '../../lib/workbook-tool-coordinates': toolCoordinates }),
   './WorkbookPersonalFilterDialog': { __esModule: true, default: noop },
 }).default;
@@ -134,12 +144,17 @@ assert.match(admin, /每日工单/);
 assert.match(admin, /新建文档/);
 assert.match(admin, /导入 Excel/);
 assert.match(admin, /回收站/);
+assert.match(admin, /role="tablist" aria-orientation="horizontal"/);
+assert.match(admin, /role="tab" aria-selected="true" aria-controls="workbook-panel"/);
+assert.match(admin, /role="tabpanel" aria-labelledby="workbook-category-after-sales"/);
+assert.ok((admin.match(/新建文档/g) || []).length >= 2, 'empty lists retain both toolbar and contextual create entry points');
 const reader = render({ role: 'viewer', workbookPermissions: {
   'after-sales': { access: 'read', canDownload: false },
   daily: { access: 'none', canDownload: false },
 } });
 assert.match(reader, /售后工单/);
 assert.doesNotMatch(reader, /每日工单|新建文档|导入 Excel|回收站/);
+assert.doesNotMatch(reader, /role="tablist"|role="tab"/);
 const editor = render({ role: 'viewer', workbookPermissions: {
   'after-sales': { access: 'none', canDownload: false },
   daily: { access: 'edit', canDownload: false },
@@ -163,19 +178,20 @@ function renderHeader(overrides) {
     ...overrides,
   }));
 }
-const openHeader = renderHeader({ dirty: true, status: 'dirty' });
+const openHeader = renderHeader({ dirty: true, status: 'dirty', newTabHref: '/data?workbook=qa-workbook-1' });
 const beforeOptions = openHeader.split('<details')[0];
 assert.match(beforeOptions, /返回文档列表/);
 assert.match(beforeOptions, /QA 日常记录/);
 assert.match(beforeOptions, /未保存/);
 assert.match(beforeOptions, /aria-label="保存"/);
 assert.match(beforeOptions, /aria-label="收起表格工具栏"/);
-assert.match(beforeOptions, /aria-label="全屏"/);
+assert.doesNotMatch(beforeOptions, /aria-label="全屏"|aria-label="在新标签页打开"/);
 assert.doesNotMatch(beforeOptions, /版本 4|历史版本|下载原文件/);
 assert.match(openHeader, /<details [^>]*><summary [^>]*aria-label="更多工作簿操作"/);
 assert.match(openHeader, /历史版本/);
 assert.match(openHeader, /下载当前内容/);
 assert.match(openHeader, /下载原文件/);
+assert.match(openHeader, /在新标签页打开/);
 const readHeader = renderHeader({ editing: false, canEdit: false, canDownload: false, toolsVisible: false });
 assert.match(readHeader, /只读/);
 assert.match(readHeader, /aria-label="展开表格工具栏" aria-expanded="false"/);
@@ -191,7 +207,7 @@ const lockedHeader = owner => renderHeader({
 assert.match(lockedHeader('same-session'), /你在另一个标签页持有编辑权/);
 assert.match(lockedHeader('same-account'), /你的账号在其他窗口或设备持有编辑权/);
 assert.match(lockedHeader('other'), /同名测试用户 持有编辑权/);
-assert.match(lockedHeader('other'), /aria-label="个人筛选"/);
+assert.match(lockedHeader('other'), /aria-label="个人筛选[^\"]*"/);
 assert.doesNotMatch(lockedHeader('other'), /释放编辑权|正在编辑/);
 assert.match(renderHeader({ onReleaseEdit: noop, dirty: true }), /保存并释放编辑权/);
 assert.match(renderHeader({ editing: false, newerVersion: true, onRefreshVersion: noop }), /查看新版/);
@@ -220,7 +236,7 @@ const viewingCollaboration = renderHeader({ editing: false, canEdit: true, colla
 assert.match(viewingCollaboration, /协作编辑/);
 assert.match(viewingCollaboration, /aria-label="收起表格工具栏"/);
 assert.match(viewingCollaboration, /整表操作/);
-assert.match(viewingCollaboration, /aria-label="3 个在线页面"/);
+assert.match(viewingCollaboration, /aria-label="3 位在线协作者"/);
 assert.match(viewingCollaboration, /aria-label="在线协作者"/);
 assert.match(viewingCollaboration, /QA 同事.*正在编辑 · 每日记录 B7/);
 assert.match(viewingCollaboration, /你的另一个页面.*已选中 · 跟进 D9:E10/);
@@ -231,11 +247,11 @@ assert.doesNotMatch(renderHeader({ editing: false }), /在线页面/);
 assert.doesNotMatch(viewingCollaboration, /占位|取得编辑权|开始编辑|退出协作/);
 assert.match(renderHeader({ editing: false, canEdit: true }), /可编辑/);
 const fullscreenHeader = renderHeader({ fullscreen: true });
-assert.match(fullscreenHeader.split('<details')[0], /aria-label="退出全屏"/);
-assert.doesNotMatch(fullscreenHeader.split('<details')[0], /aria-label="全屏"/);
+assert.match(fullscreenHeader, /退出全屏/);
+assert.doesNotMatch(fullscreenHeader.split('<details')[0], /全屏/);
 
 const occupiedHeader = renderHeader({ newTabHref: '/data?workbook=qa-workbook-1' });
-const newTabLink = occupiedHeader.match(/<a\b[^>]*aria-label="在新标签页打开"[^>]*>/)?.[0];
+const newTabLink = occupiedHeader.match(/<a\b[^>]*href="\/data\?workbook=qa-workbook-1"[^>]*>/)?.[0];
 assert.ok(newTabLink, 'The workbook header needs a directly accessible new-tab link');
 assert.match(newTabLink, /href="\/data\?workbook=qa-workbook-1"/);
 assert.match(newTabLink, /target="_blank"/);
@@ -244,10 +260,93 @@ assert.match(newTabLink, /rel="[^"]*\bnoreferrer\b[^"]*"/);
 const detachedHeader = renderHeader({ onToggleFullscreen: undefined });
 assert.doesNotMatch(detachedHeader, /在新标签页打开|aria-label="(?:退出)?全屏"/);
 assert.match(detachedHeader, /QA 日常记录/);
-assert.match(detachedHeader, /aria-label="保存"/);
+assert.doesNotMatch(detachedHeader, /aria-label="保存"/);
 assert.match(detachedHeader, /aria-label="收起表格工具栏"/);
 
+const cleanHeader = renderHeader({ dirty: false, status: 'saved' });
+assert.doesNotMatch(cleanHeader.split('<details')[0], /aria-label="保存"/, 'a clean workbook does not occupy a disabled save button');
+assert.match(cleanHeader, /已保存/);
+const scopedPersonalFilter = renderHeader({ onPersonalFilter: noop, personalFilterCount: 2 });
+assert.match(scopedPersonalFilter, /个人筛选，已启用 2 个，仅当前标签页可见/);
+
+const listActions = renderToStaticMarkup(React.createElement(listActionsModule.default, {
+  workbook: { id: 'qa-1', name: 'QA 每日工作簿' }, inRecycleBin: false, canRename: true, canChangeRecycleState: true,
+  onRename: noop, onChangeRecycleState: noop,
+}));
+assert.match(listActions, /aria-label="QA 每日工作簿 更多操作"/);
+assert.match(listActions, /在新标签页打开/);
+assert.match(listActions, /重命名/);
+assert.match(listActions, />回收<\/button>/);
+assert.doesNotMatch(listActions, />打开<\/button>/, 'row actions do not repeat the primary open action');
+const recycleActions = renderToStaticMarkup(React.createElement(listActionsModule.default, {
+  workbook: { id: 'qa-1', name: 'QA 每日工作簿' }, inRecycleBin: true, canRename: true, canChangeRecycleState: true,
+  onRename: noop, onChangeRecycleState: noop,
+}));
+assert.match(recycleActions, />恢复<\/button>/);
+assert.doesNotMatch(recycleActions, /新标签页打开|重命名/);
+
+const details = {
+  open: true,
+  focused: false,
+  contains() { return false; },
+  querySelector(selector) {
+    assert.equal(selector, 'summary');
+    return { focus: () => { details.focused = true; } };
+  },
+};
+const escapeEvent = {
+  key: 'Escape', currentTarget: details, prevented: false, stopped: false,
+  preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; },
+};
+workbookInteractions.handleDisclosureMenuKeyDown(escapeEvent);
+assert.equal(details.open, false);
+assert.equal(details.focused, true, 'Escape closes a disclosure and returns focus to its summary');
+assert.equal(escapeEvent.prevented, true);
+assert.equal(escapeEvent.stopped, true);
+
+const originalNode = global.Node;
+global.Node = class TestNode {};
+try {
+  const outsideMenu = { open: true, contains: () => false };
+  workbookInteractions.closeDisclosureMenuOnOutsidePointer(outsideMenu, new global.Node());
+  assert.equal(outsideMenu.open, false, 'outside pointer closes a row disclosure without moving focus');
+  const insideMenu = { open: true, contains: () => true };
+  workbookInteractions.closeDisclosureMenuOnOutsidePointer(insideMenu, new global.Node());
+  assert.equal(insideMenu.open, true, 'pointer events inside a disclosure leave it open');
+} finally {
+  if (originalNode === undefined) delete global.Node;
+  else global.Node = originalNode;
+}
+
+const saveShortcut = overrides => workbookInteractions.isWorkbookSaveShortcut({
+  key: 's', ctrlKey: true, metaKey: false, target: { closest: () => null }, ...overrides,
+});
+assert.equal(saveShortcut({}), true, 'Ctrl+S remains available from the workbook grid');
+assert.equal(saveShortcut({ metaKey: true, ctrlKey: false }), true, '⌘+S remains available from the workbook grid');
+assert.equal(saveShortcut({ ctrlKey: false }), false, 'unmodified S is not a save shortcut');
+let excludedSelector = '';
+assert.equal(saveShortcut({ target: { closest: selector => { excludedSelector = selector; return {}; } } }), false);
+assert.match(excludedSelector, /input/);
+assert.match(excludedSelector, /textarea/);
+assert.match(excludedSelector, /contenteditable/);
+const originalDocument = global.document;
+global.document = { querySelector: selector => {
+  assert.equal(selector, '[role="dialog"][aria-modal="true"]');
+  return {};
+} };
+try {
+  assert.equal(saveShortcut({}), false, 'an open modal suppresses the global save shortcut even when focus has moved to body');
+} finally {
+  if (originalDocument === undefined) delete global.document;
+  else global.document = originalDocument;
+}
+
+const workbookEditorSource = fs.readFileSync(path.join(root, 'src/app/data/WorkbookEditor.tsx'), 'utf8');
+assert.match(workbookEditorSource, /共享筛选 · 协作者可见/);
 const dataPageSource = fs.readFileSync(path.join(root, 'src/app/data/page.tsx'), 'utf8');
+assert.match(dataPageSource, /isWorkbookSaveShortcut\(event\)/);
+assert.match(dataPageSource, /closeDisclosureMenuOnOutsidePointer/);
+
 const layoutSource = fs.readFileSync(path.join(root, 'src/app/ClientLayout.tsx'), 'utf8');
 assert.match(dataPageSource, /onToggleFullscreen=\{/);
 assert.match(dataPageSource, /fullscreenchange/);
