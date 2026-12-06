@@ -278,6 +278,15 @@ assert.match(listActions, /在新标签页打开/);
 assert.match(listActions, /重命名/);
 assert.match(listActions, />回收<\/button>/);
 assert.doesNotMatch(listActions, />打开<\/button>/, 'row actions do not repeat the primary open action');
+assert.match(listActions, /top-full mt-1/, 'ordinary rows open their actions menu downward');
+assert.doesNotMatch(listActions, /bottom-full mb-1/);
+assert.match(listActions, /max-h-\[min\(70dvh,24rem\)\].*overflow-y-auto/, 'the menu is height-limited and scrolls internally');
+const lastRowActions = renderToStaticMarkup(React.createElement(listActionsModule.default, {
+  workbook: { id: 'qa-2', name: 'QA 最后一行' }, inRecycleBin: false, canRename: true, canChangeRecycleState: true,
+  openUp: true, onRename: noop, onChangeRecycleState: noop,
+}));
+assert.match(lastRowActions, /bottom-full mb-1/, 'the last row on the current page opens its actions menu upward');
+assert.doesNotMatch(lastRowActions, /top-full mt-1/);
 const recycleActions = renderToStaticMarkup(React.createElement(listActionsModule.default, {
   workbook: { id: 'qa-1', name: 'QA 每日工作簿' }, inRecycleBin: true, canRename: true, canChangeRecycleState: true,
   onRename: noop, onChangeRecycleState: noop,
@@ -346,6 +355,7 @@ assert.match(workbookEditorSource, /共享筛选 · 协作者可见/);
 const dataPageSource = fs.readFileSync(path.join(root, 'src/app/data/page.tsx'), 'utf8');
 assert.match(dataPageSource, /isWorkbookSaveShortcut\(event\)/);
 assert.match(dataPageSource, /closeDisclosureMenuOnOutsidePointer/);
+assert.match(dataPageSource, /openUp=\{index === list\.items\.length - 1\}/, 'the final visible workbook row is the only one placed upward');
 
 const layoutSource = fs.readFileSync(path.join(root, 'src/app/ClientLayout.tsx'), 'utf8');
 assert.match(dataPageSource, /onToggleFullscreen=\{/);

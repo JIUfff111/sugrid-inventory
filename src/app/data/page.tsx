@@ -1107,13 +1107,13 @@ export default function DataPage() {
             </button>
           </div>}
         </div>}
-        {!listLoading && <div className="divide-y divide-line/60">{list.items.map(row => <article key={row.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-white/40">
+        {!listLoading && <div className="divide-y divide-line/60">{list.items.map((row, index) => <article key={row.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-white/40">
           <button type="button" className="min-w-40 flex-1 text-left" disabled={opening || recycle} onClick={() => guard(() => void openDocument(row.id))}>
             <span className="flex items-center gap-2 text-sm font-medium text-ink-deep"><FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />{row.name}</span>
             <span className="mt-1 block pl-6 text-[11px] text-ink-soft">版本 {row.version} · {row.updatedByName} · {formatDisplayDateTime(row.updatedAt)}</span>
           </button>
           {row.lock && <span className="text-xs text-warn"><LockKeyhole className="mr-1 inline h-3.5 w-3.5" />{workbookLockText(row.lock)}</span>}
-          <WorkbookListActions workbook={row} inRecycleBin={recycle} canRename={permission.access === 'edit'}
+          <WorkbookListActions workbook={row} inRecycleBin={recycle} canRename={permission.access === 'edit'} openUp={index === list.items.length - 1}
             canChangeRecycleState={user?.role === 'admin'} onRename={() => { setName(row.name); setDialog({ mode: 'rename', row }); }}
             onChangeRecycleState={() => setConfirmAction({
               title: recycle ? '恢复工作簿？' : '移入回收站？',
