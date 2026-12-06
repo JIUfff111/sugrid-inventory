@@ -18,6 +18,7 @@ import InventoryPurgeDialog from '@/components/InventoryPurgeDialog';
 import { useInventoryLabelPrinter } from '@/components/InventoryLabelPrint';
 import CopyTextButton from '@/components/CopyTextButton';
 import InventoryColumnSettingsDialog from '@/components/InventoryColumnSettingsDialog';
+import InventoryListActions from '@/components/InventoryListActions';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
 import { formatProductName } from '@/lib/product-name';
 import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay, SKU_PRODUCT_TYPES } from '@/lib/sku-display';
@@ -52,7 +53,6 @@ import {
   BarChart3,
   Check,
   CheckSquare,
-  Columns3,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -60,19 +60,15 @@ import {
   FileDown,
   Filter,
   History,
-  LayoutGrid,
   MemoryStick,
   PackageOpen,
   Pencil,
   Pin,
   Printer,
-  RefreshCw,
   Save,
   Search,
   SlidersHorizontal,
-  Settings2,
   Wrench,
-  Table2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -400,8 +396,11 @@ export default function InventoryPage() {
   const [statusPinPreference, setStatusPinPreference] = useState<InventoryStatusPinPreference>({ userId: '', stored: null });
   const [statusOptionsLoaded, setStatusOptionsLoaded] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [statusMenuOpenUp, setStatusMenuOpenUp] = useState(false);
   const [statusMenuSearch, setStatusMenuSearch] = useState('');
   const statusMenuRef = useRef<HTMLDivElement>(null);
+  const statusMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const statusMenuSearchRef = useRef<HTMLInputElement>(null);
   const [filterModelsLoading, setFilterModelsLoading] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -584,11 +583,17 @@ export default function InventoryPage() {
 
   useEffect(() => {
     if (!statusMenuOpen) return;
+    statusMenuSearchRef.current?.focus({ preventScroll: true });
     const closeOutside = (event: PointerEvent) => {
       if (!statusMenuRef.current?.contains(event.target as Node)) setStatusMenuOpen(false);
     };
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') setStatusMenuOpen(false);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setStatusMenuOpen(false);
+        setStatusMenuSearch('');
+        statusMenuTriggerRef.current?.focus({ preventScroll: true });
+      }
     };
     document.addEventListener('pointerdown', closeOutside);
     document.addEventListener('keydown', closeOnEscape);
@@ -823,6 +828,18 @@ export default function InventoryPage() {
     setPage(1);
   };
 
+  const toggleStatusMenu = () => {
+    if (!statusMenuOpen) {
+      const trigger = statusMenuTriggerRef.current?.getBoundingClientRect();
+      if (trigger) {
+        const roomBelow = window.innerHeight - trigger.bottom;
+        setStatusMenuOpenUp(roomBelow < 240 && trigger.top > roomBelow);
+      }
+    }
+    setStatusMenuSearch('');
+    setStatusMenuOpen(open => !open);
+  };
+
   const togglePinnedStatus = (id: string) => {
     const next = pinnedStatusIds.includes(id)
       ? pinnedStatusIds.filter(statusId => statusId !== id)
@@ -844,6 +861,25 @@ export default function InventoryPage() {
     setError('');
     setFilters({ ...filterDraft });
     setPage(1);
+    setFiltersOpen(false);
+  };
+
+  const closeFilters = () => {
+    setFilterDraft({ ...filters });
+    setExtraFilterKeys(EXTRA_INVENTORY_FILTERS.filter(field => Boolean(filters[field.key])).map(field => field.key));
+    setNewFilterKey('');
+    setFiltersOpen(false);
+  };
+
+  const toggleFilters = () => {
+    if (filtersOpen) {
+      closeFilters();
+      return;
+    }
+    setFilterDraft({ ...filters });
+    setExtraFilterKeys(EXTRA_INVENTORY_FILTERS.filter(field => Boolean(filters[field.key])).map(field => field.key));
+    setNewFilterKey('');
+    setFiltersOpen(true);
   };
 
   const resetFilters = () => {
@@ -854,8 +890,16 @@ export default function InventoryPage() {
     setPage(1);
   };
 
+  const clearFilterDraft = () => {
+    setFilterDraft({ ...EMPTY_FILTERS });
+    setExtraFilterKeys([]);
+    setNewFilterKey('');
+  };
+
   const activeFilterEntries = Object.entries(filters).filter(([, value]) => Boolean(value)) as Array<[keyof InventoryFilters, string]>;
   const activeFilterCount = activeFilterEntries.length;
+  const hasUnappliedFilters = (Object.keys(EMPTY_FILTERS) as Array<keyof InventoryFilters>)
+    .some(key => filterDraft[key] !== filters[key]);
   const filterFieldLabel = (key: keyof InventoryFilters) => {
     if (key === 'warehouseId') return '仓库';
     if (key === 'brand') return '品牌';
@@ -1288,8 +1332,7 @@ export default function InventoryPage() {
       {printPortal}
       <header className="flex flex-wrap items-end justify-between gap-4 mb-6">
         <div>
-          <h1 className="text-xl font-bold tracking-wide text-ink-deep mb-2">在库清单</h1>
-          <p className="text-[13px] text-ink-soft">全部机器档案与完整去向，贯通入库、销售和售后历史</p>
+          <h1 className="text-xl font-bold tracking-wide text-ink-deep">在库清单</h1>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-3 text-[13px] text-ink-soft">
           <span title="当前用户可查看仓库内全部未删除的机器档案，包含在库、已售、租赁、售后暂存及其他历史状态">机器档案总数 <b className="font-mono text-[15px] text-ink-deep">{stats.total}</b></span>
@@ -1313,8 +1356,7 @@ export default function InventoryPage() {
             <button type="button" className="btn-ghost inline-flex items-center gap-1" onClick={clearInventoryFocus}><X className="h-3.5 w-3.5" />清除档案定位</button>
           </div>
         )}
-        <div className="flex flex-wrap items-end gap-3">
-          <div role="group" aria-label="库存搜索" className="grid min-w-0 basis-full grid-cols-1 gap-2.5 sm:grid-cols-2 xl:max-w-xl xl:flex-1">
+        <div role="group" aria-label="库存搜索" className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 xl:max-w-3xl">
             <form onSubmit={submitMachineSearch} className="min-w-0">
               <label htmlFor="inventory-machine-search" className="mb-1.5 block text-[11px] font-medium text-ink-soft">SN / 编号</label>
               <MachineSearchInput<InventoryItem>
@@ -1342,10 +1384,31 @@ export default function InventoryPage() {
                 {configSearchInput && <button type="button" onClick={clearConfigSearch} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-ink-soft transition hover:bg-primary/5 hover:text-ink-deep active:scale-95" aria-label="清除配置搜索"><X className="h-4 w-4" /></button>}
               </div>
             </form>
-          </div>
+        </div>
 
-          <div className="order-last flex min-w-0 w-full items-center gap-1.5 pb-0.5">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto" role="tablist" aria-label="库存状态筛选">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={toggleFilters} aria-expanded={filtersOpen} aria-controls="inventory-combined-filters" className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium transition-colors ${filtersOpen || activeFilterCount > 0 ? 'border-primary/40 bg-primary/10 text-primary' : 'border-primary/25 bg-white text-primary hover:bg-primary/5'}`}><SlidersHorizontal className="h-4 w-4" />组合筛选{activeFilterCount > 0 && <span className="rounded-full bg-primary px-1.5 py-0.5 text-[10px] text-white">已启用 {activeFilterCount}</span>}{hasUnappliedFilters && <span className="rounded-full bg-warning/10 px-1.5 py-0.5 text-[10px] text-warning">未应用</span>}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${filtersOpen ? 'rotate-180' : ''}`} /></button>
+            <span className="text-[11px] text-ink-soft">仓库、品牌、日期等条件</span>
+          </div>
+          <InventoryListActions
+            isAdmin={isAdmin}
+            isViewer={isViewer}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            tablePreferencesHydrated={tablePreferencesHydrated}
+            onRegisterStatus={() => setStatusDialog({ mode: 'register' })}
+            onManageStatus={() => setStatusDialog({ mode: 'manage' })}
+            onColumnSettings={() => setTableSettingsOpen(true)}
+            onExport={() => openInventoryExport('filtered')}
+            onRefresh={() => setReloadKey(key => key + 1)}
+            loading={loading}
+          />
+        </div>
+
+        <div className="mt-3 flex min-w-0 w-full items-center gap-1.5 border-t border-line/60 pt-3">
+            <span className="shrink-0 text-[11px] font-medium text-ink-soft">状态</span>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto" role="group" aria-label="库存状态筛选">
               {[
                 ['', '全部'],
                 ['current_stock', '在库'],
@@ -1353,40 +1416,29 @@ export default function InventoryPage() {
                 ['renting', '租赁中'],
                 ...pinnedStatusDefinitions.map(item => [`custom:${item.id}`, item.name]),
               ].map(([value, label]) => (
-                <button key={value || 'all'} type="button" role="tab" aria-selected={status === value} onClick={() => selectStatus(value)} className={`shrink-0 px-3 py-1.5 rounded-full text-[12px] transition-colors ${status === value ? 'bg-primary text-white shadow-sm' : 'text-ink-soft hover:bg-white/70'}`}>{label}</button>
+                <button key={value || 'all'} type="button" aria-pressed={status === value} onClick={() => selectStatus(value)} className={`shrink-0 px-3 py-1.5 rounded-full text-[12px] transition-colors ${status === value ? 'bg-primary text-white shadow-sm' : 'text-ink-soft hover:bg-white/70'}`}>{label}</button>
               ))}
             </div>
             {otherStatusDefinitions.length > 0 && <div ref={statusMenuRef} className="relative shrink-0">
-              <button type="button" aria-haspopup="dialog" aria-expanded={statusMenuOpen} aria-controls="inventory-other-statuses" onClick={() => setStatusMenuOpen(open => !open)} className={`inline-flex max-w-[180px] items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] transition-colors ${selectedCustomStatus && !pinnedStatusIds.includes(selectedCustomStatus.id) ? 'border-primary/25 bg-primary/10 text-primary' : 'border-line/70 text-ink-soft hover:bg-white/70'}`}>
+              <button ref={statusMenuTriggerRef} type="button" aria-haspopup="dialog" aria-expanded={statusMenuOpen} aria-controls="inventory-other-statuses" onClick={toggleStatusMenu} className={`inline-flex max-w-[180px] items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] transition-colors ${selectedCustomStatus && !pinnedStatusIds.includes(selectedCustomStatus.id) ? 'border-primary/25 bg-primary/10 text-primary' : 'border-line/70 text-ink-soft hover:bg-white/70'}`}>
                 <span className="truncate">{selectedCustomStatus && !pinnedStatusIds.includes(selectedCustomStatus.id) ? selectedCustomStatus.name : `其他状态${otherStatusDefinitions.length > 1 ? ` ${otherStatusDefinitions.length}` : ''}`}</span><ChevronDown className="h-3.5 w-3.5 shrink-0" />
               </button>
-              {statusMenuOpen && <div id="inventory-other-statuses" role="dialog" aria-label="选择库存状态" className="absolute left-0 top-full z-40 mt-2 w-[min(300px,calc(100vw-2rem))] overflow-hidden rounded-xl border border-line bg-white shadow-xl">
-                <div className="border-b border-line/70 p-2.5"><div className="relative"><Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-soft" aria-hidden="true" /><input autoFocus value={statusMenuSearch} onChange={event => setStatusMenuSearch(event.target.value)} placeholder="查找状态" aria-label="搜索库存状态" className="field h-9 pl-8 text-xs" /></div></div>
-                <div role="listbox" aria-label="其他库存状态" className="max-h-64 overflow-y-auto p-1.5">
-                  {filteredOtherStatusDefinitions.map(item => <button key={item.id} type="button" role="option" aria-selected={status === `custom:${item.id}`} onClick={() => selectStatus(`custom:${item.id}`)} className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${status === `custom:${item.id}` ? 'bg-primary/10 text-primary' : 'text-ink-deep hover:bg-primary/5'}`}><span className="flex min-w-0 items-center gap-2"><span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: item.color }} /><span className="truncate">{item.name}</span>{!(item.isActive === true || item.isActive === 1) && <span className="shrink-0 text-[10px] text-ink-soft">已停用</span>}</span><span className="shrink-0 tabular-nums text-ink-soft">{Number(item.machineCount || 0)}</span></button>)}
+              {statusMenuOpen && <div id="inventory-other-statuses" role="dialog" aria-label="选择库存状态" className={`absolute right-0 z-40 w-[min(300px,calc(100vw-2rem))] max-h-[min(70dvh,22rem)] overflow-y-auto rounded-xl border border-line bg-white shadow-xl ${statusMenuOpenUp ? 'bottom-full mb-2' : 'top-full mt-2'}`}>
+                <div className="border-b border-line/70 p-2.5"><div className="relative"><Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-soft" aria-hidden="true" /><input ref={statusMenuSearchRef} value={statusMenuSearch} onChange={event => setStatusMenuSearch(event.target.value)} placeholder="查找状态" aria-label="搜索库存状态" className="field h-9 pl-8 text-xs" /></div></div>
+                <div role="group" aria-label="其他库存状态" className="max-h-64 overflow-y-auto p-1.5">
+                  {filteredOtherStatusDefinitions.map(item => <button key={item.id} type="button" title={item.name} aria-pressed={status === `custom:${item.id}`} onClick={() => { selectStatus(`custom:${item.id}`); statusMenuTriggerRef.current?.focus({ preventScroll: true }); }} className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${status === `custom:${item.id}` ? 'bg-primary/10 text-primary' : 'text-ink-deep hover:bg-primary/5'}`}><span className="flex min-w-0 items-center gap-2"><span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: item.color }} /><span className="truncate">{item.name}</span>{!(item.isActive === true || item.isActive === 1) && <span className="shrink-0 text-[10px] text-ink-soft">已停用</span>}</span><span className="flex shrink-0 items-center gap-1 tabular-nums text-ink-soft">{status === `custom:${item.id}` && <Check className="h-3.5 w-3.5 text-primary" />}{Number(item.machineCount || 0)}</span></button>)}
                   {filteredOtherStatusDefinitions.length === 0 && <p className="px-2.5 py-5 text-center text-xs text-ink-soft">没有匹配的库存状态</p>}
                 </div>
-                {isAdmin && <button type="button" onClick={() => { setStatusMenuOpen(false); setStatusDialog({ mode: 'manage' }); }} className="flex w-full items-center gap-2 border-t border-line/70 px-3 py-2.5 text-left text-xs text-primary transition hover:bg-primary/5"><Pin className="h-3.5 w-3.5" />管理状态栏显示</button>}
+                {isAdmin && <button type="button" onClick={() => { setStatusMenuOpen(false); statusMenuTriggerRef.current?.focus({ preventScroll: true }); setStatusDialog({ mode: 'manage' }); }} className="flex w-full items-center gap-2 border-t border-line/70 px-3 py-2.5 text-left text-xs text-primary transition hover:bg-primary/5"><Pin className="h-3.5 w-3.5" />管理状态栏显示</button>}
               </div>}
             </div>}
           </div>
 
-          {isAdmin && <><button type="button" onClick={() => setStatusDialog({ mode: 'register' })} className="btn-ghost inline-flex items-center gap-1.5"><Wrench className="h-4 w-4" />状态登记</button><button type="button" onClick={() => setStatusDialog({ mode: 'manage' })} className="btn-ghost inline-flex items-center gap-1.5"><Settings2 className="h-4 w-4" />状态管理</button></>}
-
-          <div className="flex items-center gap-1 rounded-lg border border-line/70 bg-white/50 p-1" role="group" aria-label="库存视图">
-            <button type="button" onClick={() => setViewMode('table')} aria-pressed={viewMode === 'table'} title="表格视图" className={`rounded-md p-1.5 transition-colors ${viewMode === 'table' ? 'bg-primary text-white' : 'text-ink-soft hover:bg-white'}`}><Table2 className="h-4 w-4" /></button>
-            <button type="button" onClick={() => setViewMode('cards')} aria-pressed={viewMode === 'cards'} title="卡片视图" className={`rounded-md p-1.5 transition-colors ${viewMode === 'cards' ? 'bg-primary text-white' : 'text-ink-soft hover:bg-white'}`}><LayoutGrid className="h-4 w-4" /></button>
-          </div>
-          <button type="button" onClick={() => setTableSettingsOpen(true)} disabled={!tablePreferencesHydrated} title="自定义库存表格列" className="btn-ghost inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"><Columns3 className="h-4 w-4" />列设置</button>
-          {!isViewer && <button type="button" onClick={() => openInventoryExport('filtered')} className="btn-ghost inline-flex items-center gap-1.5"><FileDown className="h-4 w-4" />导出结果</button>}
-          <button type="button" onClick={() => setFiltersOpen((open) => !open)} aria-expanded={filtersOpen} className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] transition-colors ${filtersOpen || activeFilterCount > 0 ? 'border-primary/30 bg-primary/10 text-primary' : 'border-line/70 text-ink-soft hover:bg-white/70'}`}><SlidersHorizontal className="h-4 w-4" />组合筛选{activeFilterCount > 0 && <span className="rounded-full bg-primary px-1.5 py-0.5 text-[10px] text-white">{activeFilterCount}</span>}</button>
-          <button type="button" onClick={() => setReloadKey((key) => key + 1)} disabled={loading} title="刷新库存" aria-label="刷新库存" className="self-end lg:self-auto p-2 text-ink-soft hover:text-primary hover:bg-white/70 rounded-lg transition-colors"><RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /></button>
-        </div>
       </section>
 
       {filtersOpen && (
-        <section className="glass mb-4 border border-primary/10 p-4">
-          <div className="mb-3 flex items-center justify-between gap-3"><div className="flex items-center gap-2 text-[13px] font-medium text-ink-deep"><Filter className="h-4 w-4 text-primary" />组合筛选</div><span className="text-[11px] text-ink-soft">应用后会回到第 1 页</span></div>
+        <section id="inventory-combined-filters" className="glass mb-4 border border-primary/10 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2 text-[13px] font-medium text-ink-deep"><Filter className="h-4 w-4 text-primary" />组合筛选</div><span className="text-[11px] text-ink-soft">条件可组合使用；应用后回到第 1 页</span></div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <label className="block"><span className="mb-1.5 block text-[11px] text-ink-soft">仓库</span><CustomSelect value={filterDraft.warehouseId} onChange={value => { setFilterModelsLoading(Boolean(filterDraft.brand)); setFilterDraft(current => ({ ...current, warehouseId: value, model: '' })); }} options={[{ value: '', label: '全部授权仓库' }, ...warehouses.map(w => ({ value: w.id, label: w.name }))]} placeholder="全部授权仓库" /></label><FilterSelect label="品牌" value={filterDraft.brand} options={filterOptions.brands} onChange={(value) => { setFilterModelsLoading(Boolean(value)); setFilterOptions(current => ({ ...current, models: [] })); setFilterDraft((current) => ({ ...current, brand: value, model: '' })); }} />
             <FilterSelect label="型号" value={filterDraft.model} options={filterOptions.models} onChange={(value) => setFilterDraft((current) => ({ ...current, model: value }))} disabled={!filterDraft.brand || filterModelsLoading || !filterOptions.models.length} emptyLabel={!filterDraft.brand ? '请先选择品牌' : filterModelsLoading ? '正在加载型号…' : filterOptions.models.length ? '全部型号' : '该品牌暂无库存型号'} />
@@ -1404,11 +1456,11 @@ export default function InventoryPage() {
             <div className="min-w-[200px] flex-1 sm:max-w-xs"><CustomSelect aria-label="选择要添加的库存筛选条件" value={newFilterKey} onChange={value => setNewFilterKey(value as ExtraInventoryFilterKey)} options={EXTRA_INVENTORY_FILTERS.filter(field => !extraFilterKeys.includes(field.key)).map(field => ({ value: field.key, label: field.label }))} placeholder="选择条件" /></div>
             <button type="button" onClick={addFilterField} disabled={!newFilterKey} className="btn-ghost inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"><Check className="h-4 w-4" />添加</button>
           </div>
-          <div className="mt-4 flex flex-wrap items-center justify-end gap-2"><button type="button" onClick={resetFilters} className="btn-ghost">清空条件</button><button type="button" onClick={applyFilters} className="btn-primary inline-flex items-center gap-1.5"><Check className="h-4 w-4" />应用筛选</button></div>
+          <div className="mt-4 flex flex-wrap items-center justify-end gap-2"><button type="button" onClick={clearFilterDraft} className="btn-ghost">清空组合条件</button><button type="button" onClick={closeFilters} className="btn-ghost">取消</button><button type="button" onClick={applyFilters} className="btn-primary inline-flex items-center gap-1.5"><Check className="h-4 w-4" />应用筛选</button></div>
         </section>
       )}
 
-      {activeFilterEntries.length > 0 && <div className="mb-4 flex flex-wrap items-center gap-2" aria-label="已应用的库存筛选条件"><span className="text-[11px] text-ink-soft">已应用</span>{activeFilterEntries.map(([key, value]) => <button key={key} type="button" onClick={() => removeActiveFilter(key)} title={`清除${filterFieldLabel(key)}筛选`} className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-primary/15 bg-white/75 px-2.5 py-1 text-[11px] text-ink-deep transition hover:border-primary/30 hover:bg-primary/5"><span className="text-ink-soft">{filterFieldLabel(key)}</span><span className="max-w-[180px] truncate">{filterFieldValue(key, value)}</span><X className="h-3 w-3 shrink-0 text-ink-soft" /></button>)}</div>}
+      {activeFilterEntries.length > 0 && <div className="mb-4 flex flex-wrap items-center gap-2" aria-label="已应用的组合筛选条件"><span className="text-[11px] text-ink-soft">已应用</span>{activeFilterEntries.map(([key, value]) => <button key={key} type="button" onClick={() => removeActiveFilter(key)} title={`清除${filterFieldLabel(key)}筛选`} className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-primary/15 bg-white/75 px-2.5 py-1 text-[11px] text-ink-deep transition hover:border-primary/30 hover:bg-primary/5"><span className="text-ink-soft">{filterFieldLabel(key)}</span><span className="max-w-[180px] truncate">{filterFieldValue(key, value)}</span><X className="h-3 w-3 shrink-0 text-ink-soft" /></button>)}<button type="button" onClick={resetFilters} className="text-[11px] font-medium text-primary hover:underline">清空组合筛选</button></div>}
 
       {error && (
         <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-[13px] text-danger">

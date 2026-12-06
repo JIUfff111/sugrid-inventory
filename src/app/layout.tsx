@@ -4,7 +4,6 @@ import ClientLayout from "@/app/ClientLayout";
 
 export const metadata: Metadata = {
   title: { default: "溯格 SUGRID · 进销存工作台", template: "%s · 溯格 SUGRID" },
-  description: "溯格 SUGRID，让每台机器的采购、库存、销售与售后都有迹可循。",
   icons: { icon: '/icon.svg', apple: '/brand/apple-touch-icon.png' },
 };
 

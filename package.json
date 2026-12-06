@@ -13,6 +13,7 @@
     "test:server-manager": "node --test scripts/test-server-manager.cjs",
     "test:server-manager-window": "powershell.exe -NoProfile -File scripts/test-server-manager-window.ps1",
     "test:inventory-columns": "node --experimental-strip-types --test scripts/test-inventory-table-preferences.mjs",
+    "test:inventory-ux": "node --test scripts/test-inventory-list-actions.cjs",
     "test:integrated-server": "node --test scripts/test-integrated-server-prep.mjs",
     "test:start-standalone": "node --test scripts/test-start-standalone.mjs",
     "test:inventory-release": "node --test scripts/test-inventory-release-package.mjs",
