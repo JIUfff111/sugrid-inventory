@@ -287,6 +287,24 @@ const lastRowActions = renderToStaticMarkup(React.createElement(listActionsModul
 }));
 assert.match(lastRowActions, /bottom-full mb-1/, 'the last row on the current page opens its actions menu upward');
 assert.doesNotMatch(lastRowActions, /top-full mt-1/);
+const menuPlacement = overrides => workbookInteractions.planDisclosureMenuPlacement({
+  triggerTop: 205.9, triggerBottom: 249.9, boundaryTop: 0, boundaryBottom: 400,
+  menuHeight: 145.6, heightLimit: 280, ...overrides,
+});
+assert.deepEqual(menuPlacement({}), { direction: 'down', maxHeight: 145.6 },
+  'a menu fits below the first row in the compact viewport');
+assert.deepEqual(menuPlacement({ triggerTop: 343.5, triggerBottom: 387.5 }),
+  { direction: 'up', maxHeight: 145.6 },
+  'a near-bottom row opens upward even when it is not the final list row');
+assert.deepEqual(menuPlacement({ triggerTop: 240, triggerBottom: 284, boundaryTop: 100, boundaryBottom: 350, menuHeight: 145 }),
+  { direction: 'up', maxHeight: 136 },
+  'the menu respects a scroll container and scrolls internally when needed');
+assert.deepEqual(menuPlacement({ triggerTop: 280, triggerBottom: 324, boundaryTop: 260, boundaryBottom: 375, menuHeight: 145 }),
+  { direction: 'down', maxHeight: 47 },
+  'the menu uses the larger available side in a very short list viewport');
+assert.match(fs.readFileSync(path.join(root, 'src/app/data/WorkbookListActions.tsx'), 'utf8'),
+  /onToggle=\{event => \{ setMenuOpen\(event\.currentTarget\.open\); if \(event\.currentTarget\.open\) updatePlacement\(\); \}\}/,
+  'opening any row measures its current viewport placement');
 const recycleActions = renderToStaticMarkup(React.createElement(listActionsModule.default, {
   workbook: { id: 'qa-1', name: 'QA 每日工作簿' }, inRecycleBin: true, canRename: true, canChangeRecycleState: true,
   onRename: noop, onChangeRecycleState: noop,
@@ -355,7 +373,8 @@ assert.match(workbookEditorSource, /共享筛选 · 协作者可见/);
 const dataPageSource = fs.readFileSync(path.join(root, 'src/app/data/page.tsx'), 'utf8');
 assert.match(dataPageSource, /isWorkbookSaveShortcut\(event\)/);
 assert.match(dataPageSource, /closeDisclosureMenuOnOutsidePointer/);
-assert.match(dataPageSource, /openUp=\{index === list\.items\.length - 1\}/, 'the final visible workbook row is the only one placed upward');
+assert.match(dataPageSource, /openUp=\{index === list\.items\.length - 1\}/,
+  'the final visible workbook row starts upward before the measured placement is available');
 
 const layoutSource = fs.readFileSync(path.join(root, 'src/app/ClientLayout.tsx'), 'utf8');
 assert.match(dataPageSource, /onToggleFullscreen=\{/);

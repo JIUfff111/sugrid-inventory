@@ -25,6 +25,22 @@ export function closeDisclosureMenuOnOutsidePointer(details: HTMLDetailsElement 
   details.open = false;
 }
 
+export function planDisclosureMenuPlacement({ triggerTop, triggerBottom, boundaryTop, boundaryBottom, menuHeight, heightLimit }: {
+  triggerTop: number;
+  triggerBottom: number;
+  boundaryTop: number;
+  boundaryBottom: number;
+  menuHeight: number;
+  heightLimit: number;
+}) {
+  const gap = 4;
+  const above = Math.max(0, triggerTop - boundaryTop - gap);
+  const below = Math.max(0, boundaryBottom - triggerBottom - gap);
+  const desiredHeight = Math.min(menuHeight, heightLimit);
+  const direction = below >= desiredHeight || (above < desiredHeight && below >= above) ? 'down' : 'up';
+  return { direction, maxHeight: Math.max(0, Math.min(desiredHeight, direction === 'up' ? above : below)) } as const;
+}
+
 type SaveShortcutEvent = Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'target'>;
 
 const saveShortcutExcludedTargets = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"][aria-modal="true"]';
