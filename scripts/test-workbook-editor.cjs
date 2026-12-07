@@ -24,10 +24,26 @@ function load(file, overrides = {}) {
   target.filename = filename;
   target.paths = Module._nodeModulePaths(path.dirname(filename));
   const native = target.require.bind(target);
-  target.require = name => name.endsWith('.css') || name.includes('/locales/zh-CN') ? {} : Object.hasOwn(overrides, name) ? overrides[name] : native(name);
+  target.require = name => Object.hasOwn(overrides, name) ? overrides[name] : name.endsWith('.css') || name.includes('/locales/zh-CN') ? {} : native(name);
   target._compile(code, filename);
   return target.exports;
 }
+const { workbookEditorZhCN } = load('workbook-editor-locales.ts', {
+  '@univerjs/presets': require('@univerjs/presets'),
+  '@univerjs/preset-sheets-core/locales/zh-CN': require('@univerjs/preset-sheets-core/locales/zh-CN'),
+  '@univerjs/preset-sheets-filter/locales/zh-CN': require('@univerjs/preset-sheets-filter/locales/zh-CN'),
+  '@univerjs/preset-sheets-sort/locales/zh-CN': require('@univerjs/preset-sheets-sort/locales/zh-CN'),
+  '@univerjs/preset-sheets-conditional-formatting/locales/zh-CN': require('@univerjs/preset-sheets-conditional-formatting/locales/zh-CN'),
+});
+const filterUiZh = workbookEditorZhCN['sheets-filter-ui'];
+assert.equal(filterUiZh.panel['search-placeholder'], '使用空格分隔关键字');
+assert.equal(filterUiZh.panel['select-all'], '全选');
+assert.equal(filterUiZh.panel['clear-filter'], '清除筛选');
+assert.equal(filterUiZh.panel.confirm, '确认');
+assert.equal(filterUiZh.toolbar['smart-toggle-filter-tooltip'], '共享筛选 · 协作者可见');
+assert.equal(workbookEditorZhCN['sheets-ui'].toolbar.font, '字体');
+assert.equal(workbookEditorZhCN['sheets-sort-ui'].general['sort-asc'], '升序');
+assert.equal(workbookEditorZhCN['sheets-conditional-formatting-ui'].title, '条件格式');
 const personalFilter = load('workbook-personal-filter.ts');
 const cellClient = load('workbook-cell-client.ts');
 const { applyCommittedCells, committedCellOption } = load('workbook-editor-collaboration.ts');
@@ -39,6 +55,7 @@ const { CellPresenceLabel, durableWorkbookSnapshot, groupWorkbookPresence } = lo
   '@/components/BusinessDialog': { __esModule: true, default: () => null },
   '@/lib/workbook-tool-operations': {},
   '@univerjs/presets': { CommandType: { MUTATION: 2 }, LocaleType: { ZH_CN: 'zhCN' }, mergeLocales: () => ({}), defaultTheme: {} },
+  './workbook-editor-locales': { workbookEditorZhCN },
   '@univerjs/sheets-ui': {},
   '@univerjs/preset-sheets-core': { UniverSheetsCorePreset: preset },
   '@univerjs/preset-sheets-filter': { UniverSheetsFilterPreset: preset },

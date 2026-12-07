@@ -369,7 +369,8 @@ try {
 }
 
 const workbookEditorSource = fs.readFileSync(path.join(root, 'src/app/data/WorkbookEditor.tsx'), 'utf8');
-assert.match(workbookEditorSource, /共享筛选 · 协作者可见/);
+assert.match(workbookEditorSource, /import \{ workbookEditorZhCN \} from '\.\/workbook-editor-locales'/);
+assert.match(workbookEditorSource, /locales: \{ \[LocaleType\.ZH_CN\]: workbookEditorZhCN \}/);
 const dataPageSource = fs.readFileSync(path.join(root, 'src/app/data/page.tsx'), 'utf8');
 assert.match(dataPageSource, /isWorkbookSaveShortcut\(event\)/);
 assert.match(dataPageSource, /closeDisclosureMenuOnOutsidePointer/);

@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import BusinessDialog from '@/components/BusinessDialog';
 import type { WorkbookCellSaveResult, WorkbookCellState, WorkbookToolMutation, WorkbookToolOperation } from '@/lib/workbook-contract';
 import { applyWorkbookToolMutations, captureWorkbookToolMutation, workbookToolAxisChanges, workbookToolContentSheets, workbookToolStyleId } from '@/lib/workbook-tool-operations';
-import { CommandType, LocaleType, createUniver, defaultTheme, mergeLocales, type IWorkbookData } from '@univerjs/presets';
+import { CommandType, LocaleType, createUniver, defaultTheme, type IWorkbookData } from '@univerjs/presets';
 import { CanceledError, CellValueType, Direction, DOCS_NORMAL_EDITOR_UNIT_ID_KEY, ICommandService, IUndoRedoService, RANGE_TYPE, Tools, type ICellData, type IDisposable, type Worksheet } from '@univerjs/core';
 import { IRenderManagerService } from '@univerjs/engine-render';
 import { SheetInterceptorService, SheetsSelectionsService, SetRangeValuesMutation, SetSelectionsOperation, getPrimaryForRange, type ISelectionWithStyle, type ISetRangeValuesMutationParams } from '@univerjs/sheets';
@@ -14,10 +14,6 @@ import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
 import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort';
 import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting';
-import coreZh from '@univerjs/preset-sheets-core/locales/zh-CN';
-import filterZh from '@univerjs/preset-sheets-filter/locales/zh-CN';
-import sortZh from '@univerjs/preset-sheets-sort/locales/zh-CN';
-import conditionalFormattingZh from '@univerjs/preset-sheets-conditional-formatting/locales/zh-CN';
 import '@univerjs/preset-sheets-core/lib/index.css';
 import '@univerjs/preset-sheets-filter/lib/index.css';
 import '@univerjs/preset-sheets-sort/lib/index.css';
@@ -26,6 +22,7 @@ import { attachPersonalWorkbookFilters, type WorkbookPersonalFilter, type Workbo
 import { inlineWorkbookCellValue, newWorkbookOperationId, workbookCellAddress, workbookCellKey, type WorkbookCellValue, type WorkbookCollaborativeLockMarker, type WorkbookCellChange, type WorkbookCellCoordinate, type WorkbookCellInput, type WorkbookCellMove, type WorkbookCellSelection } from './workbook-cell-client';
 import { applyCommittedCells, committedCellOption, replacementCell } from './workbook-editor-collaboration';
 import { createWorkbookStyleReplayer } from './workbook-editor-style';
+import { workbookEditorZhCN } from './workbook-editor-locales';
 import { attachWorkbookViewPosition, mapWorkbookAxisRange, mapWorkbookCell, mapWorkbookToolIndex, type WorkbookViewPosition } from './workbook-view-position';
 
 export type { WorkbookPersonalFilter, WorkbookPersonalFilterContext } from './workbook-personal-filter';
@@ -84,9 +81,6 @@ interface Props {
   onViewPosition?(position: WorkbookViewPosition): void;
 }
 
-const zh = mergeLocales(coreZh, filterZh, sortZh, conditionalFormattingZh, {
-  'sheets-filter-ui': { toolbar: { 'smart-toggle-filter-tooltip': '共享筛选 · 协作者可见' } },
-});
 const localPermissionResource = 'SHEET_AuthzIoMockService_PLUGIN';
 const gridSelector = '[data-range-selector], canvas[data-u-comp="render-canvas"]';
 const hiddenCellEditorId = '__editor_' + DOCS_NORMAL_EDITOR_UNIT_ID_KEY;
@@ -455,7 +449,7 @@ export default function WorkbookEditor({ initial, readonly, toolsVisible, onChan
     try {
       const { univer, univerAPI } = createUniver({
         locale: LocaleType.ZH_CN,
-        locales: { [LocaleType.ZH_CN]: zh },
+        locales: { [LocaleType.ZH_CN]: workbookEditorZhCN },
         theme: defaultTheme,
         presets: [
           UniverSheetsCorePreset({ container: target, header: true, toolbar: true, formulaBar: true, ribbonType: 'simple', disableAutoFocus: true }),
