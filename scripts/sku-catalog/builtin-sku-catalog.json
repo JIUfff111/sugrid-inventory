@@ -28003,6 +28003,161 @@
       "screenOptions": [
         "规格待核实"
       ]
+    },
+    {
+      "productType": "手机",
+      "brand": "苹果",
+      "model": "iPhone 18 Pro",
+      "year": 2026,
+      "cpuOptions": [],
+      "ramOptions": [],
+      "gpuOptions": [],
+      "storageOptions": [
+        "256GB",
+        "512GB",
+        "1TB",
+        "2TB"
+      ],
+      "screenOptions": [],
+      "colorOptions": [
+        "黑色",
+        "银色",
+        "冰川蓝色",
+        "勃艮第酒红色"
+      ],
+      "sourceUrl": "https://www.apple.com.cn/shop/buy-iphone/iphone-18-pro",
+      "specSourceUrl": "https://www.apple.com.cn/iphone-18-pro/specs/",
+      "releaseSourceUrl": "https://www.apple.com/newsroom/2026/09/apple-debuts-iphone-18-pro-and-iphone-18-pro-max/",
+      "sourceTitle": "iPhone 18 Pro 和 iPhone 18 Pro Max 技术规格",
+      "checkedAt": "2026-12-11"
+    },
+    {
+      "productType": "手机",
+      "brand": "苹果",
+      "model": "iPhone 18 Pro Max",
+      "year": 2026,
+      "cpuOptions": [],
+      "ramOptions": [],
+      "gpuOptions": [],
+      "storageOptions": [
+        "256GB",
+        "512GB",
+        "1TB",
+        "2TB"
+      ],
+      "screenOptions": [],
+      "colorOptions": [
+        "黑色",
+        "银色",
+        "冰川蓝色",
+        "勃艮第酒红色"
+      ],
+      "sourceUrl": "https://www.apple.com.cn/shop/buy-iphone/iphone-18-pro",
+      "specSourceUrl": "https://www.apple.com.cn/iphone-18-pro/specs/",
+      "releaseSourceUrl": "https://www.apple.com/newsroom/2026/09/apple-debuts-iphone-18-pro-and-iphone-18-pro-max/",
+      "sourceTitle": "iPhone 18 Pro 和 iPhone 18 Pro Max 技术规格",
+      "checkedAt": "2026-12-11"
+    },
+    {
+      "productType": "手机",
+      "brand": "苹果",
+      "model": "iPhone Air",
+      "year": 2025,
+      "cpuOptions": [],
+      "ramOptions": [],
+      "gpuOptions": [],
+      "storageOptions": [
+        "256GB",
+        "512GB",
+        "1TB"
+      ],
+      "screenOptions": [],
+      "colorOptions": [
+        "深空黑色",
+        "云白色",
+        "浅金色",
+        "天蓝色"
+      ],
+      "sourceUrl": "https://www.apple.com.cn/shop/buy-iphone/iphone-air",
+      "specSourceUrl": "https://www.apple.com.cn/iphone-air/specs/",
+      "releaseSourceUrl": "https://www.apple.com/newsroom/2025/09/introducing-iphone-air-a-powerful-new-iphone-with-a-breakthrough-design/",
+      "sourceTitle": "iPhone Air 技术规格",
+      "checkedAt": "2026-12-11"
+    },
+    {
+      "productType": "手机",
+      "brand": "苹果",
+      "model": "iPhone 17",
+      "year": 2025,
+      "cpuOptions": [],
+      "ramOptions": [],
+      "gpuOptions": [],
+      "storageOptions": [
+        "256GB",
+        "512GB"
+      ],
+      "screenOptions": [],
+      "colorOptions": [
+        "黑色",
+        "白色",
+        "青雾蓝色",
+        "鼠尾草绿色",
+        "薰衣草紫色"
+      ],
+      "sourceUrl": "https://www.apple.com.cn/shop/buy-iphone/iphone-17",
+      "specSourceUrl": "https://www.apple.com.cn/iphone-17/specs/",
+      "releaseSourceUrl": "https://www.apple.com/newsroom/2025/09/apple-debuts-iphone-17/",
+      "sourceTitle": "iPhone 17 技术规格",
+      "checkedAt": "2026-12-11"
+    },
+    {
+      "productType": "手机",
+      "brand": "苹果",
+      "model": "iPhone 17e",
+      "year": 2026,
+      "cpuOptions": [],
+      "ramOptions": [],
+      "gpuOptions": [],
+      "storageOptions": [
+        "256GB",
+        "512GB"
+      ],
+      "screenOptions": [],
+      "colorOptions": [
+        "黑色",
+        "白色",
+        "浅粉色"
+      ],
+      "sourceUrl": "https://www.apple.com.cn/shop/buy-iphone/iphone-17e",
+      "specSourceUrl": "https://www.apple.com.cn/iphone-17e/specs/",
+      "releaseSourceUrl": "https://www.apple.com/newsroom/2026/03/apple-introduces-iphone-17e/",
+      "sourceTitle": "iPhone 17e 技术规格",
+      "checkedAt": "2026-12-11"
+    },
+    {
+      "productType": "手机",
+      "brand": "苹果",
+      "model": "iPhone 16",
+      "year": 2024,
+      "cpuOptions": [],
+      "ramOptions": [],
+      "gpuOptions": [],
+      "storageOptions": [
+        "128GB"
+      ],
+      "screenOptions": [],
+      "colorOptions": [
+        "黑色",
+        "白色",
+        "粉色",
+        "深青色",
+        "群青色"
+      ],
+      "sourceUrl": "https://www.apple.com.cn/shop/buy-iphone/iphone-16",
+      "specSourceUrl": "https://www.apple.com.cn/iphone-16/specs/",
+      "releaseSourceUrl": "https://www.apple.com/newsroom/2024/09/apple-introduces-iphone-16-and-iphone-16-plus/",
+      "sourceTitle": "iPhone 16 技术规格",
+      "checkedAt": "2026-12-11"
     }
   ]
 }
