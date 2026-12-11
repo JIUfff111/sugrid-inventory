@@ -12,7 +12,7 @@ const shared = require('../../scripts/sku-catalog/manual-options.cjs') as {
 
 export const MANUAL_SKU_OPTION_FIELDS = shared.fields;
 
-export type ManualSKUOptionField = 'cpuOptions' | 'ramOptions' | 'gpuOptions' | 'storageOptions' | 'screenOptions';
+export type ManualSKUOptionField = 'cpuOptions' | 'ramOptions' | 'gpuOptions' | 'storageOptions' | 'screenOptions' | 'colorOptions';
 export type ManualSKUOptions = Record<ManualSKUOptionField, string[]>;
 export type ManualSKUConfiguration = {
   manualSkuId: string | null;
@@ -21,6 +21,7 @@ export type ManualSKUConfiguration = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string;
 };
 
 export function normalizeManualSKUOptions(input: Record<string, unknown>) {

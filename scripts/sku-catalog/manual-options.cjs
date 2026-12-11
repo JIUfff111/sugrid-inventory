@@ -1,6 +1,6 @@
 const { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay } = require('./normalize-options.cjs');
 
-const fields = ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions'];
+const fields = ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions'];
 const MAX_OPTIONS_PER_FIELD = 1000;
 const defaultFormatters = {
   cpuOptions: formatCPUDisplay,
@@ -8,6 +8,7 @@ const defaultFormatters = {
   gpuOptions: formatGPUDisplay,
   storageOptions: value => value.replace(/(\d+(?:\.\d+)?)\s*(GB|TB)\b/gi, (_, size, unit) => `${size}${unit.toUpperCase()}`).replace(/\bssd\b/gi, 'SSD'),
   screenOptions: formatScreenDisplay,
+  colorOptions: value => value.replace(/\s+/g, ' '),
 };
 
 function normalizeManualSKUOptions(input, formatters = defaultFormatters) {
@@ -45,7 +46,7 @@ function parseManualSKUOptions(value) {
 
 function mergeManualSKUOptions(db, item, actorId, now, formatters = defaultFormatters) {
   if (!item.manualSkuId) return false;
-  const row = db.prepare(`SELECT cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, updatedBy
+  const row = db.prepare(`SELECT cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions, updatedBy
     FROM manual_skus WHERE id = ?`).get(item.manualSkuId);
   if (!row) throw new Error('关联的手工 SKU 不存在');
 
@@ -55,6 +56,7 @@ function mergeManualSKUOptions(db, item, actorId, now, formatters = defaultForma
     gpuOptions: item.gpu,
     storageOptions: item.storage,
     screenOptions: item.screen,
+    colorOptions: item.color,
   };
   const updates = [];
   const params = [];

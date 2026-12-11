@@ -9,7 +9,7 @@ import Link from 'next/link';
 import { ChevronRight, Search, Check, Plus, TrendingUp, X, Settings2, Shuffle } from 'lucide-react';
 import CustomSelect, { type SelectOption } from '@/components/CustomSelect';
 import { useWorkspaceDirty } from '@/components/WorkspaceContext';
-import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay, getSKUProductType, requiresComputerSpecs, SKU_PRODUCT_TYPES, uniqueCPUOptions, uniqueGPUOptions, uniqueScreenOptions } from '@/lib/sku-display';
+import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay, getSKUProductType, isPhoneProductType, requiresComputerSpecs, SKU_PRODUCT_TYPES, uniqueCPUOptions, uniqueGPUOptions, uniqueScreenOptions } from '@/lib/sku-display';
 import { canonicalSKUBrand } from '@/lib/sku-brand';
 import { formatProductName } from '@/lib/product-name';
 import { COMMON_RAM_OPTIONS, COMMON_STORAGE_OPTIONS } from '@/lib/hardware-options';
@@ -32,6 +32,7 @@ export interface SKU {
   gpuOptions: string[];
   storageOptions: string[];
   screenOptions: string[];
+  colorOptions: string[];
   priceMin?: number;
   priceMax?: number;
 }
@@ -47,6 +48,7 @@ export interface SelectedConfig {
   sn?: string;
   itemNumber?: string;
   purchasePrice?: number;
+  color: string;
   skuRemark?: string; // SKU 补充信息
   machineRemark?: string;
 }
@@ -86,6 +88,7 @@ function matchesSKUQuery(sku: SKU, value: string): boolean {
     ...sku.gpuOptions.map(formatGPUDisplay),
     ...sku.storageOptions,
     ...sku.screenOptions,
+    ...(sku.colorOptions || []),
   ];
   return values.some(item => {
     const normalized = item.toLocaleLowerCase();
@@ -232,6 +235,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
   const [gpuValue, setGpuValue] = useState<SpecValueState>(() => emptySpecValue());
   const [storageValue, setStorageValue] = useState<SpecValueState>(() => emptySpecValue(true));
   const [screenValue, setScreenValue] = useState<SpecValueState>(() => emptySpecValue());
+  const [colorValue, setColorValue] = useState<SpecValueState>(() => emptySpecValue());
   const [selectedTouchScreen, setSelectedTouchScreen] = useState<boolean | null>(null); // 改为 null，不默认选择
   
   // 单台录入的 SN/IMEI、价格和 SKU 补充信息
@@ -364,6 +368,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
 
   // 整机可选择“集显”；独立显卡商品只显示自己的显卡规格。
   const isGraphicsCard = selectedSKU?.productType === '显卡';
+  const isPhone = selectedSKU ? isPhoneProductType(selectedSKU.productType) : false;
   const validSinglePrice = Number.isFinite(singlePrice) && singlePrice >= 0 && (isGraphicsCard || singlePrice > 0);
   const gpuOptions = selectedSKU
     ? uniqueGPUOptions(isGraphicsCard ? selectedSKU.gpuOptions : ['集显', ...selectedSKU.gpuOptions])
@@ -371,9 +376,10 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
   const cpuOptions = selectedSKU ? uniqueCPUOptions(selectedSKU.cpuOptions) : [];
   const ramOptions = selectedSKU ? [...new Set([...selectedSKU.ramOptions, ...COMMON_RAM_OPTIONS])] : [];
   const storageOptions = selectedSKU
-    ? [...new Set(isManualCatalog ? [...selectedSKU.storageOptions, ...COMMON_STORAGE_OPTIONS] : STORAGE_OPTIONS)]
+    ? [...new Set(isPhone ? [...selectedSKU.storageOptions, ...COMMON_STORAGE_OPTIONS] : isManualCatalog ? [...selectedSKU.storageOptions, ...COMMON_STORAGE_OPTIONS] : STORAGE_OPTIONS)]
     : [];
   const screenOptions = selectedSKU ? uniqueScreenOptions(selectedSKU.screenOptions) : [];
+  const colorOptions = selectedSKU ? [...new Set(selectedSKU.colorOptions || [])] : [];
   const identityBrands = [...new Set(identityCatalog
     .filter(sku => getSKUProductType(sku.productType) === selectedProductType)
     .map(sku => canonicalSKUBrand(sku.brand)))].sort((left, right) => left.localeCompare(right, 'zh-CN'));
@@ -413,6 +419,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
     setGpuValue(emptySpecValue(uniqueGPUOptions(sku.productType === '显卡' ? sku.gpuOptions : ['集显', ...sku.gpuOptions]).length > 0));
     setStorageValue(emptySpecValue(true));
     setScreenValue(emptySpecValue(uniqueScreenOptions(sku.screenOptions).length > 0));
+    setColorValue(emptySpecValue((sku.colorOptions || []).length > 0));
     setSelectedTouchScreen(null); // 触屏也不默认选择
     setSingleSN('');
     setSingleItemNumber('');
@@ -459,7 +466,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
     }
     const identity: SKU = source && !isCustomBrand ? source : {
       id: '', productType: selectedProductType, brand, model, year,
-      cpuOptions: [], ramOptions: [], gpuOptions: [], storageOptions: [], screenOptions: [],
+      cpuOptions: [], ramOptions: [], gpuOptions: [], storageOptions: [], screenOptions: [], colorOptions: [],
     };
     setCreatingManualSku(true);
     setIdentityError('');
@@ -477,6 +484,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
           gpuOptions: identity.gpuOptions,
           storageOptions: identity.storageOptions,
           screenOptions: identity.screenOptions,
+          colorOptions: identity.colorOptions || [],
         }),
       });
       const result = await response.json() as { success?: boolean; data?: { item?: SKU }; error?: { message?: string } };
@@ -505,6 +513,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
 
   const hasRequiredConfig = () => {
     if (!selectedSKU) return false;
+    if (isPhone) return Boolean(activeSpecValue(storageValue).trim() && activeSpecValue(colorValue).trim());
     return Boolean(activeSpecValue(gpuValue).trim() && (!requiresComputerSpecs(selectedSKU.productType) || (
       activeSpecValue(cpuValue).trim() && activeSpecValue(ramValue).trim()
     )));
@@ -540,6 +549,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
       storage: isGraphicsCard ? '' : activeSpecValue(storageValue),
       screen: isGraphicsCard ? '' : formatScreenDisplay(activeSpecValue(screenValue)),
       touchScreen: isGraphicsCard ? undefined : selectedTouchScreen ?? undefined, // 未选择时传 undefined
+      color: isPhone ? activeSpecValue(colorValue).trim() : '',
       sn: normalizedSN,
       itemNumber: normalizedItemNumber,
       purchasePrice: singlePrice,
@@ -553,6 +563,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
       setGpuValue(emptySpecValue(gpuOptions.length > 0));
       setStorageValue(emptySpecValue(storageOptions.length > 0));
       setScreenValue(emptySpecValue(screenOptions.length > 0));
+      setColorValue(emptySpecValue(colorOptions.length > 0));
       setSelectedTouchScreen(null);
       setSingleSN('');
       setSingleItemNumber('');
@@ -577,6 +588,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
       storage: isGraphicsCard ? '' : activeSpecValue(storageValue),
       screen: isGraphicsCard ? '' : formatScreenDisplay(activeSpecValue(screenValue)),
       touchScreen: isGraphicsCard ? undefined : selectedTouchScreen ?? undefined, // 未选择时传 undefined
+      color: isPhone ? activeSpecValue(colorValue).trim() : '',
       skuRemark: skuRemark.trim() || undefined // 补充信息
     });
   };
@@ -643,7 +655,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
                     <ChevronRight className="w-3.5 h-3.5" />
                     <span>{selectedSKU ? getSKUDisplayName(selectedSKU) : ''}</span>
                     <ChevronRight className="w-3.5 h-3.5" />
-                    <span>{isGraphicsCard ? '填写显卡信息' : '填写机器配置'}</span>
+                    <span>{isPhone ? '填写手机信息' : isGraphicsCard ? '填写显卡信息' : '填写机器配置'}</span>
                   </>
                 )}
               </div>
@@ -924,7 +936,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
                             <div>
                               <div className="text-[15px] font-semibold text-ink-deep mb-2">{getSKUDisplayName(sku)}</div>
                               <div className="flex flex-wrap gap-2 text-[12px] text-ink-soft">
-                                {sku.productType === '显卡' ? <span>显卡规格: {sku.gpuOptions.length ? `${uniqueGPUOptions(sku.gpuOptions).length} 选项` : '手动填写'}</span> : <><span>CPU: {uniqueCPUOptions(sku.cpuOptions).length} 选项</span>
+                                {isPhoneProductType(sku.productType) ? <><span>容量: {sku.storageOptions.length} 选项</span><span>颜色: {(sku.colorOptions || []).length} 选项</span></> : sku.productType === '显卡' ? <span>显卡规格: {sku.gpuOptions.length ? `${uniqueGPUOptions(sku.gpuOptions).length} 选项` : '手动填写'}</span> : <><span>CPU: {uniqueCPUOptions(sku.cpuOptions).length} 选项</span>
                                 <span>•</span>
                                 <span>内存: {sku.ramOptions.length ? `${sku.ramOptions.length} 选项` : '手动填写'}</span>
                                 <span>•</span>
@@ -945,6 +957,10 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
                 {/* 配置选项 */}
               {step === 'config' && selectedSKU && (
                 <div className="space-y-3">
+                  {isPhone ? <>
+                    <SpecChoiceField label="机身容量" required options={storageOptions} value={storageValue} setValue={setStorageValue} listId="sku-phone-storage-options" placeholder="自定义输入容量，如：256GB" ariaLabel="手机容量，可选择预设或输入自定义值" />
+                    <SpecChoiceField label="颜色" required options={colorOptions} value={colorValue} setValue={setColorValue} listId="sku-phone-color-options" placeholder="自定义输入颜色" ariaLabel="手机颜色，可选择预设或输入自定义值" />
+                  </> : <>
                   {!isGraphicsCard && <>
                     <SpecChoiceField label="CPU 处理器" required options={cpuOptions} value={cpuValue} setValue={setCpuValue} listId="sku-cpu-options" placeholder="自定义输入 CPU，如：I5-10210U" ariaLabel="CPU 处理器，可选择预设或输入自定义值" formatOption={formatCPUDisplay} />
                     <SpecChoiceField label="内存" required options={ramOptions} value={ramValue} setValue={setRamValue} listId="sku-ram-options" placeholder="自定义输入内存，如：24GB" ariaLabel="内存，可选择预设或输入自定义值" />
@@ -985,6 +1001,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
                     </div>
                   </div>
 
+                  </>}
                   </>}
 
                   {/* SN/IMEI 和金额 */}

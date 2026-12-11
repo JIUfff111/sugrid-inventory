@@ -124,8 +124,12 @@ export function getSKUProductType(productType: string): string {
   return productType === '游戏本' ? '笔记本电脑' : productType;
 }
 
-export const SKU_PRODUCT_TYPES = ['笔记本电脑', '平板电脑', '显卡'] as const;
+export const SKU_PRODUCT_TYPES = ['笔记本电脑', '平板电脑', '手机', '显卡'] as const;
+
+export function isPhoneProductType(productType: string): boolean {
+  return getSKUProductType(productType) === '手机';
+}
 
 export function requiresComputerSpecs(productType: string): boolean {
-  return getSKUProductType(productType) !== '显卡';
+  return getSKUProductType(productType) !== '显卡' && !isPhoneProductType(productType);
 }
