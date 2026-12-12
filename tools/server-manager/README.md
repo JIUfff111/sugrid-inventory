@@ -14,7 +14,7 @@
 
 - 只更新 `main` 到 `origin/main`，并使用 `git pull --ff-only`。
 - 工作区存在已修改或未跟踪文件、分支分叉时会停止更新；不会 stash、reset、删除或覆盖文件。
-- 更新前停止服务并通过 SQLite 在线备份 API 备份当前数据库，然后执行 `git pull`、`npm ci`、`npm run db:init` 和 `npm run build`。
+- 更新前停止服务并通过 SQLite 在线备份 API 备份当前数据库，然后执行 `git pull`、`npm ci --include=dev`、`npm run db:init` 和 `npm run build`。
 - 更新步骤失败时不会假装成功；日志会保留在 `.tmp/server-manager/logs`，服务保持停止并显示失败步骤。
 
 ## Windows 启动模式

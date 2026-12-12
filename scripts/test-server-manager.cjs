@@ -8,6 +8,9 @@ const { execFileSync } = require('node:child_process');
 const test = require('node:test');
 const Database = require('better-sqlite3');
 const managerCorePath = path.resolve(__dirname, '../tools/server-manager/manager-core.cjs');
+const legacyManagerPath = path.resolve(__dirname, '../tools/server-manager/ServerManager.ps1');
+const desktopUpdaterPath = path.resolve(__dirname, '../tools/server-manager-desktop/src-tauri/src/backend.rs');
+const desktopUpdateFlowPath = path.resolve(__dirname, '../tools/server-manager-desktop/src/update-flow.ts');
 const { createDatabaseBackup, decideGitUpdate, parseGitStatus, readDecisionArguments, readEnvValue, resolveDatabasePath } = require('../tools/server-manager/manager-core.cjs');
 
 test('git status parser keeps tracked, renamed, and untracked paths', () => {
@@ -24,6 +27,20 @@ test('update policy only allows a clean fast-forward on the configured branch', 
   assert.equal(decideGitUpdate({ branch: 'main', dirtyPaths: ['package-lock.json'], behind: 1 }).state, 'blocked');
   assert.equal(decideGitUpdate({ branch: 'feature', behind: 1 }).state, 'blocked');
   assert.equal(decideGitUpdate({ branch: 'main', ahead: 1, behind: 1 }).state, 'blocked');
+});
+
+test('server update installs build-time development dependencies after pulling source', () => {
+  const legacyManager = fs.readFileSync(legacyManagerPath, 'utf8');
+  const desktopUpdater = fs.readFileSync(desktopUpdaterPath, 'utf8');
+  const desktopUpdateFlow = fs.readFileSync(desktopUpdateFlowPath, 'utf8');
+  const packageJson = require('../package.json');
+
+  assert.ok(packageJson.devDependencies['@tailwindcss/postcss']);
+  assert.match(legacyManager, /Invoke-ManagerCommand '安装锁定依赖' 'npm' 'ci --include=dev'/);
+  assert.match(legacyManager, /Args = 'ci --include=dev'/);
+  assert.match(desktopUpdater, /&\["ci", "--include=dev"\]/);
+  assert.match(desktopUpdater, /npm ci --include=dev/);
+  assert.match(desktopUpdateFlow, /npm ci --include=dev/);
 });
 
 test('Git decision CLI returns JSON for the PowerShell manager', () => {

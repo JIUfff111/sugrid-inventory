@@ -33,7 +33,7 @@ export const UPDATE_STEPS: UpdateStep[] = [
   {
     key: "dependencies",
     title: "安装依赖",
-    detail: "使用 npm ci 按锁文件安装依赖。",
+    detail: "使用 npm ci --include=dev 按锁文件安装构建依赖。",
   },
   {
     key: "migrate",

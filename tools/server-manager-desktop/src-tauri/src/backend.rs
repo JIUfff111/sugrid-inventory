@@ -1686,7 +1686,7 @@ fn start_managed_service_with_scan(
         .join("bin")
         .join("next");
     if !next_cli.is_file() {
-        return Err("找不到 Next.js CLI，请先在项目目录完成 npm ci。".into());
+        return Err("找不到 Next.js CLI，请先在项目目录完成 npm ci --include=dev。".into());
     }
     if !root.join(".next").join("BUILD_ID").is_file() {
         return Err("找不到生产构建，请先构建项目。".into());
@@ -2640,11 +2640,11 @@ fn run_update(app: AppHandle, state: Arc<ManagerState>) -> AppResult<String> {
     })?;
 
     let node = find_executable("node.exe")?;
-    emit_step(&app, &state, "dependencies", "npm ci 安装依赖", || {
+    emit_step(&app, &state, "dependencies", "npm ci --include=dev 安装构建依赖", || {
         run_npm(
             &root,
             &node,
-            &["ci"],
+            &["ci", "--include=dev"],
             Duration::from_secs(600),
             &log_dir,
             None,

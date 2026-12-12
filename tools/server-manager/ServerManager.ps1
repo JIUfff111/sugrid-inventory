@@ -488,7 +488,7 @@ function Invoke-DependencyInstall {
   Assert-DatabasePathKnown
   Assert-NoOtherProjectServices
   if ((Get-ProjectServiceStatus).State -ne 'Stopped') { throw '请先停止本端口的服务，再安装依赖。' }
-  $result = Invoke-ManagerCommand '安装锁定依赖' 'npm' 'ci'
+  $result = Invoke-ManagerCommand '安装锁定依赖' 'npm' 'ci --include=dev'
   if ($result.ExitCode -ne 0) { throw '依赖安装失败；请查看操作记录中的错误输出。' }
   Add-ManagerLog '依赖安装完成。'
 }
@@ -516,7 +516,7 @@ function Invoke-SafeUpdate {
     if ($pull.ExitCode -ne 0) { throw 'Git 拉取失败；请先检查日志和当前分支。' }
     $pullApplied = $true
     foreach ($step in @(
-        @{ Label = '安装锁定依赖'; Args = 'ci' },
+        @{ Label = '安装锁定依赖'; Args = 'ci --include=dev' },
         @{ Label = '更新数据库结构'; Args = 'run db:init' },
         @{ Label = '运行代码规范检查'; Args = 'run lint' },
         @{ Label = '运行 TypeScript 检查'; Args = 'exec -- tsc --noEmit' },
