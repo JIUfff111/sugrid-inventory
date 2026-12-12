@@ -53,6 +53,14 @@ async function main() {
       sn: 'LAPTOP-IMPORT-001', purchasePrice: 2400,
     });
     assert(laptopPurchaseItemErrors.includes('缺少必填字段 cpu'), 'laptop spec requirements should remain enforced');
+    const phonePurchaseItem = {
+      purchaseOrderId: 'order', productType: '手机', brand: '苹果', model: 'iPhone 17',
+      storage: '256GB', color: '冰川蓝', sn: 'PHONE-IMPORT-001', purchasePrice: 3500,
+    };
+    assert.deepEqual(dataManagement.validateRecord(dataManagement.DATA_RESOURCES.purchase_items, phonePurchaseItem), [],
+      'phone import requires capacity and color without computer-only fields');
+    assert(dataManagement.validateRecord(dataManagement.DATA_RESOURCES.purchase_items, { ...phonePurchaseItem, color: '' })
+      .includes('缺少必填字段 color'), 'phone import must require a color');
     const afterSaleResource = dataManagement.DATA_RESOURCES.after_sale_records;
     const normalizedAfterSale = dataManagement.normalizeImportRecord(afterSaleResource, {
       afterSaleNo: 'AS-IMPORT-OPTIONAL', inventoryId: 'inventory-test', sn: 'SN-IMPORT-OPTIONAL',
@@ -73,13 +81,14 @@ async function main() {
       '@/lib/machine-scan': load('src/lib/machine-scan.ts'),
     };
     routeDeps['@/lib/inventory-query'] = load('src/lib/inventory-query.ts', routeDeps);
+    routeDeps['@/lib/data-management-import-preview'] = load('src/lib/data-management-import-preview.ts', routeDeps);
     const previewImport = load('src/app/api/data-management/import/preview/route.ts', routeDeps);
     const routes = {
       resources: load('src/app/api/data-management/resources/route.ts', routeDeps),
       resource: load('src/app/api/data-management/[resource]/route.ts', routeDeps),
       export: load('src/app/api/data-management/export/route.ts', routeDeps),
       importPreview: previewImport,
-      import: load('src/app/api/data-management/import/route.ts', { ...routeDeps, './preview/route': previewImport }),
+      import: load('src/app/api/data-management/import/route.ts', routeDeps),
       inventory: load('src/app/api/inventory/route.ts', routeDeps),
       inventoryEdit: load('src/app/api/inventory/edit/route.ts', routeDeps),
       purgePreview: load('src/app/api/inventory/purge-preview/route.ts', routeDeps),
@@ -132,6 +141,8 @@ async function main() {
     db.exec('CREATE UNIQUE INDEX legacy_purchase_item_sn_unique ON purchase_items(sn)');
     db.prepare('DELETE FROM schema_migrations WHERE version=16').run();
     initDatabase(db);
+    assert(db.pragma('table_info(purchase_items)').some(column => column.name === 'color'),
+      'legacy purchase item table rebuild must preserve the phone color column');
     assert.equal(db.prepare("SELECT sn FROM purchase_items WHERE id='dm-item'").get().sn, 'PURGE-SN-001');
     assert.equal(db.prepare("SELECT purchaseItemId FROM inventory WHERE id='dm-machine'").get().purchaseItemId, 'dm-item');
     assert.deepEqual(db.pragma('foreign_key_check'), [], 'SN migration must preserve inventory foreign keys');
@@ -270,6 +281,22 @@ async function main() {
       resource: 'suppliers', mode: 'insert', content: { id: 'dm-typo', supplierName: '字段检查', status: 'active', supplierNmae: '错误拼写' },
     });
     assert(typoPreview.reports[0].errors.some(error => error.message.includes('supplierNmae')));
+    const invalidSkuOptionsPreview = await call(routes.importPreview.POST, '/api/data-management/import/preview', 'POST', {
+      resource: 'skus', mode: 'insert', content: {
+        id: 'dm-invalid-phone-sku', productType: '手机', brand: '苹果', model: 'iPhone Invalid Options',
+        colorOptions: '{invalid json',
+      },
+    });
+    assert(invalidSkuOptionsPreview.reports[0].errors.some(error => error.message.includes('colorOptions')));
+    assert.equal(invalidSkuOptionsPreview.canApply, false, 'invalid SKU option JSON must not be importable');
+    const validPhoneSkuPreview = await call(routes.importPreview.POST, '/api/data-management/import/preview', 'POST', {
+      resource: 'skus', mode: 'insert', content: {
+        id: 'dm-valid-phone-sku', productType: '手机', brand: '苹果', model: 'iPhone Valid Options',
+        storageOptions: ['256GB', '512GB'], colorOptions: ['午夜色'],
+      },
+    });
+    assert.equal(validPhoneSkuPreview.reports[0].valid, 1);
+    assert.equal(validPhoneSkuPreview.canApply, true);
     const authFieldPreview = await call(routes.importPreview.POST, '/api/data-management/import/preview', 'POST', {
       resource: 'suppliers', mode: 'insert', content: { id: 'dm-secret', supplierName: '认证字段检查', status: 'active', password: 'must-not-import' },
     });

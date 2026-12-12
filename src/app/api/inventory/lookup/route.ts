@@ -49,7 +49,7 @@ export async function GET(request: NextRequest) {
         where.push(`(i.sn LIKE ? ESCAPE '\\' OR i.itemNumber LIKE ? ESCAPE '\\')`);
         params.push(pattern, pattern);
       } else {
-        where.push(`(i.sn LIKE ? ESCAPE '\\' OR i.itemNumber LIKE ? ESCAPE '\\' OR (COALESCE(i.brand,'') || ' ' || COALESCE(i.model,'') || ' ' || COALESCE(i.year,'')) LIKE ? ESCAPE '\\' OR i.model LIKE ? ESCAPE '\\' OR i.saleOrderNo LIKE ? ESCAPE '\\')`);
+        where.push(`(i.sn LIKE ? ESCAPE '\\' OR i.itemNumber LIKE ? ESCAPE '\\' OR (COALESCE(i.brand,'') || ' ' || COALESCE(i.model,'') || ' ' || COALESCE(i.year,'') || ' ' || COALESCE(i.color,'')) LIKE ? ESCAPE '\\' OR i.model LIKE ? ESCAPE '\\' OR i.saleOrderNo LIKE ? ESCAPE '\\')`);
         params.push(`%${escaped}`,pattern,pattern,pattern,pattern);
       }
     }

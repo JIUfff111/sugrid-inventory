@@ -74,7 +74,7 @@ function rentalRowsSelect(today: string, soon: string, includeWorkspaceFields = 
     ${includeWorkspaceFields ? `CASE WHEN NULLIF(r.rentalOrderId, '') IS NULL THEN 1 ELSE ${orderMachineCount} END` : orderMachineCount} AS orderMachineCount,
     sr.transactionType AS saleTransactionType, sr.buyoutBuyerName, sr.buyoutSource,
     sr.depositRefundAmount, sr.depositAppliedAmount, sr.depositRetainedAmount, sr.settlementAdjustment, sr.settlementNote,
-    i.year AS year, i.warehouseId AS warehouseId,
+    i.year AS year, i.color AS color, i.warehouseId AS warehouseId,
     CASE WHEN i.deleted = 0 THEN i.sn END AS currentInventorySn,
     CAST(julianday(${rentalEndDay}) - julianday(${today}) AS INTEGER) AS daysUntilDue,
     CASE WHEN r.status = 'renting' AND ${rentalEndDay} < ${today} THEN 1 ELSE 0 END AS isOverdue,
@@ -138,7 +138,7 @@ export function serializeRentalDetails<T extends RentalRow>(rows: T[], legacy = 
 
 const searchColumns = [
   'r.rentalNo', 'ro.rentalNo', 'r.sn', 'CASE WHEN i.deleted = 0 THEN i.sn END',
-  'r.brand', 'r.model', 'CAST(i.year AS TEXT)',
+  'r.brand', 'r.model', 'CAST(i.year AS TEXT)', 'i.color',
   'r.customerName', 'r.customerPhone', 'ro.customerName', 'ro.customerPhone',
   'ro.handlerName', 'ro.salespersonName', 'ro.platformName', 'ro.platformOrderNo',
 ];

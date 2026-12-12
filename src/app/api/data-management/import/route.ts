@@ -4,7 +4,7 @@ import { authErrorResponse, hashPassword, requireSystemAccount } from '@/lib/aut
 import { errorResponse, generateId, formatDateTime, successResponse } from '@/lib/api-helpers';
 import db from '@/lib/db';
 import { createBackup, forceViewerPermissions, getResource, importPayload, normalizeImportRecord, normalizeValue, sanitizeRecord, validateManagedUserMutation, writeAudit, dbIntegrityErrors } from '@/lib/data-management';
-import { buildImportReport } from './preview/route';
+import { buildImportReport } from '@/lib/data-management-import-preview';
 
 function insertRecord(resource: ReturnType<typeof getResource>, raw: Record<string, unknown>, actorId: string) {
   if (!resource) throw new Error('数据资源不存在');

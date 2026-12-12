@@ -58,13 +58,14 @@ async function isolatedChecks() {
       purchaseDate, purchasedBy, createdBy) VALUES ('purchase-test', 'CG-TEST', 'CG-EXT', 'supplier-test',
       '回归供应商', '2026-10-20', ?, ?)`).run(user, user);
     function addMachine(id) {
+      const color = id === 'asset' ? '夜幕蓝色' : null;
       db.prepare(`INSERT INTO purchase_items (id, purchaseOrderId, productType, brand, model, year, cpu,
-        ram, storage, screen, sn, purchasePrice) VALUES (?, 'purchase-test', '笔记本电脑', 'ThinkPad',
-        'X13', 2020, 'i5', '16GB', '512GB', '', ?, 1000)`).run(`item-${id}`, `SN-${id}`);
+        ram, storage, screen, color, sn, purchasePrice) VALUES (?, 'purchase-test', '笔记本电脑', 'ThinkPad',
+        'X13', 2020, 'i5', '16GB', '512GB', '', ?, ?, 1000)`).run(`item-${id}`, color, `SN-${id}`);
       db.prepare(`INSERT INTO inventory (id, purchaseOrderId, purchaseItemId, sn, productType, brand,
-        model, year, cpu, ram, storage, screen, purchasePrice, supplierId, supplierName, inboundDate)
+        model, year, cpu, ram, storage, screen, color, purchasePrice, supplierId, supplierName, inboundDate)
         VALUES (?, 'purchase-test', ?, ?, '笔记本电脑', 'ThinkPad', 'X13', 2020, 'i5', '16GB', '512GB',
-        '', 1000, 'supplier-test', '回归供应商', '2026-10-20')`).run(id, `item-${id}`, `SN-${id}`);
+        '', ?, 1000, 'supplier-test', '回归供应商', '2026-10-20')`).run(id, `item-${id}`, `SN-${id}`, color);
     }
     ['trimmed', 'omitted', 'blank', 'null', 'boundary', 'invalid', 'rollback', 'race', 'asset'].forEach(addMachine);
     db.prepare(`INSERT INTO skus (id, productType, brand, model, year, ramOptions, storageOptions, createdBy)
@@ -147,6 +148,8 @@ async function isolatedChecks() {
       const filtered = await route.GET(new NextRequest(`http://localhost/api/sales?search=${encodeURIComponent(search)}`));
       assert.deepEqual((await filtered.json()).data.items.map((item) => item.id).sort(), expectedIds);
     }
+    const colorSearch = await route.GET(new NextRequest('http://localhost/api/sales?search=%E5%A4%9C%E5%B9%95%E8%93%9D%E8%89%B2'));
+    assert.deepEqual((await colorSearch.json()).data.items.map(item => [item.id, item.color]), [['asset', '夜幕蓝色']]);
     const sharedSkuBefore = db.prepare("SELECT ramOptions, storageOptions FROM skus WHERE id = 'sku-asset-test'").get();
     const changed = await post({ ...baseBody('asset'), items: [{ inventoryId: 'asset', sellingPrice: 1500,
       assetChange: { expectedRam: '16GB', expectedStorage: '512GB', ram: '32GB', storage: '1TB' } }] }, 201);
@@ -154,6 +157,7 @@ async function isolatedChecks() {
     assert.equal(changed.data.totalProfit, 500);
     assert.equal(changed.data.items[0].ram, '32GB');
     assert.equal(changed.data.items[0].storage, '1TB');
+    assert.equal(changed.data.items[0].color, '夜幕蓝色');
     assert.deepEqual(db.prepare("SELECT status, ram, storage, purchasePrice FROM inventory WHERE id = 'asset'").get(),
       { status: 'sold', ram: '32GB', storage: '1TB', purchasePrice: 1000 });
     assert.deepEqual(db.prepare("SELECT ramOptions, storageOptions FROM skus WHERE id = 'sku-asset-test'").get(), sharedSkuBefore);
@@ -162,6 +166,7 @@ async function isolatedChecks() {
     const storedSale = db.prepare('SELECT items FROM sales_records WHERE id = ?').get(changed.data.id);
     assert.equal(JSON.parse(storedSale.items)[0].ram, '32GB');
     assert.equal(JSON.parse(storedSale.items)[0].storage, '1TB');
+    assert.equal(JSON.parse(storedSale.items)[0].color, '夜幕蓝色');
     const storedLine = db.prepare('SELECT snapshot FROM sales_record_items WHERE salesRecordId = ?').get(changed.data.id);
     assert.equal(JSON.parse(storedLine.snapshot).ram, '32GB');
     assert.equal(JSON.parse(storedLine.snapshot).storage, '1TB');

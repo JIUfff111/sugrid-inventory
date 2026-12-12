@@ -31,6 +31,7 @@ type PrintItem = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color?: string | null;
   touchScreen: number | null;
   purchasePrice: number;
   supplierName: string;
@@ -119,7 +120,7 @@ export function useInventoryLabelPrinter() {
     <div id={printRootId} data-print-job={job.id} aria-hidden="true">{job.items.map((item) => <article key={item.id} className="direct-print-tag">
       <LabelCanvas template={job.template} values={{
         product: formatProductName(item),
-        config: [formatCPUDisplay(item.cpu), item.ram, formatGPUDisplay(item.gpu), item.storage, formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ') || '配置未补充',
+        config: [formatCPUDisplay(item.cpu), item.ram, formatGPUDisplay(item.gpu), item.storage, item.color && `颜色 ${item.color}`, formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ') || '配置未补充',
         sn: item.sn,
         itemNumber: item.itemNumber || '',
         purchasePrice: `¥${Number(item.purchasePrice).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,

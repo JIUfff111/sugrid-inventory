@@ -94,6 +94,11 @@ async function testRentalWorkspace(call, fixtures) {
   assert.equal(historicalMatch.items[0].key, currentMatch.items[0].key, 'old and current SN resolve to the same order');
   assert.equal((await list({ search: 'ONLINE-RENT-001', status: 'returned' })).total, 1, 'platform order number still finds the returned order');
   const returnedMachine = group.items.find(({ sn }) => sn === groupedAlertSns[0]);
+  const colorMatches = await list({ view: 'machines', search: '海岸蓝' });
+  assert.equal(colorMatches.total, 1, 'rental search should find the current phone color');
+  const colorDetail = await machineDetail(colorMatches.items[0].id);
+  assert.equal(colorDetail.color, '海岸蓝');
+  assert.match(colorDetail.config, /颜色 海岸蓝/);
   await call('rentals', 'PATCH', { id: returnedMachine.id, action: 'return', returnDate: chinaToday });
   const partial = await list({ search: returnedMachine.sn, status: 'renting' });
   assert.equal(partial.total, 1);
@@ -667,6 +672,7 @@ async function main() {
     assert.equal(inventory('RTN-APPEND-ENDED').status, 'in_stock');
     assert.equal(db.prepare('SELECT rentalStartDate,rentalEndDate FROM rental_records WHERE id=?').get(appendBase.id).rentalStartDate, appendBaseRow.rentalStartDate);
 
+    db.prepare("UPDATE inventory SET color = '海岸蓝' WHERE sn = 'RTN-BATCH-1'").run();
     const batchRental = await call('rentals', 'POST', {
       items: [
         { inventoryId: inventory('RTN-BATCH-1').id, rentalUnitPrice: 25, deposit: 100 },
@@ -680,6 +686,7 @@ async function main() {
     assert.equal(batchRental.totalPrice, 130);
     const batchItems = db.prepare('SELECT * FROM rental_records WHERE rentalOrderId = ? ORDER BY sn').all(batchRental.id);
     assert.equal(batchItems.length, 2);
+    assert.match(batchItems.find(item => item.sn === 'RTN-BATCH-1').config, /颜色 海岸蓝/);
     assert(batchItems.every(item => item.rentalNo !== batchRental.rentalNo));
     assert.deepEqual(batchItems.map(item => item.sn), ['RTN-BATCH-1', 'RTN-BATCH-2']);
     assert.equal(inventory('RTN-BATCH-1').status, 'renting');

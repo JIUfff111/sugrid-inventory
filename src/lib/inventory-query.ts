@@ -11,6 +11,7 @@ export interface InventoryFilters {
   storage?: string;
   gpu?: string;
   screen?: string;
+  color?: string;
   snContains?: string;
   itemNumberContains?: string;
   remarks?: string;
@@ -24,12 +25,13 @@ const containsFilters: Array<[keyof InventoryFilters, string]> = [
   ['storage', 'i.storage'],
   ['gpu', 'i.gpu'],
   ['screen', 'i.screen'],
+  ['color', 'i.color'],
   ['snContains', 'i.sn'],
   ['itemNumberContains', 'i.itemNumber'],
 ];
 
 const stringFilterKeys: Array<keyof InventoryFilters> = [
-  'brand', 'model', 'inboundFrom', 'inboundTo', 'productType', 'cpu', 'ram', 'storage', 'gpu', 'screen',
+  'brand', 'model', 'inboundFrom', 'inboundTo', 'productType', 'cpu', 'ram', 'storage', 'gpu', 'screen', 'color',
   'snContains', 'itemNumberContains', 'remarks', 'touchScreen',
 ];
 
@@ -107,12 +109,12 @@ export function getWhere(
     conditions.push(`(
       i.sn LIKE ? ESCAPE '!' OR i.itemNumber LIKE ? ESCAPE '!' OR i.brand LIKE ? ESCAPE '!' OR i.model LIKE ? ESCAPE '!' OR i.year LIKE ? ESCAPE '!' OR
       i.cpu LIKE ? ESCAPE '!' OR i.ram LIKE ? ESCAPE '!' OR i.gpu LIKE ? ESCAPE '!' OR
-      i.storage LIKE ? ESCAPE '!' OR i.screen LIKE ? ESCAPE '!' OR i.supplierName LIKE ? ESCAPE '!' OR
+      i.storage LIKE ? ESCAPE '!' OR i.screen LIKE ? ESCAPE '!' OR i.color LIKE ? ESCAPE '!' OR i.supplierName LIKE ? ESCAPE '!' OR
       po.purchaseNo LIKE ? ESCAPE '!' OR i.saleOrderNo LIKE ? ESCAPE '!' OR i.remark LIKE ? ESCAPE '!' OR
       i.skuRemark LIKE ? ESCAPE '!'
     )`);
     params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
-      pattern, pattern, pattern, pattern, pattern, pattern);
+      pattern, pattern, pattern, pattern, pattern, pattern, pattern);
   }
 
   if (configSearch) {
@@ -122,13 +124,13 @@ export function getWhere(
       conditions.push(`(
         i.productType LIKE ? ESCAPE '!' OR i.brand LIKE ? ESCAPE '!' OR i.model LIKE ? ESCAPE '!' OR
         i.year LIKE ? ESCAPE '!' OR i.cpu LIKE ? ESCAPE '!' OR i.ram LIKE ? ESCAPE '!' OR
-        i.storage LIKE ? ESCAPE '!' OR i.gpu LIKE ? ESCAPE '!' OR i.screen LIKE ? ESCAPE '!' OR
+        i.storage LIKE ? ESCAPE '!' OR i.gpu LIKE ? ESCAPE '!' OR i.screen LIKE ? ESCAPE '!' OR i.color LIKE ? ESCAPE '!' OR
         i.supplierName LIKE ? ESCAPE '!' OR po.purchaseNo LIKE ? ESCAPE '!' OR i.saleOrderNo LIKE ? ESCAPE '!' OR
         i.remark LIKE ? ESCAPE '!' OR i.skuRemark LIKE ? ESCAPE '!'
       )`);
       params.push(
         pattern, pattern, pattern, pattern, pattern, pattern, pattern,
-        pattern, pattern, pattern, pattern, pattern, pattern, pattern,
+        pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
       );
     }
   }

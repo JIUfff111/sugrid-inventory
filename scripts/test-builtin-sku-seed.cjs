@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Database = require('better-sqlite3');
 const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -20,6 +21,7 @@ function createDatabase() {
 }
 
 const expectedRamOptions = ['8GB', '16GB', '24GB', '32GB'];
+const phoneSkus = catalog.skus.filter((sku) => sku.productType === '手机');
 const fresh = createDatabase();
 try {
   assert.equal(formatCPUDisplay('AMD 锐龙 5 5600H'), 'R5-5600H');
@@ -34,7 +36,12 @@ try {
   assert.equal(catalog.skus.some((sku) => (sku.cpuOptions || []).some((value) => /^(?:Intel|英特尔|AMD|锐龙|Ryzen|酷睿)\b/i.test(value))), false);
   assert.equal(catalog.skus.some((sku) => (sku.gpuOptions || []).some((value) => /笔记本电脑 GPU|\d+GB/i.test(value))), false);
   assert.equal(catalog.skus.some((sku) => (sku.screenOptions || []).some((value) => /英寸|Hz|nits|sRGB|x\d/i.test(value))), false);
-  assert.equal(catalog.skus.length, 977);
+  assert.equal(catalog.skus.length, 983);
+  assert.equal(phoneSkus.length, 6);
+  assert.equal(phoneSkus.every((sku) => sku.ramOptions.length === 0 && sku.gpuOptions.length === 0 && sku.screenOptions.length === 0), true,
+    'phone catalog records must not contain computer-only options');
+  assert.equal(catalog.skus.filter((sku) => sku.productType !== '手机').every((sku) => JSON.stringify(sku.ramOptions) === JSON.stringify(expectedRamOptions)), true,
+    'non-phone built-in products must retain standardized RAM choices');
   assert.equal(catalog.skus.some((sku) => sku.brand === '红米'), false);
   assert.equal(catalog.skus.some((sku) => sku.year && String(sku.model).includes(String(sku.year))), false,
     'the model field must not repeat the separate model year');
@@ -86,15 +93,17 @@ try {
     };
     assert.ok(findMatch(normalized, catalog), `supplement model must resolve without duplication: ${model.model} ${model.modelYear}`);
   }
-  assert.equal(catalog.skus.every((sku) => JSON.stringify(sku.ramOptions) === JSON.stringify(expectedRamOptions)), true,
-    'all built-in products must offer the standardized RAM choices');
   const inserted = seedBuiltinSkus(fresh);
   assert.equal(inserted, catalog.skus.length);
   assert.equal(fresh.prepare('SELECT COUNT(*) AS count FROM skus WHERE deleted = 0').get().count, catalog.skus.length);
   assert.equal(seedBuiltinSkus(fresh), 0, 'repeated seeding must be a no-op');
   assert.equal(fresh.prepare('SELECT COUNT(*) AS count FROM skus').get().count, catalog.skus.length);
   assert.equal(fresh.prepare('SELECT COUNT(*) AS count FROM skus WHERE ramOptions = ?')
-    .get(JSON.stringify(expectedRamOptions)).count, catalog.skus.length);
+    .get(JSON.stringify(expectedRamOptions)).count, catalog.skus.length - phoneSkus.length);
+  const seededPhone = fresh.prepare(`SELECT productType, storageOptions, colorOptions FROM skus
+    WHERE brand = '苹果' AND model = 'iPhone 18 Pro' AND year = 2026`).get();
+  assert.deepEqual(JSON.parse(seededPhone.storageOptions), phoneSkus.find((sku) => sku.model === 'iPhone 18 Pro').storageOptions);
+  assert.deepEqual(JSON.parse(seededPhone.colorOptions), phoneSkus.find((sku) => sku.model === 'iPhone 18 Pro').colorOptions);
   const first = fresh.prepare('SELECT id, createdBy, priceMin, priceMax FROM skus ORDER BY brand, model LIMIT 1').get();
   assert.match(first.id, /^builtin_sku_[a-f0-9]{24}$/);
   assert.equal(first.createdBy, null);
@@ -102,6 +111,31 @@ try {
   assert.equal(first.priceMax, null);
 } finally {
   fresh.close();
+}
+
+const iphoneCatalogUpgrade = createDatabase();
+try {
+  const iphone = phoneSkus.find((sku) => sku.model === 'iPhone 18 Pro');
+  const builtinId = `builtin_sku_${createHash('sha256').update(JSON.stringify([iphone.productType, iphone.brand, iphone.model, iphone.year])).digest('hex').slice(0, 24)}`;
+  iphoneCatalogUpgrade.prepare(`INSERT INTO skus(id, productType, brand, model, year, colorOptions)
+    VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(builtinId, iphone.productType, iphone.brand, iphone.model, iphone.year, JSON.stringify(['本地已用颜色']));
+  iphoneCatalogUpgrade.prepare('INSERT INTO skus(id, productType, brand, model) VALUES (?, ?, ?, ?)')
+    .run('local-unrelated-sku', '笔记本电脑', '本地品牌', '本地型号');
+  iphoneCatalogUpgrade.prepare('DELETE FROM schema_migrations WHERE version = 43').run();
+  initDatabase(iphoneCatalogUpgrade);
+  const migratedPhone = iphoneCatalogUpgrade.prepare('SELECT colorOptions FROM skus WHERE id = ?').get(builtinId);
+  assert.deepEqual(JSON.parse(migratedPhone.colorOptions), [...new Set(['本地已用颜色', ...iphone.colorOptions])],
+    'catalog migration must merge iPhone colors while preserving colors already stored locally');
+  assert.equal(iphoneCatalogUpgrade.prepare('SELECT COUNT(*) AS count FROM skus WHERE productType = ? AND brand = ? AND model = ? AND year = ?')
+    .get(iphone.productType, iphone.brand, iphone.model, iphone.year).count, 1);
+  const totalAfterUpgrade = iphoneCatalogUpgrade.prepare('SELECT COUNT(*) AS count FROM skus').get().count;
+  initDatabase(iphoneCatalogUpgrade);
+  assert.equal(iphoneCatalogUpgrade.prepare('SELECT COUNT(*) AS count FROM skus').get().count, totalAfterUpgrade,
+    'phone catalog upgrade must be idempotent');
+  assert.equal(iphoneCatalogUpgrade.prepare("SELECT model FROM skus WHERE id = 'local-unrelated-sku'").get().model, '本地型号');
+} finally {
+  iphoneCatalogUpgrade.close();
 }
 
 const existing = createDatabase();

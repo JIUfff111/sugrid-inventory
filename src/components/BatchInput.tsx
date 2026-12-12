@@ -25,6 +25,7 @@ interface BatchInputProps {
     gpu: string;
     storage: string;
     screen: string;
+    color: string;
     touchScreen?: boolean;
     skuRemark?: string;
   };
@@ -40,6 +41,7 @@ interface BatchInputProps {
     gpu: string;
     storage: string;
     screen: string;
+    color: string;
     touchScreen?: boolean;
     skuRemark?: string;
     sn: string;
@@ -74,6 +76,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
     gpu: presetConfig?.gpu || '',
     storage: presetConfig?.storage || '',
     screen: presetConfig?.screen || '',
+    color: presetConfig?.color || '',
     touchScreen: presetConfig?.touchScreen,
     skuRemark: presetConfig?.skuRemark || ''
   });
@@ -91,6 +94,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
   });
   const computerSpecsRequired = requiresComputerSpecs(baseConfig.productType);
   const isGraphicsCard = baseConfig.productType === '显卡';
+  const isPhone = baseConfig.productType === '手机';
 
   // 添加一行
   const handleAddRow = () => {
@@ -154,6 +158,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
     // 验证通用配置
     if (!baseConfig.brand || !baseConfig.model ||
         (computerSpecsRequired && (!baseConfig.cpu || !baseConfig.ram)) ||
+        (isPhone && (!baseConfig.storage.trim() || !baseConfig.color.trim())) ||
         (isGraphicsCard && !baseConfig.gpu.trim())) {
       setToast({ show: true, message: '请填写完整的通用配置' });
       return;
@@ -189,6 +194,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
     // 组装数据
     const machines = rows.map(row => ({
       ...baseConfig,
+      ...(isPhone ? { cpu: '', ram: '', gpu: '', screen: '', touchScreen: undefined } : { color: '' }),
       ...(isGraphicsCard ? { cpu: '', ram: '', storage: '', screen: '', touchScreen: undefined } : {}),
       sn: row.sn.trim(),
       itemNumber: isGraphicsCard ? row.itemNumber.trim() : '',
@@ -217,9 +223,9 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
           {/* 标题栏 */}
           <div className="px-6 py-4 border-b border-line flex items-center justify-between flex-shrink-0">
             <div>
-              <h2 className="text-lg font-semibold text-ink-deep">{isGraphicsCard ? '批量录入显卡' : '批量录入机器'}</h2>
+              <h2 className="text-lg font-semibold text-ink-deep">{isGraphicsCard ? '批量录入显卡' : isPhone ? '批量录入手机' : '批量录入机器'}</h2>
               <p className="text-[13px] text-ink-soft mt-0.5">
-                {isGraphicsCard ? '同型号同规格，批量录入多张显卡' : '同型号同配置，批量录入多台机器'}
+                {isGraphicsCard ? '同型号同规格，批量录入多张显卡' : isPhone ? '同型号同容量和颜色，批量录入多台手机' : '同型号同配置，批量录入多台机器'}
               </p>
             </div>
             <button
@@ -245,7 +251,16 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                     <span className="text-ink-soft">品牌型号：</span>
                     <span className="font-medium text-ink-deep">{formatProductName(presetConfig)}</span>
                   </div>
-                  {presetConfig.productType !== '显卡' && <>
+                  {presetConfig.productType === '手机' ? <>
+                    <div>
+                      <span className="text-ink-soft">容量：</span>
+                      <span className="font-medium text-ink-deep">{presetConfig.storage}</span>
+                    </div>
+                    <div>
+                      <span className="text-ink-soft">颜色：</span>
+                      <span className="font-medium text-ink-deep">{presetConfig.color}</span>
+                    </div>
+                  </> : presetConfig.productType !== '显卡' && <>
                     <div>
                       <span className="text-ink-soft">CPU：</span>
                       <span className="font-medium text-ink-deep">{formatCPUDisplay(presetConfig.cpu)}</span>
@@ -259,19 +274,19 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                       <span className="font-medium text-ink-deep">{presetConfig.storage}</span>
                     </div>
                   </>}
-                  {presetConfig.gpu && (
+                  {presetConfig.productType !== '手机' && presetConfig.gpu && (
                     <div>
                       <span className="text-ink-soft">{isGraphicsCard ? '显卡规格：' : '显卡：'}</span>
                       <span className="font-medium text-ink-deep">{formatGPUDisplay(presetConfig.gpu)}</span>
                     </div>
                   )}
-                  {presetConfig.productType !== '显卡' && presetConfig.screen && (
+                  {presetConfig.productType !== '显卡' && presetConfig.productType !== '手机' && presetConfig.screen && (
                     <div>
                       <span className="text-ink-soft">屏幕：</span>
                       <span className="font-medium text-ink-deep">{formatScreenDisplay(presetConfig.screen)}</span>
                     </div>
                   )}
-                  {presetConfig.productType !== '显卡' && <div>
+                  {presetConfig.productType !== '显卡' && presetConfig.productType !== '手机' && <div>
                     <span className="text-ink-soft">触屏：</span>
                     <span className="font-medium text-ink-deep">{presetConfig.touchScreen === undefined ? '未选择' : presetConfig.touchScreen ? '是' : '否'}</span>
                   </div>}
@@ -304,7 +319,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                 </div>
 
                 {/* 品牌、型号及适用配置 */}
-                <div className={`grid gap-3 ${isGraphicsCard ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-4'}`}>
+                <div className={`grid gap-3 ${isGraphicsCard || isPhone ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-4'}`}>
                   <div>
                     <label className="block text-[12px] font-medium text-ink-deep mb-1.5">
                       品牌 <span className="text-danger">*</span>
@@ -347,7 +362,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                                focus:ring-primary/20 focus:border-primary transition-all"
                     />
                   </div>
-                  {!isGraphicsCard && <div>
+                  {!isGraphicsCard && !isPhone && <div>
                     <label className="block text-[12px] font-medium text-ink-deep mb-1.5">
                       CPU {computerSpecsRequired && <span className="text-danger">*</span>}
                     </label>
@@ -362,7 +377,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                                focus:ring-primary/20 focus:border-primary transition-all"
                     />
                   </div>}
-                  {!isGraphicsCard && <div>
+                  {!isGraphicsCard && !isPhone && <div>
                     <label className="block text-[12px] font-medium text-ink-deep mb-1.5">
                       内存 {computerSpecsRequired && <span className="text-danger">*</span>}
                     </label>
@@ -380,7 +395,16 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                 </div>
 
                 {/* 显卡及整机适用配置 */}
-                <div className={`grid gap-3 ${isGraphicsCard ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-4'}`}>
+                {isPhone ? <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="mb-1.5 block text-[12px] font-medium text-ink-deep">存储容量 <span className="text-danger">*</span></span>
+                    <input type="text" required value={baseConfig.storage} onChange={event => setBaseConfig({ ...baseConfig, storage: event.target.value })} placeholder="如：256GB" className="w-full rounded-lg border border-line bg-white/60 px-3 py-2 text-[13px] placeholder:text-ink-soft/50 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20" />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1.5 block text-[12px] font-medium text-ink-deep">颜色 <span className="text-danger">*</span></span>
+                    <input type="text" required value={baseConfig.color} onChange={event => setBaseConfig({ ...baseConfig, color: event.target.value })} placeholder="如：黑色" className="w-full rounded-lg border border-line bg-white/60 px-3 py-2 text-[13px] placeholder:text-ink-soft/50 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20" />
+                  </label>
+                </div> : <div className={`grid gap-3 ${isGraphicsCard ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-4'}`}>
                   <div>
                     <label className="block text-[12px] font-medium text-ink-deep mb-1.5">
                       {isGraphicsCard ? '显卡型号' : '显卡'} {isGraphicsCard && <span className="text-danger">*</span>}
@@ -453,7 +477,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
                     </div>
                     <p className="mt-1 text-[11px] text-ink-soft">不选择时保留为空</p>
                   </div>}
-                </div>
+                </div>}
               </div>
             </div>
             )}
@@ -462,7 +486,7 @@ export default function BatchInput({ presetConfig, onConfirm, onCancel, existing
             <div className="glass p-5 rounded-xl">
               <div className="flex items-center justify-between mb-4">
                 <h3 className="text-[15px] font-semibold text-ink-deep">
-                  {isGraphicsCard ? '显卡明细' : '机器明细'} ({rows.length} {isGraphicsCard ? '张' : '台'})
+                  {isGraphicsCard ? '显卡明细' : isPhone ? '手机明细' : '机器明细'} ({rows.length} {isGraphicsCard ? '张' : '台'})
                 </h3>
                 <button
                   onClick={handleAddRow}

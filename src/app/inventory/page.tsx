@@ -47,7 +47,7 @@ import {
   type InventoryTableColumnKey,
   type InventoryTablePreferences,
 } from '@/lib/inventory-table-preferences';
-import { TransfersWorkspace, type TransferPrefill } from '@/app/transfers/page';
+import { TransfersWorkspace, type TransferPrefill } from '@/app/transfers/TransfersWorkspace';
 import {
   ArrowRightLeft,
   BarChart3,
@@ -94,6 +94,7 @@ interface InventoryItem {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string | null;
   touchScreen: number | null;
   purchasePrice: number;
   supplierId: string;
@@ -141,6 +142,7 @@ type InventoryEditDraft = {
   gpu: string;
   storage: string;
   screen: string;
+  color: string;
   touchScreen: string;
   purchasePrice: string;
 };
@@ -165,6 +167,7 @@ const inventoryEditFields: Array<[keyof InventoryEditDraft, string, string]> = [
   ['gpu', '显卡', '自定义输入'],
   ['storage', '硬盘', '自定义输入'],
   ['screen', '屏幕信息', '自定义输入，例如 1k、2.5K'],
+  ['color', '颜色', '如：黑色'],
   ['purchasePrice', '采购价格', '请输入单台机器采购价'],
 ];
 
@@ -181,6 +184,7 @@ function inventoryEditDraftFrom(item: InventoryItem): InventoryEditDraft {
     gpu: item.gpu || '',
     storage: item.storage || '',
     screen: item.screen || '',
+    color: item.color || '',
     touchScreen: item.touchScreen == null ? '' : String(item.touchScreen),
     purchasePrice: String(item.purchasePrice ?? ''),
   };
@@ -1060,11 +1064,16 @@ export default function InventoryPage() {
       gpu: machineEditDraft.gpu.trim(),
       storage: machineEditDraft.storage.trim(),
       screen: machineEditDraft.screen.trim(),
+      color: machineEditDraft.productType === '手机' ? machineEditDraft.color.trim() : '',
       touchScreen: machineEditDraft.touchScreen === '' ? null : Number(machineEditDraft.touchScreen),
       purchasePrice: machineEditDraft.purchasePrice.trim() === '' ? Number.NaN : Number(machineEditDraft.purchasePrice),
     };
     if (!fields.sn || !fields.productType || !fields.brand || !fields.model) {
       setMachineEditError('SN、产品类型、品牌和型号不能为空');
+      return;
+    }
+    if (fields.productType === '手机' && (!fields.storage || !fields.color)) {
+      setMachineEditError('手机容量和颜色不能为空');
       return;
     }
     if (!Number.isFinite(fields.purchasePrice) || fields.purchasePrice < 0 || fields.purchasePrice > 1_000_000_000) {
@@ -1272,7 +1281,9 @@ export default function InventoryPage() {
       case 'year':
         return item.year || '-';
       case 'configuration':
-        return <><div className="truncate text-[12px] text-ink" title={[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ')}>{[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ') || '-'}</div><div className="mt-1 truncate text-[11px] text-ink-soft" title={[formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ')}>{[formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ') || '配置未补充'}</div></>;
+        return item.productType === '手机'
+          ? <><div className="truncate text-[12px] text-ink" title={item.storage || '-'}>{item.storage || '-'}</div><div className="mt-1 truncate text-[11px] text-ink-soft" title={item.color || '颜色未记录'}>{item.color ? `颜色 ${item.color}` : '颜色未记录'}</div></>
+          : <><div className="truncate text-[12px] text-ink" title={[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ')}>{[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ') || '-'}</div><div className="mt-1 truncate text-[11px] text-ink-soft" title={[formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ')}>{[formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].join(' · ') || '配置未补充'}</div></>;
       case 'cpu':
         return <span className="block truncate" title={formatCPUDisplay(item.cpu) || '-'}>{formatCPUDisplay(item.cpu) || '-'}</span>;
       case 'ram':
@@ -1573,7 +1584,7 @@ export default function InventoryPage() {
 
             <div className="flex-1 overflow-y-auto p-5">
               {selected.itemNumber && <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-line/70 bg-white/60 px-3 py-2 text-xs"><dl><DetailField label="编号" value={selected.itemNumber} /></dl><CopyTextButton value={selected.itemNumber} label="编号" /></div>}
-              <div className="mb-5 rounded-xl border border-line/70 bg-white/45 p-4"><div className="mb-3 flex items-center gap-2 text-[13px] font-medium text-ink-deep"><Pencil className="w-4 h-4 text-primary" />{productName(selected)}</div><dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-[12px]"><DetailField label="所在仓库" value={selected.warehouseName || warehouses.find(w => w.id === selected.warehouseId)?.name} /><DetailField label="产品类型" value={selected.productType} /><DetailField label="品牌型号" value={productName(selected)} /><DetailField label="采购价格" value={formatMoney(selected.purchasePrice)} /><DetailField label="CPU" value={formatCPUDisplay(selected.cpu)} /><DetailField label="内存" value={selected.ram} /><DetailField label="显卡" value={formatGPUDisplay(selected.gpu)} /><DetailField label="硬盘" value={selected.storage} /><DetailField label="屏幕" value={formatScreenDisplay(selected.screen)} /><DetailField label="触屏" value={selected.touchScreen === null ? '未填写' : selected.touchScreen ? '是' : '否'} /><DetailField label="供应商" value={selected.supplierName} /><DetailField label="采购单号" value={selected.purchaseNo} /><DetailField label="入库日期" value={formatDate(selected.inboundDate)} /><DetailField label={selected.status === 'in_stock' || selected.status === 'custom' ? '在库天数' : '入库距今'} value={`${Math.max(0, Number(selected.inboundDays || 0))} 天`} />{selected.soldDate && <DetailField label="售出日期" value={formatDate(selected.soldDate)} />}{selected.sellingPrice !== null && <DetailField label="销售价格" value={formatMoney(selected.sellingPrice)} />}</dl></div>
+              <div className="mb-5 rounded-xl border border-line/70 bg-white/45 p-4"><div className="mb-3 flex items-center gap-2 text-[13px] font-medium text-ink-deep"><Pencil className="w-4 h-4 text-primary" />{productName(selected)}</div><dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-[12px]"><DetailField label="所在仓库" value={selected.warehouseName || warehouses.find(w => w.id === selected.warehouseId)?.name} /><DetailField label="产品类型" value={selected.productType} /><DetailField label="品牌型号" value={productName(selected)} /><DetailField label="采购价格" value={formatMoney(selected.purchasePrice)} />{selected.productType === '手机' ? <><DetailField label="存储容量" value={selected.storage} /><DetailField label="颜色" value={selected.color} /></> : <><DetailField label="CPU" value={formatCPUDisplay(selected.cpu)} /><DetailField label="内存" value={selected.ram} /><DetailField label="显卡" value={formatGPUDisplay(selected.gpu)} /><DetailField label="硬盘" value={selected.storage} /><DetailField label="屏幕" value={formatScreenDisplay(selected.screen)} /><DetailField label="触屏" value={selected.touchScreen === null ? '未填写' : selected.touchScreen ? '是' : '否'} /></>}<DetailField label="供应商" value={selected.supplierName} /><DetailField label="采购单号" value={selected.purchaseNo} /><DetailField label="入库日期" value={formatDate(selected.inboundDate)} /><DetailField label={selected.status === 'in_stock' || selected.status === 'custom' ? '在库天数' : '入库距今'} value={`${Math.max(0, Number(selected.inboundDays || 0))} 天`} />{selected.soldDate && <DetailField label="售出日期" value={formatDate(selected.soldDate)} />}{selected.sellingPrice !== null && <DetailField label="销售价格" value={formatMoney(selected.sellingPrice)} />}</dl></div>
               <section className="mb-5 rounded-xl border border-primary/15 bg-primary/5 p-4"><p className="text-xs text-ink-soft">当前去向</p><p className="mt-2 text-sm text-ink-deep">{machineDestination(selected)}</p>{selected.exchangeReservationId && isAdmin && <Link href={`/after-sales?recordId=${encodeURIComponent(selected.exchangeReservationId)}`} className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary">查看换货预留单 {selected.exchangeReservationNo}</Link>}{selected.afterSaleId && isAdmin && <Link href={`/after-sales?recordId=${encodeURIComponent(selected.afterSaleId)}`} className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary">查看关联售后单 {selected.afterSaleNo}</Link>}{isAdmin && <Link href={`/sales/records?search=${encodeURIComponent(selected.sn)}`} className="mt-3 flex text-xs font-medium text-primary">查询本机销售历史</Link>}</section>{selected.statusRecord && <section className="mb-5 rounded-xl border border-line/70 bg-white/60 p-4"><h3 className="mb-3 text-sm font-medium">当前状态登记</h3><dl className="grid grid-cols-2 gap-3 text-xs"><DetailField label="原因" value={selected.statusRecord.reason} /><DetailField label="实际位置" value={`${selected.statusRecord.locationType === 'external' ? '外部 · ' : ''}${selected.statusRecord.location || '未填写'}`} /><DetailField label="位置类别" value={selected.statusRecord.locationType === 'external' ? '外部平台 / 寄卖' : '公司内部'} /><DetailField label="负责人" value={selected.statusRecord.responsiblePerson} /><DetailField label="预计归还" value={formatDate(selected.statusRecord.expectedReturnDate)} /><DetailField label="登记时间" value={formatDisplayDateTime(selected.statusRecord.createdAt || selected.statusRecord.startedAt)} /><DetailField label="可参与业务" value={inventoryBusinessCapabilityText(selected)} /></dl>{selected.statusRecord.remark && <p className="mt-3 whitespace-pre-wrap text-xs text-ink-soft">{selected.statusRecord.remark}</p>}</section>}
               <div className="mb-4 flex flex-wrap gap-2">{canEditInventory && <button type="button" className="btn-ghost inline-flex items-center gap-1.5" onClick={openMachineEditor}><Pencil className="h-4 w-4" />编辑机器资料</button>}{isAdmin && (selected.status === 'in_stock' || selected.status === 'custom') && <>{selected.status === 'in_stock' && <button type="button" className="btn-ghost inline-flex items-center gap-1.5" onClick={() => setAssetChangeMachine(selected)}><MemoryStick className="h-4 w-4" />资产变更</button>}<button type="button" className="btn-ghost inline-flex items-center gap-1.5" onClick={() => setStatusDialog({ mode: selected.status === 'custom' ? 'restore' : 'register', machine: selected })}><Wrench className="h-4 w-4" />{selected.status === 'custom' ? '处理当前状态 / 恢复业务' : '登记机器状态'}</button>{isSystemAccount && selected.status === 'in_stock' && <button type="button" className="inline-flex items-center gap-1.5 rounded-lg border border-danger/20 px-3 py-2 text-xs text-danger transition hover:bg-danger/5" onClick={() => setPurgeMachine(selected)}><Trash2 className="h-4 w-4" />永久删除</button>}</>}</div>
               <label htmlFor="inventory-remark" className="mb-2 block text-[13px] font-medium text-ink-deep">备注</label><textarea id="inventory-remark" value={remark} onChange={(event) => setRemark(event.target.value)} rows={5} placeholder="添加库存备注" disabled={!canEditInventory} className="field resize-y" />
@@ -1590,8 +1601,8 @@ export default function InventoryPage() {
       )}
       {selected && machineEditOpen && machineEditDraft && <BusinessDialog title="编辑机器资料" description={`仅修改当前机器档案，不改写采购单和既有业务快照。SN：${selected.sn}`} onClose={closeMachineEditor} footer={<><button type="button" className="btn-ghost" onClick={closeMachineEditor} disabled={savingMachineEdit}>取消</button><button type="submit" form="inventory-machine-edit" className="btn-primary inline-flex items-center gap-1.5" disabled={savingMachineEdit || !machineEditDirty}><Save className="h-4 w-4" />{savingMachineEdit ? '保存中...' : '保存资料'}</button></>}>
         <form id="inventory-machine-edit" onSubmit={saveMachineEdit} className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2">{inventoryEditFields.map(([field, label, placeholder]) => <label key={field} className="block min-w-0 text-xs font-medium text-ink-deep">{label}{['sn', 'productType', 'brand', 'model', 'purchasePrice'].includes(field) && <span className="ml-1 text-danger">*</span>}{field === 'productType' ? <div className="mt-1.5"><CustomSelect aria-label="机器产品类型" value={machineEditDraft.productType} onChange={value => { setMachineEditDraft(current => current ? { ...current, productType: value } : current); setMachineEditError(''); }} options={machineEditProductTypeOptions.map(value => ({ value, label: value }))} /></div> : field === 'brand' ? <div className="mt-1.5"><CustomSelect aria-label="机器品牌" value={machineEditDraft.brand} onChange={value => { setMachineEditDraft(current => current ? { ...current, brand: value } : current); setMachineEditError(''); }} options={machineEditBrandOptions.map(value => ({ value, label: value }))} searchable /></div> : <input type={field === 'year' || field === 'purchasePrice' ? 'number' : 'text'} min={field === 'year' ? 1900 : field === 'purchasePrice' ? 0 : undefined} max={field === 'year' ? 2100 : field === 'purchasePrice' ? 1_000_000_000 : undefined} step={field === 'purchasePrice' ? '0.01' : undefined} maxLength={field === 'year' || field === 'purchasePrice' ? undefined : field === 'sn' ? 120 : 160} value={machineEditDraft[field]} onChange={event => { setMachineEditDraft(current => current ? { ...current, [field]: event.target.value } : current); setMachineEditError(''); }} placeholder={placeholder} className="field mt-1.5" />}</label>)}
-            <label className="block text-xs font-medium text-ink-deep">触屏<div className="mt-1.5"><CustomSelect aria-label="机器触屏状态" value={machineEditDraft.touchScreen} onChange={value => { setMachineEditDraft(current => current ? { ...current, touchScreen: value } : current); setMachineEditError(''); }} options={[{ value: '', label: '未记录' }, { value: '0', label: '非触屏' }, { value: '1', label: '触屏' }]} /></div></label>
+          <div className="grid gap-3 sm:grid-cols-2">{inventoryEditFields.filter(([field]) => machineEditDraft.productType === '手机' ? ['sn', 'itemNumber', 'productType', 'brand', 'model', 'year', 'storage', 'color', 'purchasePrice'].includes(field) : field !== 'color').map(([field, label, placeholder]) => <label key={field} className="block min-w-0 text-xs font-medium text-ink-deep">{machineEditDraft.productType === '手机' && field === 'storage' ? '存储容量' : label}{(['sn', 'productType', 'brand', 'model', 'purchasePrice'].includes(field) || (machineEditDraft.productType === '手机' && ['storage', 'color'].includes(field))) && <span className="ml-1 text-danger">*</span>}{field === 'productType' ? <div className="mt-1.5"><CustomSelect aria-label="机器产品类型" value={machineEditDraft.productType} onChange={value => { setMachineEditDraft(current => current ? { ...current, productType: value } : current); setMachineEditError(''); }} options={machineEditProductTypeOptions.map(value => ({ value, label: value }))} /></div> : field === 'brand' ? <div className="mt-1.5"><CustomSelect aria-label="机器品牌" value={machineEditDraft.brand} onChange={value => { setMachineEditDraft(current => current ? { ...current, brand: value } : current); setMachineEditError(''); }} options={machineEditBrandOptions.map(value => ({ value, label: value }))} searchable /></div> : <input type={field === 'year' || field === 'purchasePrice' ? 'number' : 'text'} min={field === 'year' ? 1900 : field === 'purchasePrice' ? 0 : undefined} max={field === 'year' ? 2100 : field === 'purchasePrice' ? 1_000_000_000 : undefined} step={field === 'purchasePrice' ? '0.01' : undefined} maxLength={field === 'year' || field === 'purchasePrice' ? undefined : field === 'sn' ? 120 : 160} value={machineEditDraft[field]} onChange={event => { setMachineEditDraft(current => current ? { ...current, [field]: event.target.value } : current); setMachineEditError(''); }} placeholder={placeholder} className="field mt-1.5" />}</label>)}
+            {machineEditDraft.productType !== '手机' && <label className="block text-xs font-medium text-ink-deep">触屏<div className="mt-1.5"><CustomSelect aria-label="机器触屏状态" value={machineEditDraft.touchScreen} onChange={value => { setMachineEditDraft(current => current ? { ...current, touchScreen: value } : current); setMachineEditError(''); }} options={[{ value: '', label: '未记录' }, { value: '0', label: '非触屏' }, { value: '1', label: '触屏' }]} /></div></label>}
           </div>
           <p className="text-[11px] leading-5 text-ink-soft">屏幕规格保留自定义输入；修改后列表会显示新档案，既有业务记录仍按原快照追溯。</p>
           {machineEditError && <p role="alert" className="rounded-lg border border-danger/15 bg-danger/5 p-3 text-xs text-danger">{machineEditError}</p>}

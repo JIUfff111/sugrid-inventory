@@ -17,6 +17,7 @@ type ManualSKU = {
   gpuOptions: string;
   storageOptions: string;
   screenOptions: string;
+  colorOptions: string;
   isActive: number;
   deleted: number;
   createdBy: string | null;
@@ -34,6 +35,7 @@ function serializeManualSKU(row: ManualSKU) {
     gpuOptions: parseManualSKUOptions(row.gpuOptions),
     storageOptions: parseManualSKUOptions(row.storageOptions),
     screenOptions: parseManualSKUOptions(row.screenOptions),
+    colorOptions: parseManualSKUOptions(row.colorOptions),
   };
 }
 
@@ -48,7 +50,7 @@ function normalizeIdentity(input: Record<string, unknown>) {
     year = Number(yearRaw);
     if (!Number.isInteger(year) || year < 1900 || year > 2100) return { error: '型号年份必须在 1900 至 2100 之间' };
   }
-  if (!ALLOWED_PRODUCT_TYPES.has(productType)) return { error: '产品类型只支持笔记本电脑、平板电脑或显卡' };
+  if (!ALLOWED_PRODUCT_TYPES.has(productType)) return { error: '产品类型只支持笔记本电脑、平板电脑、手机或显卡' };
   if (!brand || brand.length > 80) return { error: '品牌不能为空且不能超过 80 个字符' };
   if (!sourceModel || sourceModel.length > 160) return { error: '型号不能为空且不能超过 160 个字符' };
 
@@ -111,7 +113,7 @@ export async function GET(request: NextRequest) {
       params.push(pattern, pattern, pattern, pattern);
     }
     const items = db.prepare(`
-      SELECT id, productType, brand, model, year, cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, isActive, createdAt, updatedAt
+      SELECT id, productType, brand, model, year, cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions, isActive, createdAt, updatedAt
       FROM manual_skus WHERE ${conditions.join(' AND ')}
       ORDER BY productType, brand COLLATE NOCASE, model COLLATE NOCASE, year DESC, id
     `).all(...params) as Array<Omit<ManualSKU, 'deleted' | 'createdBy' | 'updatedBy'>>;
@@ -137,8 +139,8 @@ export async function POST(request: NextRequest) {
     const id = generateId('msku');
     const timestamp = now();
     db.prepare(`
-      INSERT INTO manual_skus (id, productType, brand, model, year, cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, isActive, deleted, createdBy, updatedBy, createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)
+      INSERT INTO manual_skus (id, productType, brand, model, year, cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions, isActive, deleted, createdBy, updatedBy, createdAt, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)
     `).run(id, normalized.value.productType, normalized.value.brand, normalized.value.model, normalized.value.year,
       ...MANUAL_SKU_OPTION_FIELDS.map((field) => JSON.stringify(options.value?.[field] || [])), actor.id, actor.id, timestamp, timestamp);
     const item = db.prepare('SELECT * FROM manual_skus WHERE id = ?').get(id) as ManualSKU;
@@ -181,7 +183,7 @@ export async function PATCH(request: NextRequest) {
     const isActive = typeof body.isActive === 'boolean' ? Number(body.isActive) : existing.isActive;
     const timestamp = now();
     db.prepare(`
-      UPDATE manual_skus SET productType = ?, brand = ?, model = ?, year = ?, cpuOptions = ?, ramOptions = ?, gpuOptions = ?, storageOptions = ?, screenOptions = ?, isActive = ?, updatedBy = ?, updatedAt = ?
+      UPDATE manual_skus SET productType = ?, brand = ?, model = ?, year = ?, cpuOptions = ?, ramOptions = ?, gpuOptions = ?, storageOptions = ?, screenOptions = ?, colorOptions = ?, isActive = ?, updatedBy = ?, updatedAt = ?
       WHERE id = ? AND deleted = 0
     `).run(identity.productType, identity.brand, identity.model, identity.year,
       ...MANUAL_SKU_OPTION_FIELDS.map((field) => JSON.stringify(options.value?.[field] || [])), isActive, actor.id, timestamp, id);

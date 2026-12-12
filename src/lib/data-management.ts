@@ -49,13 +49,13 @@ export const DATA_RESOURCES: Record<string, DataResource> = {
   },
   skus: {
     key: 'skus', label: '内置 SKU', table: 'skus',
-    fields: ['id', 'productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'priceMin', 'priceMax', 'deleted', 'createdBy', 'createdAt', 'updatedAt'],
-    writable: ['productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'priceMin', 'priceMax', 'deleted'], searchFields: ['productType', 'brand', 'model', 'year'], orderBy: 'updatedAt DESC', required: ['productType', 'brand', 'model'],
+    fields: ['id', 'productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions', 'priceMin', 'priceMax', 'deleted', 'createdBy', 'createdAt', 'updatedAt'],
+    writable: ['productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions', 'priceMin', 'priceMax', 'deleted'], searchFields: ['productType', 'brand', 'model', 'year'], orderBy: 'updatedAt DESC', required: ['productType', 'brand', 'model'],
   },
   manual_skus: {
     key: 'manual_skus', label: '手工 SKU', table: 'manual_skus',
-    fields: ['id', 'productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'isActive', 'deleted', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'],
-    writable: ['productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'isActive', 'deleted'], searchFields: ['productType', 'brand', 'model', 'year'], orderBy: 'updatedAt DESC', required: ['productType', 'brand', 'model'],
+    fields: ['id', 'productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions', 'isActive', 'deleted', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'],
+    writable: ['productType', 'brand', 'model', 'year', 'cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions', 'isActive', 'deleted'], searchFields: ['productType', 'brand', 'model', 'year'], orderBy: 'updatedAt DESC', required: ['productType', 'brand', 'model'],
   },
   purchase_orders: {
     key: 'purchase_orders', label: '采购单', table: 'purchase_orders',
@@ -64,13 +64,13 @@ export const DATA_RESOURCES: Record<string, DataResource> = {
   },
   purchase_items: {
     key: 'purchase_items', label: '采购明细', table: 'purchase_items',
-    fields: ['id', 'purchaseOrderId', 'productType', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu', 'storage', 'screen', 'touchScreen', 'sn', 'itemNumber', 'purchasePrice', 'skuRemark', 'remark', 'skuId', 'manualSkuId', 'recordedBy', 'deleted', 'createdAt'],
-    writable: ['skuRemark', 'remark'], creatable: false, searchFields: ['sn', 'itemNumber', 'brand', 'model', 'purchaseOrderId'], orderBy: 'createdAt DESC', required: ['purchaseOrderId', 'productType', 'brand', 'model', 'cpu', 'ram', 'storage', 'screen', 'sn', 'purchasePrice'],
+    fields: ['id', 'purchaseOrderId', 'productType', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu', 'storage', 'screen', 'color', 'touchScreen', 'sn', 'itemNumber', 'purchasePrice', 'skuRemark', 'remark', 'skuId', 'manualSkuId', 'recordedBy', 'deleted', 'createdAt'],
+    writable: ['skuRemark', 'remark'], creatable: false, searchFields: ['sn', 'itemNumber', 'brand', 'model', 'color', 'purchaseOrderId'], orderBy: 'createdAt DESC', required: ['purchaseOrderId', 'productType', 'brand', 'model', 'cpu', 'ram', 'storage', 'screen', 'color', 'sn', 'purchasePrice'],
   },
   inventory: {
     key: 'inventory', label: '库存机器', table: 'inventory',
-    fields: ['id', 'purchaseOrderId', 'purchaseItemId', 'sn', 'itemNumber', 'productType', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu', 'storage', 'screen', 'touchScreen', 'purchasePrice', 'supplierId', 'supplierName', 'status', 'warehouseId', 'inboundDate', 'soldDate', 'sellingPrice', 'saleChannel', 'saleOrderNo', 'profit', 'rentalRecordId', 'remark', 'skuRemark', 'manualSkuId', 'deleted', 'createdAt', 'updatedAt'],
-    writable: ['remark', 'skuRemark'], deletable: false, creatable: false, searchFields: ['sn', 'itemNumber', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu', 'storage', 'screen', 'supplierName', 'status', 'saleOrderNo'], orderBy: 'createdAt DESC', required: ['purchaseOrderId', 'purchaseItemId', 'sn', 'productType', 'brand', 'model', 'cpu', 'ram', 'storage', 'screen', 'purchasePrice', 'supplierId', 'supplierName', 'status', 'inboundDate'],
+    fields: ['id', 'purchaseOrderId', 'purchaseItemId', 'sn', 'itemNumber', 'productType', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu', 'storage', 'screen', 'color', 'touchScreen', 'purchasePrice', 'supplierId', 'supplierName', 'status', 'warehouseId', 'inboundDate', 'soldDate', 'sellingPrice', 'saleChannel', 'saleOrderNo', 'profit', 'rentalRecordId', 'remark', 'skuRemark', 'manualSkuId', 'deleted', 'createdAt', 'updatedAt'],
+    writable: ['remark', 'skuRemark'], deletable: false, creatable: false, searchFields: ['sn', 'itemNumber', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu', 'storage', 'screen', 'color', 'supplierName', 'status', 'saleOrderNo'], orderBy: 'createdAt DESC', required: ['purchaseOrderId', 'purchaseItemId', 'sn', 'productType', 'brand', 'model', 'cpu', 'ram', 'storage', 'screen', 'color', 'purchasePrice', 'supplierId', 'supplierName', 'status', 'inboundDate'],
   },
   sales_records: {
     key: 'sales_records', label: '销售记录', table: 'sales_records',
@@ -243,6 +243,49 @@ export function normalizeValue(value: unknown) {
   return value;
 }
 
+const SKU_OPTION_FIELDS = ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions'];
+
+function normalizeSkuOptionLists(resource: DataResource, record: Record<string, unknown>) {
+  if (resource.key !== 'skus' && resource.key !== 'manual_skus') return;
+  for (const field of SKU_OPTION_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(record, field)) continue;
+    const value = record[field];
+    if (value === null || value === undefined || value === '') {
+      record[field] = '[]';
+      continue;
+    }
+    if (Array.isArray(value)) {
+      record[field] = JSON.stringify(value);
+      continue;
+    }
+    if (typeof value !== 'string') continue;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (Array.isArray(parsed)) record[field] = JSON.stringify(parsed);
+    } catch {
+      // Preserve invalid input so preview validation can report the field.
+    }
+  }
+}
+
+function validateSkuOptionLists(resource: DataResource, record: Record<string, unknown>) {
+  if (resource.key !== 'skus' && resource.key !== 'manual_skus') return [];
+  const errors: string[] = [];
+  for (const field of SKU_OPTION_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(record, field)) continue;
+    const value = record[field];
+    let parsed = value;
+    if (typeof value === 'string') {
+      try { parsed = JSON.parse(value); }
+      catch { parsed = null; }
+    }
+    if (!Array.isArray(parsed) || parsed.some(option => typeof option !== 'string')) {
+      errors.push(`字段 ${field} 必须是字符串数组或 JSON 字符串数组`);
+    }
+  }
+  return errors;
+}
+
 const IMPORT_USER_REFERENCE_FIELDS: Record<string, string[]> = {
   user_warehouses: ['createdBy'],
   warehouses: ['createdBy'],
@@ -302,6 +345,7 @@ export function normalizeImportRecord(
 ): ImportNormalization {
   const record = { ...raw };
   const warnings: string[] = [];
+  normalizeSkuOptionLists(resource, record);
   if (resource.key === 'after_sale_records' && (record.issueType === undefined || record.issueType === null)) record.issueType = '';
   if (resource.key === 'users') {
     const id = String(record.id ?? '').trim();
@@ -371,10 +415,14 @@ export function recordExists(resource: DataResource, id: string) {
 
 export function validateRecord(resource: DataResource, raw: Record<string, unknown>, mode: 'insert' | 'upsert' = 'insert') {
   const errors: string[] = [];
-  const isGraphicsCard = ['purchase_items', 'inventory'].includes(resource.key) && String(raw.productType || '').trim() === '显卡';
+  const isAssetItem = ['purchase_items', 'inventory'].includes(resource.key);
+  const productType = String(raw.productType || '').trim();
+  const isGraphicsCard = isAssetItem && productType === '显卡';
+  const isPhone = isAssetItem && productType === '手机';
   const computerSpecFields = new Set(['cpu', 'ram', 'storage', 'screen']);
   for (const field of resource.required || []) {
-    if (isGraphicsCard && computerSpecFields.has(field)) continue;
+    if ((isGraphicsCard || isPhone) && computerSpecFields.has(field) && !(isPhone && field === 'storage')) continue;
+    if (!isPhone && field === 'color') continue;
     if ((mode === 'insert' || Object.prototype.hasOwnProperty.call(raw, field)) && (raw[field] === undefined || raw[field] === null || String(raw[field]).trim() === '')) errors.push(`缺少必填字段 ${field}`);
   }
   for (const field of Object.keys(raw)) {
@@ -672,6 +720,7 @@ export function validateImportRecord(
   context: ImportValidationContext,
 ) {
   const errors = validateRecord(resource, raw, context.mode);
+  errors.push(...validateSkuOptionLists(resource, raw));
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
   for (const [field, value] of Object.entries(raw)) {
     const paths = nestedSensitivePaths(value, field);

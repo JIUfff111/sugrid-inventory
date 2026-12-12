@@ -43,6 +43,7 @@ interface InventoryRow {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string | null;
   touchScreen: number | null;
   purchasePrice: number;
   supplierId: string;
@@ -81,6 +82,7 @@ const inventorySelect = `
     i.gpu,
     i.storage,
     i.screen,
+    i.color,
     i.touchScreen,
     i.purchasePrice,
     i.supplierId,

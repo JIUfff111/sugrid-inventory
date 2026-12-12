@@ -35,6 +35,7 @@ type PurchaseItemInput = {
   gpu?: string | null;
   storage?: string;
   screen?: string;
+  color?: string;
   touchScreen?: boolean | null;
   sn?: string;
   itemNumber?: string;
@@ -56,6 +57,7 @@ type NormalizedItem = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string;
   touchScreen: number | null;
   sn: string;
   itemNumber: string;
@@ -109,6 +111,7 @@ type PurchaseItemRow = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string;
   touchScreen: number | null;
   sn: string;
   itemNumber: string | null;
@@ -166,6 +169,7 @@ function normalizeItems(items: unknown): NormalizedItem[] {
     gpu: item?.gpu === undefined || item?.gpu === null ? null : String(item.gpu).trim() || null,
     storage: String(item?.storage || '').trim(),
     screen: String(item?.screen || '').trim(),
+    color: String(item?.color || '').trim(),
     touchScreen: item?.touchScreen === undefined || item?.touchScreen === null
       ? null
       : item.touchScreen ? 1 : 0,
@@ -222,6 +226,8 @@ function validateOrderFields(body: OrderBody): string | null {
 function validateItems(items: NormalizedItem[], requireSnAndPrice: boolean): string | null {
   if (items.length === 0) return '至少添加一台机器';
   for (const item of items) {
+    if (item.productType === '手机' && (!item.storage || !item.color)) return '手机容量和颜色不能为空';
+    if (item.color.length > 160 || /[\r\n\u0000-\u001f\u007f]/.test(item.color)) return '手机颜色格式不正确';
     if (item.productType === '显卡' && !item.gpu) return '显卡规格不能为空';
     if (!item.brand || !item.model ||
         (requiresComputerSpecs(item.productType) && (!item.cpu || !item.ram || (!item.storage && !item.skuId && !item.manualSkuId)))) {
@@ -232,7 +238,7 @@ function validateItems(items: NormalizedItem[], requireSnAndPrice: boolean): str
     if (item.manualSkuId) {
       const options = normalizeManualSKUOptions({
         cpuOptions: [item.cpu], ramOptions: [item.ram], gpuOptions: [item.gpu || ''],
-        storageOptions: [item.storage], screenOptions: [item.screen],
+        storageOptions: [item.storage], screenOptions: [item.screen], colorOptions: [item.color],
       });
       if (options.error) return `手工 SKU 配置无效：${options.error}`;
     }
@@ -376,7 +382,7 @@ function orderDetail(id: string) {
   if (!order) return undefined;
   const items = (db.prepare(`
     SELECT pi.id, pi.skuId, pi.manualSkuId, pi.productType, pi.brand, pi.model, pi.year,
-      pi.cpu, pi.ram, pi.gpu, pi.storage, pi.screen, pi.touchScreen, pi.sn, pi.itemNumber,
+      pi.cpu, pi.ram, pi.gpu, pi.storage, pi.screen, pi.color, pi.touchScreen, pi.sn, pi.itemNumber,
       pi.purchasePrice, pi.remark, pi.skuRemark, pi.createdAt,
       inv.id AS inventoryId, inv.status AS inventoryStatus,
       COALESCE(NULLIF(iw.name, ''), NULLIF(iw.warehouseName, ''), iw.code) AS inventoryWarehouseName
@@ -419,16 +425,16 @@ function insertItemsAndInventory(order: Pick<OrderRow, 'id' | 'supplierId' | 'su
   const insertItem = db.prepare(`
     INSERT INTO purchase_items (
       id, purchaseOrderId, productType, brand, model, year, cpu, ram, gpu, storage,
-      screen, touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, skuId, manualSkuId, recordedBy, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      screen, color, touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, skuId, manualSkuId, recordedBy, createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertInventory = db.prepare(`
     INSERT INTO inventory (
       id, purchaseOrderId, purchaseItemId, sn, productType, brand, model, year,
-      cpu, ram, gpu, storage, screen, touchScreen, purchasePrice, itemNumber,
+      cpu, ram, gpu, storage, screen, color, touchScreen, purchasePrice, itemNumber,
       supplierId, supplierName, status, inboundDate, remark, skuRemark,
       deleted, createdAt, updatedAt, warehouseId, manualSkuId
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   for (const item of items) {
@@ -436,14 +442,14 @@ function insertItemsAndInventory(order: Pick<OrderRow, 'id' | 'supplierId' | 'su
     const sn = item.sn || `__draft_${itemId}`;
     insertItem.run(
       itemId, order.id, item.productType, item.brand, item.model, item.year, item.cpu, item.ram,
-      item.gpu, item.storage, item.screen, item.touchScreen, sn, item.itemNumber || null, item.purchasePrice,
+      item.gpu, item.storage, item.screen, item.color || null, item.touchScreen, sn, item.itemNumber || null, item.purchasePrice,
       item.remark, item.skuRemark, resolveMatchedSkuId(item), item.manualSkuId, order.actorId, now
     );
     if (inbound) {
       const inventoryId = generateId('inv');
       insertInventory.run(
         inventoryId, order.id, itemId, sn, item.productType, item.brand, item.model, item.year,
-        item.cpu, item.ram, item.gpu, item.storage, item.screen, item.touchScreen,
+        item.cpu, item.ram, item.gpu, item.storage, item.screen, item.color || null, item.touchScreen,
         item.purchasePrice, item.itemNumber || null, order.supplierId, order.supplierName, 'in_stock', order.purchaseDate,
         item.remark, item.skuRemark, 0, now, now, order.warehouseId, item.manualSkuId
       );
@@ -461,7 +467,7 @@ function replaceDraftItemsAndInventory(
 ) {
   const existing = db.prepare(`
     SELECT id, purchaseOrderId, productType, brand, model, year, cpu, ram, gpu, storage,
-      screen, touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, manualSkuId, createdAt, deleted
+      screen, color, touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, manualSkuId, createdAt, deleted
     FROM purchase_items WHERE purchaseOrderId = ? AND deleted = 0
   `).all(order.id) as DraftItemRow[];
   const existingById = new Map(existing.map((item) => [item.id, item]));
@@ -483,23 +489,23 @@ function replaceDraftItemsAndInventory(
 
   const updateItem = db.prepare(`
     UPDATE purchase_items SET productType = ?, brand = ?, model = ?, year = ?, cpu = ?, ram = ?,
-      gpu = ?, storage = ?, screen = ?, touchScreen = ?, sn = ?, itemNumber = ?, purchasePrice = ?,
+      gpu = ?, storage = ?, screen = ?, color = ?, touchScreen = ?, sn = ?, itemNumber = ?, purchasePrice = ?,
       remark = ?, skuRemark = ?, skuId = ?, manualSkuId = ?, deleted = 0
     WHERE id = ? AND purchaseOrderId = ?
   `);
   const insertItem = db.prepare(`
     INSERT INTO purchase_items (
       id, purchaseOrderId, productType, brand, model, year, cpu, ram, gpu, storage,
-      screen, touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, skuId, manualSkuId, recordedBy, deleted, createdAt
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      screen, color, touchScreen, sn, itemNumber, purchasePrice, remark, skuRemark, skuId, manualSkuId, recordedBy, deleted, createdAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `);
   const insertInventory = db.prepare(`
     INSERT INTO inventory (
       id, purchaseOrderId, purchaseItemId, sn, productType, brand, model, year,
-      cpu, ram, gpu, storage, screen, touchScreen, purchasePrice, itemNumber,
+      cpu, ram, gpu, storage, screen, color, touchScreen, purchasePrice, itemNumber,
       supplierId, supplierName, status, inboundDate, remark, skuRemark,
       deleted, createdAt, updatedAt, warehouseId, manualSkuId
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   for (const item of items) {
@@ -509,13 +515,13 @@ function replaceDraftItemsAndInventory(
     if (existingById.has(itemId)) {
       updateItem.run(
         item.productType, item.brand, item.model, item.year, item.cpu, item.ram, item.gpu,
-        item.storage, item.screen, item.touchScreen, sn, item.itemNumber || null, item.purchasePrice,
+        item.storage, item.screen, item.color || null, item.touchScreen, sn, item.itemNumber || null, item.purchasePrice,
         item.remark, item.skuRemark, skuId, item.manualSkuId, itemId, order.id,
       );
     } else {
       insertItem.run(
         itemId, order.id, item.productType, item.brand, item.model, item.year, item.cpu, item.ram,
-        item.gpu, item.storage, item.screen, item.touchScreen, sn, item.itemNumber || null, item.purchasePrice,
+        item.gpu, item.storage, item.screen, item.color || null, item.touchScreen, sn, item.itemNumber || null, item.purchasePrice,
         item.remark, item.skuRemark, skuId, item.manualSkuId, order.actorId, now,
       );
     }
@@ -523,7 +529,7 @@ function replaceDraftItemsAndInventory(
       const inventoryId = generateId('inv');
       insertInventory.run(
         inventoryId, order.id, itemId, sn, item.productType, item.brand, item.model, item.year,
-        item.cpu, item.ram, item.gpu, item.storage, item.screen, item.touchScreen,
+        item.cpu, item.ram, item.gpu, item.storage, item.screen, item.color || null, item.touchScreen,
         item.purchasePrice, item.itemNumber || null, order.supplierId, order.supplierName, 'in_stock', order.purchaseDate,
         item.remark, item.skuRemark, 0, now, now, order.warehouseId, item.manualSkuId,
       );
@@ -668,6 +674,7 @@ export async function GET(request: NextRequest) {
       OR instr(lower(COALESCE(pi.itemNumber, '')), lower(?)) > 0
       OR instr(lower(pi.brand), lower(?)) > 0
       OR instr(lower(pi.model), lower(?)) > 0
+      OR instr(lower(COALESCE(pi.color, '')), lower(?)) > 0
       OR instr(lower(pi.brand || ' ' || pi.model), lower(?)) > 0
     )`;
     if (isInbounded !== null && isInbounded !== '') {
@@ -687,7 +694,7 @@ export async function GET(request: NextRequest) {
           WHERE pi.purchaseOrderId = po.id AND pi.deleted = 0 AND ${machineMatchCondition}
         )
       )`);
-      params.push(search, search, search, search, search, search, search, search);
+      params.push(search, search, search, search, search, search, search, search, search);
     }
     if (supplierId) {
       conditions.push('po.supplierId = ?');
@@ -773,6 +780,7 @@ export async function GET(request: NextRequest) {
       productType: string;
       brand: string;
       model: string;
+      color: string;
       matchKind: 'sn' | 'itemNumber' | 'model';
     }>>();
     const matchedItemCounts = new Map<string, number>();
@@ -805,7 +813,7 @@ export async function GET(request: NextRequest) {
       if (search) {
         const matches = db.prepare(`
           WITH matching AS (
-            SELECT pi.purchaseOrderId, pi.id, pi.sn, pi.itemNumber, pi.productType, pi.brand, pi.model,
+            SELECT pi.purchaseOrderId, pi.id, pi.sn, pi.itemNumber, pi.productType, pi.brand, pi.model, pi.color,
               CASE
                 WHEN substr(pi.sn, 1, 8) <> '__draft_' AND lower(pi.sn) = lower(?) THEN 0
                 WHEN lower(COALESCE(pi.itemNumber, '')) = lower(?) THEN 1
@@ -825,7 +833,7 @@ export async function GET(request: NextRequest) {
           )
           SELECT * FROM ranked WHERE matchPosition <= 3
           ORDER BY purchaseOrderId, matchPosition
-        `).all(search, search, search, search, ...orderIds, search, search, search, search, search) as Array<{
+        `).all(search, search, search, search, ...orderIds, search, search, search, search, search, search) as Array<{
           purchaseOrderId: string;
           id: string;
           sn: string;
@@ -833,6 +841,7 @@ export async function GET(request: NextRequest) {
           productType: string;
           brand: string;
           model: string;
+          color: string | null;
           matchRank: number;
           matchedItemCount: number;
         }>;
@@ -845,6 +854,7 @@ export async function GET(request: NextRequest) {
             productType: item.productType,
             brand: item.brand,
             model: item.model,
+            color: item.color || '',
             matchKind: item.matchRank === 0 || item.matchRank === 2
               ? 'sn'
               : item.matchRank === 1 || item.matchRank === 3 ? 'itemNumber' : 'model',

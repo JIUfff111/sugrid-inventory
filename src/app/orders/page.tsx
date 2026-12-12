@@ -28,6 +28,7 @@ interface PurchaseOrderMatchedItem {
   productType: string;
   brand: string;
   model: string;
+  color: string;
   matchKind: 'sn' | 'itemNumber' | 'model';
 }
 
@@ -64,6 +65,7 @@ interface PurchaseOrderMachineDetail {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string | null;
   touchScreen?: boolean;
   sn: string;
   itemNumber: string;
@@ -99,6 +101,7 @@ interface MachineItem {
   gpu: string;
   storage: string;
   screen: string;
+  color: string;
   touchScreen?: boolean; // 可选：用户可以不选择
   sn: string;
   itemNumber?: string;
@@ -142,6 +145,7 @@ function PurchaseInfoField({ label, value, mono = false }: { label: string; valu
 }
 
 function purchaseConfigSummary(item: PurchaseOrderMachineDetail) {
+  if (item.productType === '手机') return [item.storage, item.color].filter(Boolean).join(' · ') || '手机规格未记录';
   if (!requiresComputerSpecs(item.productType)) {
     return item.gpu ? `显卡 ${formatGPUDisplay(item.gpu)}` : '显卡配置未记录';
   }
@@ -587,9 +591,11 @@ export default function OrdersPage() {
                           {expanded && (
                             <div id={`purchase-item-detail-${item.id}`} className="mt-3 border-t border-line/60 pt-3 motion-safe:animate-fade-in">
                               <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                                {requiresComputerSpecs(item.productType)
-                                  ? computerFields.map(([label, value]) => <PurchaseInfoField key={label} label={label} value={value} />)
-                                  : item.gpu && <PurchaseInfoField label="显卡型号" value={formatGPUDisplay(item.gpu)} />}
+                                {item.productType === '手机'
+                                  ? [['存储容量', item.storage || '未填写'], ['颜色', item.color || '未填写']].map(([label, value]) => <PurchaseInfoField key={label} label={label} value={value} />)
+                                  : requiresComputerSpecs(item.productType)
+                                    ? computerFields.map(([label, value]) => <PurchaseInfoField key={label} label={label} value={value} />)
+                                    : item.gpu && <PurchaseInfoField label="显卡型号" value={formatGPUDisplay(item.gpu)} />}
                               </dl>
                               <div className="mt-2 grid gap-2 sm:grid-cols-2">
                                 <div className="rounded-lg border border-line/60 bg-paper/45 px-3 py-2.5">
@@ -855,6 +861,7 @@ export default function OrdersPage() {
                               title="在采购明细中定位这台机器"
                             >
                               <span className="font-medium">{item.brand} {item.model}</span>
+                              {item.color && <span className="ml-2">颜色 {item.color}</span>}
                               {item.sn && <span className="ml-2 break-all font-mono">SN {item.sn}</span>}
                               {item.itemNumber && <span className="ml-2 break-all font-mono">编号 {item.itemNumber}</span>}
                             </button>
@@ -961,7 +968,10 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
   const [editingMachineDraft, setEditingMachineDraft] = useState<MachineItem | null>(null);
   const [snConflicts, setSnConflicts] = useState<PurchaseSnConflict[]>([]);
   const [snConflictReviewOpen, setSnConflictReviewOpen] = useState(false);
-  const editingMachineStorageRequired = Boolean(editingMachineDraft && requiresComputerSpecs(editingMachineDraft.productType) && !editingMachineDraft.skuId && !editingMachineDraft.manualSkuId);
+  const editingMachineStorageRequired = Boolean(editingMachineDraft && (
+    editingMachineDraft.productType === '手机' ||
+    (requiresComputerSpecs(editingMachineDraft.productType) && !editingMachineDraft.skuId && !editingMachineDraft.manualSkuId)
+  ));
   const [saving, setSaving] = useState(false); // 保存中状态
   useWorkspaceDirty(JSON.stringify({ formData, machineItems }) !== baseline || showSKUSelector || showManualSKUSelector || showBatchInput || editingMachineDraft !== null);
   const [toast, setToast] = useState<{ show: boolean; type: 'success' | 'error' | 'warning' | 'info'; message: string }>({
@@ -1002,6 +1012,7 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
           gpu: item.gpu || '',
           storage: item.storage || '',
           screen: item.screen || '',
+          color: item.color || '',
           touchScreen: item.touchScreen,
           sn: item.sn || '',
           itemNumber: item.itemNumber || '',
@@ -1074,6 +1085,7 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
       gpu: config.gpu,
       storage: config.storage,
       screen: config.screen,
+      color: config.color,
       touchScreen: config.touchScreen,
       sn: config.sn || '',
       itemNumber: config.itemNumber || '',
@@ -1107,6 +1119,7 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
       gpu: config.gpu,
       storage: config.storage,
       screen: config.screen,
+      color: config.color,
       touchScreen: config.touchScreen,
       skuRemark: config.skuRemark
     });
@@ -1250,13 +1263,15 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
     if (!editingMachineDraft) return;
     const computerSpecsRequired = requiresComputerSpecs(editingMachineDraft.productType);
     const isGraphicsCard = editingMachineDraft.productType === '显卡';
-    const storageRequired = computerSpecsRequired && !editingMachineDraft.skuId && !editingMachineDraft.manualSkuId;
+    const isPhone = editingMachineDraft.productType === '手机';
+    const storageRequired = isPhone || (computerSpecsRequired && !editingMachineDraft.skuId && !editingMachineDraft.manualSkuId);
     if (
       !editingMachineDraft.productType.trim() ||
       !editingMachineDraft.brand.trim() ||
       !editingMachineDraft.model.trim() ||
       (computerSpecsRequired && (!editingMachineDraft.cpu.trim() || !editingMachineDraft.ram.trim())) ||
       (storageRequired && !editingMachineDraft.storage.trim()) ||
+      (isPhone && !editingMachineDraft.color.trim()) ||
       (isGraphicsCard && !editingMachineDraft.gpu.trim())
     ) {
       setToast({ show: true, type: 'warning', message: storageRequired ? '请填写产品类型、品牌、型号、CPU、内存和硬盘' : computerSpecsRequired ? '请填写产品类型、品牌、型号、CPU 和内存' : isGraphicsCard ? '请填写产品类型、品牌、型号和显卡型号' : '请填写产品类型、品牌和型号' });
@@ -1292,6 +1307,7 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
     if (!formData.purchaseDate) return '请选择采购时间';
     if (!formData.purchasedBy.trim()) return '请填写采购人';
     if (machineItems.length === 0) return '请至少添加一台机器';
+    if (machineItems.some((item) => item.productType === '手机' && (!item.storage.trim() || !item.color.trim()))) return '请填写所有手机的容量和颜色';
     if (inbound) {
       if (machineItems.some((item) => !item.sn.trim())) return '请填写所有机器的 SN 序列号';
       if (machineItems.some((item) => !Number.isFinite(item.purchasePrice) || item.purchasePrice < 0 || (item.productType !== '显卡' && item.purchasePrice === 0))) return '请填写非显卡商品的采购价格；显卡可留空或填 0';
@@ -1584,6 +1600,8 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
                             <div>显卡型号: {formatGPUDisplay(item.gpu) || '待填写'}</div>
                             {item.itemNumber && <div>编号：{item.itemNumber}</div>}
                           </>
+                        ) : item.productType === '手机' ? (
+                          <div>{[item.storage, item.color].filter(Boolean).join(' / ') || '容量和颜色待填写'}</div>
                         ) : <>
                           <div>{[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' / ') || '配置未补充'}</div>
                           <div className="flex flex-wrap gap-2">
@@ -1650,10 +1668,15 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
                           ['gpu', '显卡', '选填'],
                           ['storage', '硬盘', '选填，选择或输入'],
                           ['screen', '屏幕分辨率', '选填'],
-                        ] as const).filter(([field]) => editingMachineDraft.productType !== '显卡' || !['cpu', 'ram', 'storage', 'screen'].some(hidden => hidden === field)).map(([field, label, placeholder]) => (
+                          ['color', '颜色', '选择或输入颜色'],
+                        ] as const).filter(([field]) => {
+                          if (editingMachineDraft.productType === '手机') return ['productType', 'brand', 'model', 'storage', 'color'].includes(field);
+                          if (field === 'color') return false;
+                          return editingMachineDraft.productType !== '显卡' || !['cpu', 'ram', 'storage', 'screen', 'color'].some(hidden => hidden === field);
+                        }).map(([field, label, placeholder]) => (
                           <label key={field} className="block">
                             <span className="block text-[12px] font-medium text-ink-deep mb-1.5">
-                              {editingMachineDraft.productType === '显卡' && field === 'gpu' ? '显卡型号' : label}{(field === 'productType' || field === 'brand' || field === 'model' || (editingMachineDraft.productType === '显卡' && field === 'gpu') || (requiresComputerSpecs(editingMachineDraft.productType) && ['cpu', 'ram'].includes(field)) || (field === 'storage' && editingMachineStorageRequired)) && <span className="text-danger"> *</span>}
+                              {editingMachineDraft.productType === '显卡' && field === 'gpu' ? '显卡型号' : editingMachineDraft.productType === '手机' && field === 'storage' ? '存储容量' : label}{(field === 'productType' || field === 'brand' || field === 'model' || (editingMachineDraft.productType === '显卡' && field === 'gpu') || (requiresComputerSpecs(editingMachineDraft.productType) && ['cpu', 'ram'].includes(field)) || (field === 'storage' && editingMachineStorageRequired) || (editingMachineDraft.productType === '手机' && field === 'color')) && <span className="text-danger"> *</span>}
                             </span>
                             {field === 'productType' ? (
                               <CustomSelect
@@ -1669,7 +1692,7 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
                               onChange={(event) => updateEditingMachineDraft(field, event.target.value)}
                               placeholder={editingMachineDraft.productType === '显卡' && field === 'gpu' ? '如：RTX 4060' : placeholder}
                               readOnly={Boolean(editingMachineDraft.manualSkuId && ['productType', 'brand', 'model'].includes(field))}
-                              required={field === 'brand' || field === 'model' || (editingMachineDraft.productType === '显卡' && field === 'gpu') || (requiresComputerSpecs(editingMachineDraft.productType) && ['cpu', 'ram'].includes(field)) || (field === 'storage' && editingMachineStorageRequired)}
+                              required={field === 'brand' || field === 'model' || (editingMachineDraft.productType === '显卡' && field === 'gpu') || (requiresComputerSpecs(editingMachineDraft.productType) && ['cpu', 'ram'].includes(field)) || (field === 'storage' && editingMachineStorageRequired) || (editingMachineDraft.productType === '手机' && field === 'color')}
                               className="w-full px-3 py-2 bg-white border border-line rounded-lg text-[13px] placeholder:text-ink-soft/50 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
                             />}
                             {editingMachineDraft.manualSkuId && field === 'ram' && <datalist id="purchase-manual-sku-ram-options">{COMMON_RAM_OPTIONS.map(option => <option key={option} value={option} />)}</datalist>}
@@ -1692,7 +1715,7 @@ function PurchaseOrderForm({ onCancel, orderId, onSuccess }: PurchaseOrderFormPr
                       </div>
                       {editingMachineDraft.manualSkuId && <p className="text-[11px] text-ink-soft">品牌、型号与年份由独立手工 SKU 库管理；如需修改，请到手工 SKU 库更新档案。</p>}
 
-                      {editingMachineDraft.productType !== '显卡' && <div>
+                      {requiresComputerSpecs(editingMachineDraft.productType) && <div>
                         <span className="block text-[12px] font-medium text-ink-deep mb-1.5">触屏</span>
                         <div className="flex flex-wrap gap-2">
                           <button

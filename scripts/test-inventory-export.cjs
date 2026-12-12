@@ -43,6 +43,7 @@ async function run() {
     }
     db.prepare("UPDATE inventory SET remark = '机器备注唯一资产识别词' WHERE id = 'qa-machine-3'").run();
     db.prepare("UPDATE inventory SET skuRemark = 'SKU备注唯一识别词' WHERE id = 'qa-machine-4'").run();
+    db.prepare("UPDATE inventory SET color = '钛金属色' WHERE id = 'qa-machine-5'").run();
     db.prepare("INSERT INTO inventory_status_definitions(id,name,color,allowStockOperations,isActive,createdBy,updatedBy,createdAt,updatedAt) VALUES ('qa-status','QA 自定义状态','#2563eb',0,1,?,?,?,?)").run(adminId, adminId, now, now);
     for (const [index, warehouseId] of [[0, 'warehouse_main'], [1, 'warehouse_east']]) {
       const recordId = `qa-status-record-${index}`;
@@ -117,6 +118,9 @@ async function run() {
     assert.equal((await getInventory('status=all&pageSize=100&cpu=i5-1340P&ram=16GB&gpu=%E9%9B%86%E6%88%90%E6%98%BE%E5%8D%A1&screen=13.3&snContains=0001&itemNumberContains=ASSET-0001&remarks=备注%201')).total, 1, 'configuration, serial, item number and remarks filters compose');
     assert.equal((await getInventory('status=all&pageSize=100&configSearch=唯一资产识别词')).total, 1, 'configuration search matches machine remarks');
     assert.equal((await getInventory('status=all&pageSize=100&configSearch=SKU备注唯一识别词')).total, 1, 'configuration search matches SKU remarks');
+    assert.equal((await getInventory('status=all&pageSize=100&configSearch=钛金属色')).total, 1, 'configuration search includes phone color');
+    const phoneColorCsv = await post({ action: 'download', mode: 'filtered', query: 'status=all&configSearch=钛金属色', columns: ['configuration'] });
+    assert((await phoneColorCsv.text()).includes('颜色 钛金属色'), 'configuration exports include the structured color value');
     const pinDefinitions = ['a', 'b', 'c', 'd', 'e', 'disabled'].map((id, index) => ({ id, isActive: index < 5 }));
     assert.deepEqual(statusPreferences.defaultPinnedInventoryStatusIds(pinDefinitions), ['a', 'b', 'c', 'd'], 'default status bar has at most four custom statuses');
     assert.deepEqual(statusPreferences.normalizePinnedInventoryStatusIds(['e', 'a', 'a', 'disabled', 'b', 'c', 'd'], pinDefinitions), ['e', 'a', 'b', 'c'], 'saved pins are unique, active, and capped at four');

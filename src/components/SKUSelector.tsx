@@ -376,7 +376,7 @@ export default function SKUSelector({ catalogSource = 'builtin', startInCustomMo
   const cpuOptions = selectedSKU ? uniqueCPUOptions(selectedSKU.cpuOptions) : [];
   const ramOptions = selectedSKU ? [...new Set([...selectedSKU.ramOptions, ...COMMON_RAM_OPTIONS])] : [];
   const storageOptions = selectedSKU
-    ? [...new Set(isPhone ? [...selectedSKU.storageOptions, ...COMMON_STORAGE_OPTIONS] : isManualCatalog ? [...selectedSKU.storageOptions, ...COMMON_STORAGE_OPTIONS] : STORAGE_OPTIONS)]
+    ? [...new Set(isPhone ? selectedSKU.storageOptions : isManualCatalog ? [...selectedSKU.storageOptions, ...COMMON_STORAGE_OPTIONS] : STORAGE_OPTIONS)]
     : [];
   const screenOptions = selectedSKU ? uniqueScreenOptions(selectedSKU.screenOptions) : [];
   const colorOptions = selectedSKU ? [...new Set(selectedSKU.colorOptions || [])] : [];

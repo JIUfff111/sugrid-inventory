@@ -16,9 +16,9 @@ import { matchesMachineScanSerial, stripMachineScanSuffix } from '@/lib/machine-
 import { formatProductName } from '@/lib/product-name';
 import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay } from '@/lib/sku-display';
 
-type SoldItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; gpu?: string | null; storage: string; screen?: string | null; sellingPrice: number | null; purchasePrice: number; saleOrderNo: string | null; salesRecordNo?: string | null; saleChannel?: string | null; saleDate?: string | null; warehouseId?: string | null };
-type ReplacementItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; gpu?: string | null; storage: string; screen?: string | null; warehouseName?: string | null };
-type AfterSale = ExchangeDetails & { id: string; afterSaleNo: string; inventoryId: string; sn: string; brand?: string | null; model?: string | null; year?: number | null; cpu?: string | null; ram?: string | null; gpu?: string | null; storage?: string | null; screen?: string | null; customerName?: string | null; customerPhone?: string | null; issueType: string; issueDescription: string | null; resolutionType: string; status: string; refundAmount?: number | null; resolutionNote: string | null; returnTrackingNo?: string | null; processingAt?: string | null; processingBy?: string | null; processingByName?: string | null; processingNote?: string | null; createdBy?: string | null; createdByName?: string | null; receivedBy?: string | null; receivedByName?: string | null; receivedCondition?: string | null; receivedNote?: string | null; stockNote?: string | null; stockCondition?: string | null; saleOrderNo: string | null; salesRecordNo?: string | null; saleChannel?: string | null; saleDate?: string | null; sellingPrice?: number | null; purchasePrice?: number | null; warehouseId?: string | null; replacementInventoryId: string | null; createdAt: string; receivedAt?: string; resolvedAt?: string | null; stockStatus?: string };
+type SoldItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; gpu?: string | null; storage: string; screen?: string | null; color?: string | null; sellingPrice: number | null; purchasePrice: number; saleOrderNo: string | null; salesRecordNo?: string | null; saleChannel?: string | null; saleDate?: string | null; warehouseId?: string | null };
+type ReplacementItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; gpu?: string | null; storage: string; screen?: string | null; color?: string | null; warehouseName?: string | null };
+type AfterSale = ExchangeDetails & { id: string; afterSaleNo: string; inventoryId: string; sn: string; brand?: string | null; model?: string | null; year?: number | null; cpu?: string | null; ram?: string | null; gpu?: string | null; storage?: string | null; screen?: string | null; color?: string | null; customerName?: string | null; customerPhone?: string | null; issueType: string; issueDescription: string | null; resolutionType: string; status: string; refundAmount?: number | null; resolutionNote: string | null; returnTrackingNo?: string | null; processingAt?: string | null; processingBy?: string | null; processingByName?: string | null; processingNote?: string | null; createdBy?: string | null; createdByName?: string | null; receivedBy?: string | null; receivedByName?: string | null; receivedCondition?: string | null; receivedNote?: string | null; stockNote?: string | null; stockCondition?: string | null; saleOrderNo: string | null; salesRecordNo?: string | null; saleChannel?: string | null; saleDate?: string | null; sellingPrice?: number | null; purchasePrice?: number | null; warehouseId?: string | null; replacementInventoryId: string | null; createdAt: string; receivedAt?: string; resolvedAt?: string | null; stockStatus?: string };
 type ExchangeDetails = {
   originalWarehouseName?: string | null;
   reservedReplacementId?: string | null;
@@ -76,7 +76,7 @@ function isOverdue(receivedAt: string | null | undefined, checkedAt: number) {
   const receivedTime = parseStoredTimestamp(receivedAt)?.getTime();
   return receivedTime !== undefined && checkedAt - receivedTime > 86400000;
 }
-function configText(item: Pick<SoldItem, 'cpu' | 'ram' | 'storage'> & { gpu?: string | null; screen?: string | null }) { return [formatCPUDisplay(item.cpu), item.ram, item.storage, formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen)].filter(Boolean).join(' · ') || '配置待补充'; }
+function configText(item: Pick<SoldItem, 'cpu' | 'ram' | 'storage' | 'color'> & { gpu?: string | null; screen?: string | null }) { return [formatCPUDisplay(item.cpu), item.ram, item.storage, item.color && `颜色 ${item.color}`, formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen)].filter(Boolean).join(' · ') || '配置待补充'; }
 function statusClass(status: string) { return status === 'created' ? 'warn' : status === 'resolved' ? 'ok' : 'info'; }
 function productName(item: { brand?: string | null; model?: string | null; year?: number | null }) { return formatProductName(item); }
 function initialFilters(view: string | null, search: string): ListFilters {
@@ -670,7 +670,7 @@ export default function AfterSalesPage() {
             scanEnabled placeholder="输入或扫描替换机 SN" ariaLabel="搜索换货替换机器" />
           {selectedReplacement && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/15 bg-white px-3 py-2">
             <div className="min-w-0">
-              <p className="text-xs font-medium break-words text-ink-deep">待预留 · {productName(selectedReplacement)}{selectedReplacement.warehouseName ? ` · ${selectedReplacement.warehouseName}` : ''}</p>
+              <p className="text-xs font-medium break-words text-ink-deep">待预留 · {productName(selectedReplacement)}{selectedReplacement.color ? ` · 颜色 ${selectedReplacement.color}` : ''}{selectedReplacement.warehouseName ? ` · ${selectedReplacement.warehouseName}` : ''}</p>
               <p className="mt-0.5 font-mono text-sm font-semibold break-all text-ink-deep">SN {selectedReplacement.sn}</p>
             </div>
             {!changingReplacement && <button type="button" disabled={updating} className="btn-ghost text-xs" onClick={() => { setReplacementId(''); setReplacementSearch(''); }}>取消选择</button>}
@@ -765,7 +765,7 @@ export default function AfterSalesPage() {
             原销售与机器配置<ChevronDown aria-hidden="true" className="h-4 w-4 text-ink-soft transition-transform group-open:rotate-180 motion-reduce:transition-none" />
           </summary>
           <dl className="grid gap-3 border-t border-line/70 p-3 sm:grid-cols-2">
-            <DetailValue wide label="机器配置" value={configText({ cpu: selectedRecord.cpu || '', ram: selectedRecord.ram || '', storage: selectedRecord.storage || '', gpu: selectedRecord.gpu, screen: selectedRecord.screen })} />
+            <DetailValue wide label="机器配置" value={configText({ cpu: selectedRecord.cpu || '', ram: selectedRecord.ram || '', storage: selectedRecord.storage || '', color: selectedRecord.color, gpu: selectedRecord.gpu, screen: selectedRecord.screen })} />
             <DetailValue label="原销售单 / 渠道" value={(selectedRecord.salesRecordNo || selectedRecord.saleOrderNo || '未关联销售单') + ' · ' + (selectedRecord.saleChannel || '未记录渠道')} />
             <DetailValue label="原销售价 / 采购成本" value={money(selectedRecord.sellingPrice) + ' / ' + money(selectedRecord.purchasePrice)} />
             {selectedRecord.replacementInventoryId && <DetailValue label="替换机器记录" value={selectedRecord.replacementInventoryId} />}

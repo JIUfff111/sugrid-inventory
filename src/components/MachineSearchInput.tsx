@@ -10,7 +10,7 @@ import { hasMachineScanDelimiter, shouldScanMachineSearchOnEnter, splitMachineSc
 
 export interface MachineSuggestion {
   id: string; sn: string; itemNumber?: string | null; brand?: string | null; model?: string | null; year?: number | string | null;
-  cpu?: string | null; ram?: string | null; gpu?: string | null; storage?: string | null; screen?: string | null;
+  cpu?: string | null; ram?: string | null; gpu?: string | null; storage?: string | null; screen?: string | null; color?: string | null;
   purchasePrice?: number | null; supplierName?: string | null; purchaseNo?: string | null; warehouseId?: string | null; warehouseName?: string | null;
   status?: string; customStatusName?: string | null; customStatusColor?: string | null;
 }
@@ -37,7 +37,7 @@ function defaultItems<T extends MachineSuggestion>(payload: unknown): T[] {
 function productName(item: MachineSuggestion) {
   return formatProductName(item);
 }
-function configText(item: MachineSuggestion) { return [formatCPUDisplay(item.cpu), item.ram, item.storage, formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen)].filter(Boolean).join(' / ') || '配置待补充'; }
+function configText(item: MachineSuggestion) { return [formatCPUDisplay(item.cpu), item.ram, item.storage, item.color, formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen)].filter(Boolean).join(' / ') || '配置待补充'; }
 const STATUS_NAMES: Record<string, string> = { in_stock: '在库', sold: '已售', returning: '供应商退货中', returned: '已退货', renting: '租赁中', after_sale: '售后中', reserved: '已预留', on_way: '在途' };
 function HighlightSN({ sn, query }: { sn: string; query: string }) {
   return query && sn.toLowerCase().endsWith(query.toLowerCase()) ? <>{sn.slice(0, sn.length - query.length)}<mark className="rounded bg-primary/15 px-0.5 font-semibold text-primary">{sn.slice(-query.length)}</mark></> : <>{sn}</>;

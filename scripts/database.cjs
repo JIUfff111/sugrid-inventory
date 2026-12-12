@@ -925,7 +925,7 @@ function applyVersionedMigrations(db) {
     if (uniqueSnIndex) {
       const columns = [
         'id', 'purchaseOrderId', 'productType', 'brand', 'model', 'year', 'cpu', 'ram', 'gpu',
-        'storage', 'screen', 'sn', ...(hasItemNumber ? ['itemNumber'] : []), 'purchasePrice', 'remark', 'deleted', 'createdAt', 'touchScreen',
+        'storage', 'screen', ...(purchaseItemColumns.includes('color') ? ['color'] : []), 'sn', ...(hasItemNumber ? ['itemNumber'] : []), 'purchasePrice', 'remark', 'deleted', 'createdAt', 'touchScreen',
         'skuRemark', 'skuId', 'recordedBy', 'manualSkuId',
       ];
       db.exec(`
@@ -942,6 +942,7 @@ function applyVersionedMigrations(db) {
           gpu TEXT,
           storage TEXT NOT NULL,
           screen TEXT NOT NULL,
+          color TEXT,
           sn TEXT NOT NULL,
           ${hasItemNumber ? 'itemNumber TEXT,' : ''}
           purchasePrice REAL NOT NULL,
@@ -993,6 +994,7 @@ function applyVersionedMigrations(db) {
         gpu TEXT,
         storage TEXT NOT NULL,
         screen TEXT NOT NULL,
+        color TEXT,
         ${hasItemNumber ? 'itemNumber TEXT,' : ''}
         purchasePrice REAL NOT NULL,
         supplierId TEXT NOT NULL,
@@ -1407,6 +1409,28 @@ function applyVersionedMigrations(db) {
       CREATE INDEX idx_rental_settlement_entries_order_time
         ON rental_settlement_entries(rentalOrderId, createdAt);
     `);
+  });
+  migrate(42, 'support phone color SKU options and purchase snapshots', () => {
+    add('skus', 'colorOptions', "TEXT NOT NULL DEFAULT '[]'");
+    add('manual_skus', 'colorOptions', "TEXT NOT NULL DEFAULT '[]'");
+    add('purchase_items', 'color', 'TEXT');
+    add('inventory', 'color', 'TEXT');
+    const items = db.prepare(`
+      SELECT pi.manualSkuId, pi.cpu, pi.ram, pi.gpu, pi.storage, pi.screen, pi.color
+      FROM purchase_items pi
+      JOIN purchase_orders po ON po.id = pi.purchaseOrderId
+      JOIN manual_skus ms ON ms.id = pi.manualSkuId
+      WHERE po.isInbounded = 1 AND po.deleted = 0 AND pi.deleted = 0
+        AND pi.manualSkuId IS NOT NULL AND TRIM(pi.manualSkuId) <> ''
+      ORDER BY pi.createdAt, pi.id
+    `).all();
+    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    for (const item of items) mergeManualSKUOptions(db, item, null, now);
+  });
+  migrate(43, 'add verified iPhone built-in SKU catalog', () => {
+    if (db.prepare('SELECT COUNT(*) AS count FROM skus').get().count === 0) return;
+    const result = syncBuiltinSkuCatalog(db);
+    console.log(`内置 SKU 目录升级：新增 ${result.inserted} 条、补充或规范 ${result.updated} 条、保留 ${result.skipped} 条本地记录`);
   });
 }
 

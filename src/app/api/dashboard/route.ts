@@ -35,11 +35,11 @@ function numberValue(value: number | null | undefined) {
   return Number(value || 0);
 }
 
-export async function GET(request?: Request) {
+export async function GET(request: Request) {
   try {
     const user = await requireRole('admin');
     const canViewInventory = user.isSystemAccount || user.canViewInventory;
-    const period = resolveDashboardPeriod(new URL(request?.url || 'http://localhost/api/dashboard').searchParams);
+    const period = resolveDashboardPeriod(new URL(request.url).searchParams);
     const inventory = canViewInventory ? db.prepare(`
       SELECT
         SUM(CASE WHEN ${warehouseStockSql('i')} THEN 1 ELSE 0 END) AS inStock,

@@ -12,7 +12,7 @@ const MAX_QUERY_LENGTH = 50000;
 
 const inventoryExportSelect = `
   SELECT
-    i.id, i.productType, i.brand, i.model, i.year, i.cpu, i.ram, i.storage, i.gpu, i.screen,
+    i.id, i.productType, i.brand, i.model, i.year, i.cpu, i.ram, i.storage, i.gpu, i.screen, i.color,
     i.touchScreen, i.sn, i.itemNumber, i.remark, i.skuRemark, i.supplierName, po.purchaseNo,
     w.name AS warehouseName, i.purchasePrice, i.status, isd.name AS customStatusName,
     isr.location AS customStatusLocation, ast.stockStatus AS afterSaleStockStatus,

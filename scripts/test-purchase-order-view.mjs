@@ -5,6 +5,7 @@ import { filterPurchaseMachines, purchaseMachineFocusTerm } from '../src/lib/pur
 const machines = [
   { id: 'one', sn: 'SN-A102', itemNumber: 'EQ-009', brand: 'Lenovo', model: 'ThinkPad X1', productType: '笔记本', cpu: 'i7', ram: '16GB', storage: '512GB', gpu: null, screen: '14 inch' },
   { id: 'two', sn: 'SN-B210', itemNumber: 'EQ-010', brand: 'Dell', model: 'Latitude 7440', productType: '笔记本', cpu: 'i5', ram: '16GB', storage: '256GB', gpu: null, screen: '14 inch' },
+  { id: 'three', sn: 'IMEI-003', itemNumber: '', brand: '苹果', model: 'iPhone 17', productType: '手机', storage: '256GB', color: '冰川蓝' },
 ];
 
 test('purchase detail machine lookup finds SN, internal number and brand-model phrase', () => {
@@ -12,8 +13,9 @@ test('purchase detail machine lookup finds SN, internal number and brand-model p
   assert.deepEqual(filterPurchaseMachines(machines, 'eq-010').map((item) => item.id), ['two']);
   assert.deepEqual(filterPurchaseMachines(machines, 'LENOVO THINKPAD').map((item) => item.id), ['one']);
   assert.deepEqual(filterPurchaseMachines(machines, '7440').map((item) => item.id), ['two']);
+  assert.deepEqual(filterPurchaseMachines(machines, '冰川蓝').map((item) => item.id), ['three']);
   assert.deepEqual(filterPurchaseMachines(machines, 'not found'), []);
-  assert.equal(filterPurchaseMachines(machines, '').length, 2);
+  assert.equal(filterPurchaseMachines(machines, '').length, 3);
 });
 
 test('opening a matched machine focuses its most specific available identifier', () => {

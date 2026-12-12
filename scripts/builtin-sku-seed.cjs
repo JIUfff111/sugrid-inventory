@@ -15,6 +15,7 @@ const optionFormatters = {
   gpuOptions: formatGPUDisplay,
   storageOptions: (value) => String(value ?? '').trim(),
   screenOptions: formatScreenDisplay,
+  colorOptions: (value) => String(value ?? '').trim(),
 };
 
 function getSkuId(sku) {
@@ -108,8 +109,8 @@ function syncBuiltinSkuCatalog(db) {
   const insert = db.prepare(`
     INSERT INTO skus (
       id, productType, brand, model, year,
-      cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const sync = db.transaction(() => {
     let inserted = 0;
@@ -139,7 +140,8 @@ function syncBuiltinSkuCatalog(db) {
         JSON.stringify(sku.ramOptions),
         JSON.stringify(sku.gpuOptions),
         JSON.stringify(sku.storageOptions),
-        JSON.stringify(sku.screenOptions)
+        JSON.stringify(sku.screenOptions),
+        JSON.stringify(normalizeList(sku.colorOptions, optionFormatters.colorOptions))
       );
       inserted++;
     }
@@ -158,8 +160,8 @@ function seedBuiltinSkus(db) {
   const insert = db.prepare(`
     INSERT OR IGNORE INTO skus (
       id, productType, brand, model, year,
-      cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const seed = db.transaction(() => {
     const existingCount = db.prepare('SELECT COUNT(*) AS count FROM skus').get().count;
@@ -179,7 +181,8 @@ function seedBuiltinSkus(db) {
         JSON.stringify(sku.ramOptions),
         JSON.stringify(sku.gpuOptions),
         JSON.stringify(sku.storageOptions),
-        JSON.stringify(sku.screenOptions)
+        JSON.stringify(sku.screenOptions),
+        JSON.stringify(normalizeList(sku.colorOptions, optionFormatters.colorOptions))
       ).changes;
     }
     return inserted;

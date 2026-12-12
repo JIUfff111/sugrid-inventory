@@ -25,7 +25,7 @@ async function main() {
     db.prepare("INSERT INTO purchase_items (id,purchaseOrderId,productType,brand,model,year,cpu,ram,storage,screen,sn,purchasePrice) VALUES (?,'po','笔记本','ThinkPad','X13',2020,'i5','16GB','512GB','13',?,100)").run(`pi-${i}`,sn);
     db.prepare("INSERT INTO inventory (id,purchaseOrderId,purchaseItemId,sn,productType,brand,model,year,cpu,ram,storage,screen,purchasePrice,supplierId,supplierName,inboundDate,warehouseId) VALUES (?,'po',?,?,'笔记本','错误现名','改写型号',2030,'改写CPU','64GB','2TB','13',9999,'sup-test','测试供应商','2026-10-01',?)").run(id,`pi-${i}`,sn,i%2?'west':'warehouse_main');
   }
-  const snapshot=(machine,index)=>({inventoryId:machine.id,sn:machine.sn,brand:'ThinkPad',model:'X13',year:2020,cpu:'i5',ram:'16GB',storage:'512GB',warehouseId:index%2?'west':'warehouse_main',purchasePrice:100,sellingPrice:200,profit:100});
+  const snapshot=(machine,index)=>({inventoryId:machine.id,sn:machine.sn,brand:'ThinkPad',model:'X13',year:2020,cpu:'i5',ram:'16GB',storage:'512GB',color:machine.id==='machine-2'?'暮光蓝色':null,warehouseId:index%2?'west':'warehouse_main',purchasePrice:100,sellingPrice:200,profit:100});
   function sale(id,indices,{cancelled=false,legacy=false,date='2026-10-20',channel='测试平台'}={}) {
     const lines=indices.map(i=>snapshot(machines[i],i));
     db.prepare('INSERT INTO sales_records (id,recordNo,saleChannel,saleOrderNo,saleDate,trackingNo,items,totalQuantity,totalCost,totalAmount,totalProfit,status,createdBy,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,`XS-${id}`,channel,`EXT-${id}`,date,`TRACK-${id}`,JSON.stringify(lines),lines.length,lines.length*100,lines.length*200,lines.length*100,cancelled?'cancelled':'completed',user,`${date} 10:00:00`);
@@ -58,6 +58,9 @@ async function main() {
   assert.equal(service.querySalesRecords(db,{...blank,search:'0002'}).machines.length,2,'resale events remain separate');
   assert.equal(service.querySalesRecords(db,{...blank,search:'TRACK-order-21'}).orders.length,1);
   assert.equal(service.querySalesRecords(db,{...blank,search:'ThinkPad X13 2020'}).machines.length,53);
+  const colorMatches=service.querySalesRecords(db,{...blank,search:'暮光蓝色'}).machines;
+  assert.equal(colorMatches.length,2);
+  assert(colorMatches.every(line=>line.config.includes('颜色 暮光蓝色')));
   db.prepare("UPDATE inventory SET deleted=1,status='returned' WHERE id='machine-2'").run();
   const historicalSuggestions=service.salesSuggestions(db,'0002');assert.equal(historicalSuggestions.length,1);assert.equal(historicalSuggestions[0].status,'returned');assert.equal(historicalSuggestions[0].model,'ThinkPad X13 2020');
   assert.equal(service.querySalesRecords(db,{...blank,warehouseId:'west'}).summary.quantity,24);

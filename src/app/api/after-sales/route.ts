@@ -179,7 +179,7 @@ function saleSource(inventoryId: string, item: Row): SaleSource {
   };
 }
 function saleDataSelect() {
-  return `SELECT a.*, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen,
+  return `SELECT a.*, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen, i.color,
       i.warehouseId, i.purchasePrice AS currentPurchasePrice, i.saleChannel AS currentSaleChannel,
       i.sellingPrice AS currentSellingPrice, i.saleOrderNo AS currentSaleOrderNo,
       sr.recordNo AS saleRecordNo, sr.saleChannel AS originalSaleChannel,
@@ -239,12 +239,12 @@ export async function GET(request: NextRequest) {
       const where = ["i.deleted = 0", "i.status = 'sold'"];
       const params: string[] = [];
       if (search) {
-        where.push('(i.sn LIKE ? OR i.brand LIKE ? OR i.model LIKE ? OR CAST(i.year AS TEXT) LIKE ? OR i.saleOrderNo LIKE ? OR i.saleChannel LIKE ? OR i.supplierName LIKE ?)');
-        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+        where.push('(i.sn LIKE ? OR i.brand LIKE ? OR i.model LIKE ? OR CAST(i.year AS TEXT) LIKE ? OR i.saleOrderNo LIKE ? OR i.saleChannel LIKE ? OR i.supplierName LIKE ? OR i.color LIKE ?)');
+        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
       }
       const clause = `WHERE ${where.join(' AND ')}`;
       const total = Number((db.prepare(`SELECT COUNT(*) AS total FROM inventory i ${clause}`).get(...params) as { total: number }).total || 0);
-      const rows = db.prepare(`SELECT i.id, i.sn, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen,
+      const rows = db.prepare(`SELECT i.id, i.sn, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen, i.color,
           i.purchasePrice, i.sellingPrice, i.saleChannel, i.saleOrderNo, i.soldDate, i.warehouseId, i.supplierName,
           sr.id AS salesRecordId, sr.recordNo AS saleRecordNo, sr.saleDate,
           COALESCE(sri.sellingPrice, i.sellingPrice, 0) AS originalSellingPrice,
@@ -638,7 +638,7 @@ export async function PATCH(request: NextRequest) {
           const salesItem = {
             inventoryId: replacementInventoryId, sn: replacement.sn, brand: replacement.brand,
             model: replacement.model, year: replacement.year, cpu: replacement.cpu, ram: replacement.ram,
-            gpu: replacement.gpu, storage: replacement.storage, screen: replacement.screen,
+            gpu: replacement.gpu, storage: replacement.storage, screen: replacement.screen, color: replacement.color,
             purchasePrice: Number(replacement.purchasePrice || 0), sellingPrice: source.sellingPrice,
             profit: source.sellingPrice - Number(replacement.purchasePrice || 0),
             warehouseId: replacement.warehouseId || null, afterSaleId: id, itemType: 'exchange',

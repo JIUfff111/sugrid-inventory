@@ -47,10 +47,8 @@ async function main() {
       '@/lib/api-helpers': apiHelpers,
       '@/lib/auth': auth,
     });
-    const preview = load('src/app/api/data-management/import/preview/route.ts', {
+    const previewHelper = load('src/lib/data-management-import-preview.ts', {
       '@/lib/db': database,
-      '@/lib/auth': auth,
-      '@/lib/api-helpers': apiHelpers,
       '@/lib/data-management': dataManagement,
     });
     const exportRoute = load('src/app/api/data-management/export/route.ts', {
@@ -64,7 +62,7 @@ async function main() {
       '@/lib/auth': auth,
       '@/lib/api-helpers': apiHelpers,
       '@/lib/data-management': dataManagement,
-      './preview/route': preview,
+      '@/lib/data-management-import-preview': previewHelper,
     });
 
     const adminId = db.prepare("SELECT id FROM users WHERE username = 'admin'").get().id;
@@ -109,7 +107,7 @@ async function main() {
       purchasePrice: 0, supplierId: 'number-supplier', supplierName: '编号测试供应商', status: 'in_stock',
       inboundDate: '2026-11-07', warehouseId: 'warehouse_main',
     });
-    const build = content => preview.buildImportReport(null, { resources: content });
+    const build = content => previewHelper.buildImportReport(null, { resources: content });
 
     const matchingMirror = await build({
       purchase_items: [makePurchaseItem('new-item', 'GPU-NEW-1')],
@@ -170,7 +168,7 @@ async function main() {
 
     const optionalNumber = await build({ purchase_items: [makePurchaseItem('empty-number-item', '   ')] });
     assert.deepEqual(optionalNumber.flatMap(report => report.errors), [], 'blank item numbers must remain optional');
-    const readonlyChange = await preview.buildImportReport('purchase_items', [
+    const readonlyChange = await previewHelper.buildImportReport('purchase_items', [
       makePurchaseItem('number-item', 'GPU-CHANGED'),
     ], 'upsert');
     assert(readonlyChange.some(report => report.errors.some(error => error.message.includes('不允许通过数据管理导入修改'))),

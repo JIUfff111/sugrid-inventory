@@ -14,12 +14,12 @@ import { formatCPUDisplay } from '@/lib/sku-display';
 import { addRentalDays, addRentalMonths, calculateRentalDuration } from '@/lib/rental-duration';
 import { RentalCollectionFields, RentalDates, RentalInfoChange, RentalInfoForm, RentalPeriodCorrectionForm, RentalSettlementPanel, RentalSettlementStatus, RentalTermChange, type PaymentPlan, type RentalOrderDates, type RentalOrderInfo, type RentalSettlement } from './RentalOrderManagement';
 
-type InventoryItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; storage: string; purchasePrice: number; supplierName: string };
+type InventoryItem = { id: string; sn: string; brand: string; model: string; year: number | null; cpu: string; ram: string; storage: string; color?: string | null; purchasePrice: number; supplierName: string };
 type Warehouse = { id: string; name: string; status: string };
 type RentalEvent = { id?: string; eventType?: string; note?: string | null; actorName?: string | null; actorId?: string | null; createdAt?: string; beforeData?: string | null; afterData?: string | null; machineSn?: string };
 type Billing = 'day' | 'month' | 'fixed';
 type RentalRenewal = { id: string; batchId: string; periodStartDate: string; previousEndDate: string; newEndDate: string; billingUnit: Billing; duration: number; priceMode: string; unitPrice: number; totalAmount: number; depositBefore: number; depositDelta: number; depositAfter: number; depositChangeReason: string | null; note: string | null; actorName: string; createdAt: string };
-type Rental = { id: string; rentalOrderId: string | null; orderKey?: string; rentalNo: string; displayRentalNo?: string; orderMachineCount?: number; inventoryId: string; sn: string; currentInventorySn: string | null; brand: string; model: string; year: number | null; warehouseId: string | null; config: string; customerName: string; customerPhone: string; customerAddress: string; handlerUserId: string | null; handlerName: string | null; salespersonName: string | null; sourceType: string | null; platformName: string | null; platformOrderNo: string | null; rentalStartDate: string; rentalEndDate: string; rentalType: string; rentalUnitPrice: number; rentalDuration: number; rentalTotalPrice: number; renewalTotal?: number; cumulativeRentalAmount?: number; daysUntilDue?: number | null; renewals?: RentalRenewal[]; deposit: number; status: string; returnDate: string | null; returnType: string | null; remark: string | null; salesRecordId?: string | null; saleTransactionType?: string | null; buyoutBuyerName?: string | null; buyoutSource?: string | null; depositRefundAmount?: number; depositAppliedAmount?: number; depositRetainedAmount?: number; settlementAdjustment?: number; settlementNote?: string | null; events?: RentalEvent[] };
+type Rental = { id: string; rentalOrderId: string | null; orderKey?: string; rentalNo: string; displayRentalNo?: string; orderMachineCount?: number; inventoryId: string; sn: string; currentInventorySn: string | null; brand: string; model: string; year: number | null; warehouseId: string | null; config: string; color?: string | null; customerName: string; customerPhone: string; customerAddress: string; handlerUserId: string | null; handlerName: string | null; salespersonName: string | null; sourceType: string | null; platformName: string | null; platformOrderNo: string | null; rentalStartDate: string; rentalEndDate: string; rentalType: string; rentalUnitPrice: number; rentalDuration: number; rentalTotalPrice: number; renewalTotal?: number; cumulativeRentalAmount?: number; daysUntilDue?: number | null; renewals?: RentalRenewal[]; deposit: number; status: string; returnDate: string | null; returnType: string | null; remark: string | null; salesRecordId?: string | null; saleTransactionType?: string | null; buyoutBuyerName?: string | null; buyoutSource?: string | null; depositRefundAmount?: number; depositAppliedAmount?: number; depositRetainedAmount?: number; settlementAdjustment?: number; settlementNote?: string | null; events?: RentalEvent[] };
 type RentalTerms = { rentalUnitPrice: string; rentalTotalPrice: string; deposit: string };
 type RentalAppendTarget = { orderId: string; orderKey: string; rentalNo: string; customerName: string; rentalType: Billing };
 type OrderSummary = RentalOrderDates & { key: string; rentalNo: string; customerName: string; totalCount: number; matchedCount: number; activeCount: number; returnedCount: number; boughtOutCount: number; latestReturnDate: string | null; totalPrice: number; settlement?: RentalSettlement; info?: RentalOrderInfo; infoRevision?: string };
@@ -66,7 +66,14 @@ const RENEWAL_UNIT_OPTIONS = [{ value: 'day', label: '天' }, { value: 'month', 
 const RETURN_OPTIONS = ['正常归还', '维修归还', '其他'].map(value => ({ value, label: value }));
 
 function money(value: number) { return '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
-function configText(item: Pick<InventoryItem, 'cpu' | 'ram' | 'storage'>) { return [formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ') || '配置待补充'; }
+function configText(item: Pick<InventoryItem, 'cpu' | 'ram' | 'storage' | 'color'>) { return [formatCPUDisplay(item.cpu), item.ram, item.storage, item.color && `颜色 ${item.color}`].filter(Boolean).join(' · ') || '配置待补充'; }
+function rentalConfigText(item: Pick<Rental, 'config' | 'color'>) {
+  const config = item.config?.trim() || '';
+  const color = item.color?.trim() || '';
+  return color && !config.toLocaleLowerCase().includes(color.toLocaleLowerCase())
+    ? [config, `颜色 ${color}`].filter(Boolean).join(' / ')
+    : config || '配置待补充';
+}
 function productName(item: { brand: string; model: string; year?: number | null }) { return formatProductName(item); }
 
 function ModalShell({ title, subtitle, onClose, children, footer, wide = false }: { title: string; subtitle?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
@@ -888,7 +895,7 @@ export default function RentalPage() {
         {!rentalAction && !returnOpen && <>
           <section className="rounded-xl border border-line bg-white p-4">
             <div className="flex flex-wrap items-center gap-2"><span className={`status-pill ${selectedRental.status === 'renting' ? 'info' : 'ok'}`}>{rentalStatusLabel(selectedRental.status)}</span>{dueLabel(selectedRental) && <span className="font-medium text-danger">{dueLabel(selectedRental)}</span>}<SNButton value={selectedRental.sn} onCopy={copySN} /></div>
-            <p className="mt-2 text-sm">{selectedRental.customerName} · <span className="text-ink-soft">{selectedRental.config || '配置待补充'}</span></p>
+            <p className="mt-2 text-sm">{selectedRental.customerName} · <span className="text-ink-soft">{rentalConfigText(selectedRental)}</span></p>
             <dl className="mt-3 grid grid-cols-2 gap-3 border-t border-line pt-3 sm:grid-cols-3">
               <DetailValue label="租期" value={`${selectedRental.rentalStartDate} 至 ${selectedRental.rentalEndDate}`} />
               <DetailValue label="累计约定租金" value={money(selectedRental.cumulativeRentalAmount ?? selectedRental.rentalTotalPrice)} />

@@ -14,22 +14,23 @@ const outputPath = path.join(__dirname, 'sku-catalog', 'builtin-sku-catalog.json
 const write = args.includes('--write');
 
 if (args.includes('--help')) {
-  console.log('Usage: node scripts/export-builtin-skus.cjs [--database <path>] [--write]');
+  console.log('Usage: node scripts/export-builtin-skus.cjs [--database <path>] [--write] [--output <path>]');
   console.log('Reads only active SKU catalog fields. --write updates the tracked seed JSON.');
   process.exit(0);
 }
 
 const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+const resolvedOutputPath = path.resolve(getArg('--output') || outputPath);
 try {
   const rows = db.prepare(`
     SELECT productType, brand, model, year,
-      cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions
+      cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions
     FROM skus
     WHERE deleted = 0
     ORDER BY productType, brand COLLATE NOCASE, model COLLATE NOCASE, year
   `).all();
 
-  const optionKeys = ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions'];
+  const optionKeys = ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions'];
   const skus = rows.map((row, index) => {
     if (!row.productType?.trim() || !row.brand?.trim() || !row.model?.trim()) {
       throw new Error(`SKU row ${index + 1} is missing a required identity field.`);
@@ -60,9 +61,9 @@ try {
   if (!skus.length) throw new Error('No active SKU rows found.');
   const catalog = normalizeCatalog({ schemaVersion: 1, skus });
   if (write) {
-    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-    fs.writeFileSync(outputPath, `${JSON.stringify(catalog, null, 2)}\n`, 'utf8');
-    console.log(`Wrote ${skus.length} active SKU entries to ${path.relative(process.cwd(), outputPath)}.`);
+    fs.mkdirSync(path.dirname(resolvedOutputPath), { recursive: true });
+    fs.writeFileSync(resolvedOutputPath, `${JSON.stringify(catalog, null, 2)}\n`, 'utf8');
+    console.log(`Wrote ${skus.length} active SKU entries to ${path.relative(process.cwd(), resolvedOutputPath)}.`);
   } else {
     console.log(`Validated ${skus.length} active SKU entries. Use --write to update the tracked seed file.`);
   }

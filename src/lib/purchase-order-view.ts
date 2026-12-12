@@ -9,6 +9,7 @@ export interface PurchaseMachineLookup {
   storage?: string | null;
   gpu?: string | null;
   screen?: string | null;
+  color?: string | null;
 }
 
 export function purchaseMachineFocusTerm(item: PurchaseMachineLookup): string {
@@ -20,6 +21,6 @@ export function filterPurchaseMachines<T extends PurchaseMachineLookup>(items: T
   if (!term) return items;
   return items.filter((item) => [
     item.sn, item.itemNumber, item.brand, item.model, `${item.brand || ''} ${item.model || ''}`,
-    item.productType, item.cpu, item.ram, item.storage, item.gpu, item.screen,
+    item.productType, item.cpu, item.ram, item.storage, item.color, item.gpu, item.screen,
   ].some((field) => String(field || '').toLocaleLowerCase().includes(term)));
 }

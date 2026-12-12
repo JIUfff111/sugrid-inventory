@@ -143,7 +143,7 @@ const inventorySelect = `
   SELECT
     i.id, i.warehouseId, i.purchaseOrderId, po.purchaseNo, i.purchaseItemId, i.sn,
     i.productType, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage,
-    i.screen, i.touchScreen, i.purchasePrice, i.supplierId, i.supplierName,
+    i.screen, i.color, i.touchScreen, i.purchasePrice, i.supplierId, i.supplierName,
     i.status, i.currentStatusRecordId, i.inboundDate, i.remark, i.skuRemark
   FROM inventory i
   LEFT JOIN purchase_orders po ON po.id = i.purchaseOrderId
@@ -226,9 +226,9 @@ export async function GET(request: NextRequest) {
       if (search) {
         conditions.push(`(
           i.sn LIKE ? OR i.brand LIKE ? OR i.model LIKE ? OR CAST(i.year AS TEXT) LIKE ? OR i.cpu LIKE ? OR
-          i.ram LIKE ? OR i.storage LIKE ? OR i.supplierName LIKE ? OR po.purchaseNo LIKE ?
+          i.ram LIKE ? OR i.storage LIKE ? OR i.color LIKE ? OR i.supplierName LIKE ? OR po.purchaseNo LIKE ?
         )`);
-        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+        params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
       }
       const where = `WHERE ${conditions.join(' AND ')}`;
       const items = db.prepare(`

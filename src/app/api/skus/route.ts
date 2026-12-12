@@ -31,6 +31,7 @@ export interface SKU {
   gpuOptions: string;
   storageOptions: string;
   screenOptions: string;
+  colorOptions: string;
   priceMin?: number;
   priceMax?: number;
   createdBy?: string;
@@ -42,6 +43,19 @@ function normalizeYear(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const year = Number(value);
   return Number.isInteger(year) && year >= 1900 && year <= 2100 ? year : null;
+}
+
+function normalizeColorOptions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  return value.flatMap((item) => {
+    if (typeof item !== 'string') return [];
+    const color = item.trim();
+    const key = color.toLocaleLowerCase();
+    if (!color || color.length > 160 || /[\r\n\u0000-\u001f\u007f]/.test(color) || seen.has(key)) return [];
+    seen.add(key);
+    return [color];
+  });
 }
 
 /**
@@ -100,6 +114,7 @@ export async function GET(request: NextRequest) {
       gpuOptions: JSON.parse(sku.gpuOptions || '[]'),
       storageOptions: JSON.parse(sku.storageOptions || '[]'),
       screenOptions: JSON.parse(sku.screenOptions || '[]'),
+      colorOptions: JSON.parse(sku.colorOptions || '[]'),
     }));
     
     const paginatedData = createPaginatedResponse(
@@ -139,6 +154,7 @@ export async function POST(request: NextRequest) {
       gpuOptions,
       storageOptions,
       screenOptions,
+      colorOptions,
       priceMin,
       priceMax
     } = body;
@@ -183,9 +199,9 @@ export async function POST(request: NextRequest) {
       INSERT INTO skus (
         id, productType, brand, model,
         year,
-        cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions,
+        cpuOptions, ramOptions, gpuOptions, storageOptions, screenOptions, colorOptions,
         priceMin, priceMax, deleted, createdBy, createdAt, updatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
     `).run(
       skuId,
       productType.trim(),
@@ -197,6 +213,7 @@ export async function POST(request: NextRequest) {
       JSON.stringify(gpuOptions || []),
       JSON.stringify(storageOptions || []),
       JSON.stringify(screenOptions || []),
+      JSON.stringify(normalizeColorOptions(colorOptions)),
       priceMin || null,
       priceMax || null,
       createdBy,
@@ -214,6 +231,7 @@ export async function POST(request: NextRequest) {
       gpuOptions: JSON.parse(newSku.gpuOptions),
       storageOptions: JSON.parse(newSku.storageOptions),
       screenOptions: JSON.parse(newSku.screenOptions),
+      colorOptions: JSON.parse(newSku.colorOptions || '[]'),
     }), { status: 201 });
     
   } catch (error: any) {
@@ -245,6 +263,7 @@ export async function PUT(request: NextRequest) {
       gpuOptions,
       storageOptions,
       screenOptions,
+      colorOptions,
       priceMin,
       priceMax
     } = body;
@@ -289,7 +308,7 @@ export async function PUT(request: NextRequest) {
       UPDATE skus 
       SET productType = ?, brand = ?, model = ?,
           year = ?, cpuOptions = ?, ramOptions = ?, gpuOptions = ?,
-          storageOptions = ?, screenOptions = ?,
+          storageOptions = ?, screenOptions = ?, colorOptions = ?,
           priceMin = ?, priceMax = ?, updatedAt = ?
       WHERE id = ?
     `).run(
@@ -302,6 +321,7 @@ export async function PUT(request: NextRequest) {
       JSON.stringify(gpuOptions || []),
       JSON.stringify(storageOptions || []),
       JSON.stringify(screenOptions || []),
+      JSON.stringify(normalizeColorOptions(colorOptions)),
       priceMin || null,
       priceMax || null,
       now,
@@ -318,6 +338,7 @@ export async function PUT(request: NextRequest) {
       gpuOptions: JSON.parse(updatedSku.gpuOptions),
       storageOptions: JSON.parse(updatedSku.storageOptions),
       screenOptions: JSON.parse(updatedSku.screenOptions),
+      colorOptions: JSON.parse(updatedSku.colorOptions || '[]'),
     }));
     
   } catch (error: any) {

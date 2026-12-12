@@ -12,6 +12,7 @@ export type InventoryExportRow = Record<string, unknown> & {
   storage: string | null;
   gpu: string | null;
   screen: string | null;
+  color: string | null;
   touchScreen: number | null;
   sn: string;
   itemNumber: string | null;
@@ -52,7 +53,7 @@ export function inventoryExportValue(key: InventoryTableColumnKey, row: Inventor
   const status = row.customStatusName && (row.status === 'custom' || row.status === 'returning')
     ? `${row.status === 'returning' ? '退货中 · ' : ''}${row.customStatusName}`
     : STATUS_LABELS[row.status] || row.status || '未知';
-  const configurations = [row.cpu, row.ram, row.storage, row.gpu, row.screen, row.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ');
+  const configurations = [row.cpu, row.ram, row.storage, row.color && `颜色 ${row.color}`, row.gpu, row.screen, row.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ');
   const remarks = [row.remark && `机器备注：${row.remark}`, row.skuRemark && `SKU备注：${row.skuRemark}`].filter(Boolean).join('；');
   const source = [row.supplierName, row.purchaseNo].filter(Boolean).join(' · ');
   const serial = [row.sn, row.itemNumber && `编号：${row.itemNumber}`].filter(Boolean).join(' · ');

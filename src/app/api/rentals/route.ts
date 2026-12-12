@@ -36,6 +36,7 @@ type InventoryRow = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string | null;
   touchScreen: number | null;
   purchasePrice: number;
   supplierName: string;
@@ -95,7 +96,7 @@ function rentalNo() {
 
 const inventorySelect = `
   SELECT i.id, i.sn, i.status, i.currentStatusRecordId, i.warehouseId, i.productType, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu,
-    i.storage, i.screen, i.touchScreen, i.purchasePrice, i.supplierName,
+    i.storage, i.screen, i.color, i.touchScreen, i.purchasePrice, i.supplierName,
     i.inboundDate, i.skuRemark
   FROM inventory i
 `;
@@ -555,7 +556,7 @@ export async function POST(request: NextRequest) {
         assertInventoryOperationEligible(line.inventoryId, 'rentals');
         const inventory = inventoryById.get(line.inventoryId)!;
         const id = generateId('rental');
-        const config = [inventory.cpu, inventory.ram, inventory.gpu, inventory.storage, inventory.screen].filter(Boolean).join(' / ') || '配置待补充';
+        const config = [inventory.cpu, inventory.ram, inventory.gpu, inventory.storage, inventory.screen, inventory.color && `颜色 ${inventory.color}`].filter(Boolean).join(' / ') || '配置待补充';
         while (usedNumbers.has(`${no}-${String(nextLineNumber).padStart(2, '0')}`)) nextLineNumber++;
         const itemNo = `${no}-${String(nextLineNumber++).padStart(2, '0')}`;
         usedNumbers.add(itemNo);
@@ -650,14 +651,14 @@ export async function PATCH(request: NextRequest) {
     const rental = db.prepare(`SELECT r.id, r.rentalOrderId, r.rentalNo, r.inventoryId, r.sn, r.status,
       r.rentalStartDate, r.rentalEndDate, r.rentalType, r.rentalUnitPrice, r.rentalDuration,
       r.rentalTotalPrice, r.deposit, r.purchasePrice, r.salesRecordId, r.customerName, r.customerPhone, r.customerAddress,
-      r.config, r.remark, i.productType, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen,
+      r.config, r.remark, i.productType, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen, i.color,
       i.touchScreen, i.warehouseId, i.status AS inventoryStatus, i.rentalRecordId,
       COALESCE(ro.rentalNo, r.rentalNo) AS displayRentalNo
       FROM rental_records r JOIN inventory i ON i.id = r.inventoryId
       LEFT JOIN rental_orders ro ON ro.id = r.rentalOrderId
       WHERE r.id = ? AND r.deleted = 0`).get(id) as (RentalRow & {
         rentalOrderId: string | null; productType: string; year: number | null; cpu: string; ram: string;
-        gpu: string | null; storage: string; screen: string; touchScreen: number | null;
+        gpu: string | null; storage: string; screen: string; color: string | null; touchScreen: number | null;
         warehouseId: string; inventoryStatus: string;
         rentalRecordId: string | null; salesRecordId: string | null; displayRentalNo: string;
       }) | undefined;
@@ -859,7 +860,7 @@ export async function PATCH(request: NextRequest) {
       const itemSnapshot = {
         inventoryId: rental.inventoryId, sn: rental.sn, productType: rental.productType,
         brand: rental.brand, model: rental.model, year: rental.year, cpu: rental.cpu, ram: rental.ram,
-        gpu: rental.gpu, storage: rental.storage, screen: rental.screen, touchScreen: rental.touchScreen,
+        gpu: rental.gpu, storage: rental.storage, screen: rental.screen, color: rental.color, touchScreen: rental.touchScreen,
         warehouseId: rental.warehouseId, purchasePrice: Number(rental.purchasePrice), sellingPrice,
         profit: sellingProfit, remark: `租赁买断 · ${rental.displayRentalNo}`, rentalRecordId: id,
         transactionType: 'rental_buyout', buyoutBuyerName: buyerName, buyoutSource,

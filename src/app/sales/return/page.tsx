@@ -39,6 +39,7 @@ type InventoryItem = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string | null;
   touchScreen: number | null;
   purchasePrice: number;
   supplierId: string;
@@ -60,6 +61,7 @@ type ReturnItem = {
   gpu: string | null;
   storage: string;
   screen: string;
+  color: string | null;
   purchasePrice: number;
 };
 
@@ -108,7 +110,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 function machineSummary(item: InventoryItem | ReturnItem) {
-  const config = [formatCPUDisplay(item.cpu), item.ram, formatGPUDisplay(item.gpu), item.storage, formatScreenDisplay(item.screen)].filter(Boolean).join(' / ');
+  const config = [formatCPUDisplay(item.cpu), item.ram, formatGPUDisplay(item.gpu), item.storage, item.color && `颜色 ${item.color}`, formatScreenDisplay(item.screen)].filter(Boolean).join(' / ');
   return config || '配置待补充';
 }
 

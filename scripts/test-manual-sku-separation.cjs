@@ -15,7 +15,7 @@ db.pragma('foreign_keys = ON');
 schema.initDatabase(db);
 schema.seedDatabase(db);
 const manualSkuColumns = new Set(db.pragma('table_info(manual_skus)').map(column => column.name));
-for (const field of ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions']) {
+for (const field of ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions']) {
   assert.equal(manualSkuColumns.has(field), true, `manual SKU migration must add ${field}`);
 }
 
@@ -29,14 +29,15 @@ legacyDb.prepare(`INSERT INTO manual_skus
   VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)`)
   .run('manual-sku-v19', '笔记本电脑', 'ThinkPad', 'X13', 2020, legacyActor, legacyActor, '2026-10-01', '2026-10-01');
 legacyDb.prepare('DELETE FROM schema_migrations WHERE version = 20').run();
-for (const field of ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions']) {
+legacyDb.prepare('DELETE FROM schema_migrations WHERE version = 42').run();
+for (const field of ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions']) {
   legacyDb.exec(`ALTER TABLE manual_skus DROP COLUMN ${field}`);
 }
 schema.initDatabase(legacyDb);
 const migratedManualSku = legacyDb.prepare('SELECT * FROM manual_skus WHERE id = ?').get('manual-sku-v19');
 assert.equal(migratedManualSku.model, 'X13', 'v19 manual SKU identity must survive migration');
 assert.equal(migratedManualSku.year, 2020, 'v19 manual SKU year must survive migration');
-for (const field of ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions']) {
+for (const field of ['cpuOptions', 'ramOptions', 'gpuOptions', 'storageOptions', 'screenOptions', 'colorOptions']) {
   assert.equal(migratedManualSku[field], '[]', `v19 manual SKU must receive an empty ${field} list`);
 }
 legacyDb.close();
@@ -88,8 +89,9 @@ Module._load = function(request, parent, isMain) {
   if (request === '@/lib/dashboard-period') return loadRoute('../src/lib/dashboard-period.ts');
   if (request === '@/lib/sku-display') return {
     getSKUProductType,
-    SKU_PRODUCT_TYPES: ['笔记本电脑', '平板电脑', '显卡'],
-    requiresComputerSpecs: productType => getSKUProductType(productType) !== '显卡',
+    SKU_PRODUCT_TYPES: ['笔记本电脑', '平板电脑', '手机', '显卡'],
+    isPhoneProductType: productType => getSKUProductType(productType) === '手机',
+    requiresComputerSpecs: productType => !['显卡', '手机'].includes(getSKUProductType(productType)),
     formatCPUDisplay: value => skuDisplay.formatCPUDisplay(value),
     formatGPUDisplay: value => skuDisplay.formatGPUDisplay(value),
     formatScreenDisplay: value => skuDisplay.formatScreenDisplay(value),
@@ -157,6 +159,7 @@ const request = (url, body) => ({ url: `http://localhost${url}`, json: async () 
     assert.deepEqual(manualResponse.body.data.item.gpuOptions, ['RTX 4060']);
     assert.deepEqual(manualResponse.body.data.item.storageOptions, ['512GB NVMe SSD']);
     assert.deepEqual(manualResponse.body.data.item.screenOptions, ['2.5K']);
+    assert.deepEqual(manualResponse.body.data.item.colorOptions, []);
 
     const invalidOptionsResponse = await manualSkus.POST(request('/api/manual-skus', {
       productType: '笔记本电脑', brand: 'ThinkPad', model: 'Invalid Options', ramOptions: '16GB',
@@ -168,6 +171,70 @@ const request = (url, body) => ({ url: `http://localhost${url}`, json: async () 
       cpuOptions: [], ramOptions: [], gpuOptions: [], storageOptions: [], screenOptions: [],
     }));
     assert.equal(builtInResponse.status, 201);
+
+    const builtInPhoneResponse = await builtInSkus.POST(request('/api/skus', {
+      productType: '手机', brand: '苹果', model: 'iPhone API Fixture', year: 2026,
+      cpuOptions: [], ramOptions: [], gpuOptions: [], storageOptions: ['256GB'], screenOptions: [], colorOptions: ['黑色', '银色'],
+    }));
+    assert.equal(builtInPhoneResponse.status, 201);
+    assert.deepEqual(builtInPhoneResponse.body.data.colorOptions, ['黑色', '银色']);
+
+    const manualPhoneResponse = await manualSkus.POST(request('/api/manual-skus', {
+      productType: '手机', brand: '苹果', model: 'iPhone Manual Fixture', year: 2025,
+      storageOptions: ['256GB', '512GB'], colorOptions: ['黑色', '银色', '银色'],
+    }));
+    assert.equal(manualPhoneResponse.status, 201, JSON.stringify(manualPhoneResponse.body));
+    const manualPhoneId = manualPhoneResponse.body.data.item.id;
+    assert.deepEqual(manualPhoneResponse.body.data.item.colorOptions, ['黑色', '银色']);
+    const missingPhoneColor = await purchaseOrders.POST(request('/api/purchase-orders', {
+      supplierId: 'supplier_manual_sku_test', purchaseDate: '2026-10-27', purchasedBy: '当前用户', status: 'draft',
+      items: [{ manualSkuId: manualPhoneId, productType: '手机', brand: '苹果', model: 'iPhone Manual Fixture', year: 2025,
+        storage: '256GB', sn: 'PHONE-SKU-MISSING-COLOR', purchasePrice: 3000 }],
+    }));
+    assert.equal(missingPhoneColor.status, 400, 'phone drafts require a recorded capacity and color');
+    const phoneInbound = await purchaseOrders.POST(request('/api/purchase-orders', {
+      supplierId: 'supplier_manual_sku_test', purchaseDate: '2026-10-27', purchasedBy: '当前用户', status: 'completed',
+      items: [{ manualSkuId: manualPhoneId, productType: '手机', brand: '苹果', model: 'iPhone Manual Fixture', year: 2025,
+        storage: '1TB', color: '星光色', sn: 'PHONE-SKU-IMEI-0001', purchasePrice: 5000 }],
+    }));
+    assert.equal(phoneInbound.status, 201, JSON.stringify(phoneInbound.body));
+    const phoneColorSearch = await purchaseOrders.GET({ url: 'http://localhost/api/purchase-orders?search=%E6%98%9F%E5%85%89%E8%89%B2' });
+    assert.equal(phoneColorSearch.status, 200);
+    assert.equal(phoneColorSearch.body.data.total, 1, 'purchase-order search should find phone color');
+    assert.equal(phoneColorSearch.body.data.items[0].id, phoneInbound.body.data.id);
+    const phoneSnapshots = db.prepare(`SELECT pi.color AS purchaseColor, pi.storage AS purchaseStorage,
+      i.color AS inventoryColor, i.storage AS inventoryStorage, i.cpu AS inventoryCpu, i.gpu AS inventoryGpu, i.screen AS inventoryScreen
+      FROM purchase_items pi JOIN inventory i ON i.purchaseItemId = pi.id WHERE pi.sn = ?`).get('PHONE-SKU-IMEI-0001');
+    assert.deepEqual(phoneSnapshots, {
+      purchaseColor: '星光色', purchaseStorage: '1TB', inventoryColor: '星光色', inventoryStorage: '1TB',
+      inventoryCpu: '', inventoryGpu: null, inventoryScreen: '',
+    }, 'phone capacity and color must persist as independent purchase and inventory fields without computer specs');
+    const phoneOptions = db.prepare('SELECT colorOptions, storageOptions FROM manual_skus WHERE id = ?').get(manualPhoneId);
+    assert.deepEqual(JSON.parse(phoneOptions.colorOptions), ['黑色', '银色', '星光色'], 'confirmed purchase adds new phone colors to the manual catalog');
+    assert.deepEqual(JSON.parse(phoneOptions.storageOptions), ['256GB', '512GB', '1TB']);
+
+    const phoneDraft = await purchaseOrders.POST(request('/api/purchase-orders', {
+      supplierId: 'supplier_manual_sku_test', purchaseDate: '2026-10-27', purchasedBy: '当前用户', status: 'draft',
+      items: [{ skuId: builtInPhoneResponse.body.data.id, productType: '手机', brand: '苹果', model: 'iPhone API Fixture', year: 2026,
+        storage: '512GB', color: '银色', sn: 'PHONE-SKU-DRAFT-0001', purchasePrice: 4000 }],
+    }));
+    assert.equal(phoneDraft.status, 201, JSON.stringify(phoneDraft.body));
+    const phoneDraftDetail = await purchaseOrders.GET({ url: `http://localhost/api/purchase-orders?id=${phoneDraft.body.data.id}` });
+    assert.equal(phoneDraftDetail.status, 200);
+    assert.deepEqual({ storage: phoneDraftDetail.body.data.items[0].storage, color: phoneDraftDetail.body.data.items[0].color },
+      { storage: '512GB', color: '银色' }, 'phone capacity and color must survive draft reload');
+    const phoneDraftInbound = await purchaseOrders.PATCH(request('/api/purchase-orders', {
+      id: phoneDraft.body.data.id, supplierId: 'supplier_manual_sku_test', purchaseDate: '2026-10-27', purchasedBy: '当前用户', action: 'inbound',
+      items: phoneDraftDetail.body.data.items,
+    }));
+    assert.equal(phoneDraftInbound.status, 200, JSON.stringify(phoneDraftInbound.body));
+    const builtInPhoneColor = db.prepare('SELECT pi.skuId, pi.color AS purchaseColor, i.color AS inventoryColor FROM purchase_items pi JOIN inventory i ON i.purchaseItemId = pi.id WHERE pi.sn = ?').get('PHONE-SKU-DRAFT-0001');
+    assert.deepEqual(builtInPhoneColor, {
+      skuId: builtInPhoneResponse.body.data.id, purchaseColor: '银色', inventoryColor: '银色',
+    }, 'built-in iPhone color must persist through draft reload and inbound');
+    const selectorSource = fs.readFileSync(path.join(__dirname, '../src/components/SKUSelector.tsx'), 'utf8');
+    assert.match(selectorSource, /isPhone \? selectedSKU\.storageOptions/,
+      'phone capacity presets must not inherit unrelated common hard-drive sizes');
 
     const builtInCountBeforeManualCreate = db.prepare('SELECT COUNT(*) AS count FROM skus WHERE deleted = 0').get().count;
     const customIdentitySource = await builtInSkus.POST(request('/api/skus', {
@@ -372,7 +439,7 @@ const request = (url, body) => ({ url: `http://localhost${url}`, json: async () 
     const deniedAssetChange = await inventoryAssetChange.POST(request('/api/inventory/asset-change', { inventoryId: builtinMachine.id, expectedRam: '16GB', expectedStorage: '', ram: '32GB' }));
     assert.equal(deniedAssetChange.status, 403, 'accounts without inventory edit access cannot change machine assets');
     sessionUser = { ...systemActor, isSystemAccount: false, role: 'admin', canViewInventory: false, canEditInventory: false };
-    const hiddenInventoryDashboard = await dashboard.GET();
+    const hiddenInventoryDashboard = await dashboard.GET({ url: 'http://localhost/api/dashboard' });
     assert.equal(hiddenInventoryDashboard.status, 200);
     assert.equal(hiddenInventoryDashboard.body.data.canViewInventory, false);
     assert.equal(hiddenInventoryDashboard.body.data.stats.inStock, 0, 'dashboard should not expose inventory totals without view access');

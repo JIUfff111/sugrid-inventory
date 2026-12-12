@@ -12,7 +12,7 @@ import { ErrorCode, errorResponse, formatDateTime, generateId, successResponse }
 
 interface InventoryForSale {
   id: string; sn: string; productType: string; brand: string; model: string; year: number | null;
-  cpu: string; ram: string; gpu: string | null; storage: string; screen: string; touchScreen: number | null;
+  cpu: string; ram: string; gpu: string | null; storage: string; screen: string; color: string | null; touchScreen: number | null;
   purchasePrice: number; supplierName: string; inboundDate: string; skuRemark: string | null;
   warehouseId?: string | null; status: string;
 }
@@ -26,7 +26,7 @@ interface SaleRequestBody {
 }
 type SaleItemSnapshot = {
   inventoryId: string; sn: string; productType?: string; brand?: string; model?: string; year?: number | null;
-  cpu?: string; ram?: string; gpu?: string | null; storage?: string; screen?: string; warehouseId?: string | null; touchScreen?: number | null;
+  cpu?: string; ram?: string; gpu?: string | null; storage?: string; screen?: string; color?: string | null; warehouseId?: string | null; touchScreen?: number | null;
   purchasePrice: number; sellingPrice: number; profit: number; remark: string | null; assetChange?: AssetChangeSnapshot;
 };
 
@@ -166,9 +166,9 @@ export async function GET(request: NextRequest) {
     }
     const search = searchParams.get('search')?.trim() || ''; const requestedLimit = Number(searchParams.get('limit') || 100); const limit = Math.min(100, Math.max(1, Number.isFinite(requestedLimit) ? Math.floor(requestedLimit) : 100));
     const params: string[] = []; let where = inventoryOperationEligibleSql('sales', 'i');
-    for (const term of search.split(/\s+/).filter(Boolean)) { const pattern = `%${term}%`; where += ' AND (i.sn LIKE ? OR i.brand LIKE ? OR i.model LIKE ? OR CAST(i.year AS TEXT) LIKE ? OR i.cpu LIKE ? OR i.ram LIKE ? OR i.storage LIKE ? OR i.supplierName LIKE ?)'; params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern); }
+    for (const term of search.split(/\s+/).filter(Boolean)) { const pattern = `%${term}%`; where += ' AND (i.sn LIKE ? OR i.brand LIKE ? OR i.model LIKE ? OR CAST(i.year AS TEXT) LIKE ? OR i.cpu LIKE ? OR i.ram LIKE ? OR i.storage LIKE ? OR i.color LIKE ? OR i.supplierName LIKE ?)'; params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern); }
     const inventoryColumns = tableColumns('inventory'); const warehouseField = inventoryColumns.has('warehouseId') ? 'i.warehouseId' : "'warehouse_main' AS warehouseId";
-    const items = db.prepare(`SELECT i.id, i.sn, i.status, i.currentStatusRecordId, i.productType, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen, i.touchScreen, i.purchasePrice, i.supplierName, i.inboundDate, i.skuRemark, ${warehouseField} FROM inventory i WHERE ${where} ORDER BY i.createdAt DESC LIMIT ?`).all(...params, limit) as InventoryForSale[];
+    const items = db.prepare(`SELECT i.id, i.sn, i.status, i.currentStatusRecordId, i.productType, i.brand, i.model, i.year, i.cpu, i.ram, i.gpu, i.storage, i.screen, i.color, i.touchScreen, i.purchasePrice, i.supplierName, i.inboundDate, i.skuRemark, ${warehouseField} FROM inventory i WHERE ${where} ORDER BY i.createdAt DESC LIMIT ?`).all(...params, limit) as InventoryForSale[];
     const channels = db.prepare("SELECT id, channelName, channelType, usageCount FROM sales_channels WHERE status = 'active' AND deleted = 0 ORDER BY usageCount DESC, createdAt DESC").all();
     const statusFilter = searchParams.get('status')?.trim(); const hasStatus = tableColumns('sales_records').has('status');
     const statusClause = hasStatus && statusFilter && statusFilter !== 'all' ? ' AND sr.status = ?' : '';
@@ -198,7 +198,7 @@ export async function POST(request: NextRequest) {
     if (!saleOrderNo) throw new Error('销售订单号不能为空'); const channel = getActiveChannel(channelId, channelName); if (!channel) throw new Error('请选择有效的销售渠道'); const saleDate = normalizeDate(body.saleDate); const items = normalizeItems(body); const userId = actor.id;
     const result = db.transaction(() => {
       const inventoryColumns = tableColumns('inventory'); const warehouseField = inventoryColumns.has('warehouseId') ? ', warehouseId' : ''; const inventoryRows: InventoryForSale[] = [];
-      for (const item of items) { const inventory = db.prepare(`SELECT id, sn, productType, brand, model, year, cpu, ram, gpu, storage, screen, touchScreen, purchasePrice, supplierName, inboundDate, skuRemark, status${warehouseField} FROM inventory WHERE id = ? AND deleted = 0`).get(item.inventoryId) as InventoryForSale | undefined; if (!inventory) throw new Error(`库存机器不存在：${item.inventoryId}`); assertInventoryOperationEligible(inventory.id, 'sales'); inventoryRows.push(inventory); }
+      for (const item of items) { const inventory = db.prepare(`SELECT id, sn, productType, brand, model, year, cpu, ram, gpu, storage, screen, color, touchScreen, purchasePrice, supplierName, inboundDate, skuRemark, status${warehouseField} FROM inventory WHERE id = ? AND deleted = 0`).get(item.inventoryId) as InventoryForSale | undefined; if (!inventory) throw new Error(`库存机器不存在：${item.inventoryId}`); assertInventoryOperationEligible(inventory.id, 'sales'); inventoryRows.push(inventory); }
       const assetChanges = inventoryRows.map((inventory, index) => resolveAssetChange(inventory, items[index].assetChange));
       if (assetChanges.some(Boolean) && (!tableExists('inventory_movements') || !tableColumns('inventory_movements').has('snapshot'))) throw new Error('机器变更记录不可用，销售出库已取消');
       const now = formatDateTime(); const recordId = generateId('sale');
@@ -217,7 +217,7 @@ export async function POST(request: NextRequest) {
           statusFrom: inventory.status, statusTo: inventory.status, createdAt: now,
         });
         if (updateInventory.run(ram, storage, saleDate, input.sellingPrice, channel.channelName, saleOrderNo, profit, now, inventory.id, inventory.ram, inventory.storage).changes !== 1) throw new Error(`SN [${inventory.sn}] 状态或配置已变化，请刷新后重试`);
-        return { inventoryId: inventory.id, sn: inventory.sn, productType: inventory.productType, brand: inventory.brand, model: inventory.model, year: inventory.year, cpu: inventory.cpu, ram, gpu: inventory.gpu, storage, screen: inventory.screen, touchScreen: inventory.touchScreen, warehouseId: inventory.warehouseId, purchasePrice: Number(inventory.purchasePrice), sellingPrice: input.sellingPrice, profit, remark: input.remark, ...(assetChange ? { assetChange } : {}) };
+        return { inventoryId: inventory.id, sn: inventory.sn, productType: inventory.productType, brand: inventory.brand, model: inventory.model, year: inventory.year, cpu: inventory.cpu, ram, gpu: inventory.gpu, storage, screen: inventory.screen, color: inventory.color, touchScreen: inventory.touchScreen, warehouseId: inventory.warehouseId, purchasePrice: Number(inventory.purchasePrice), sellingPrice: input.sellingPrice, profit, remark: input.remark, ...(assetChange ? { assetChange } : {}) };
       });
       const totalCost = saleItems.reduce((sum, item) => sum + item.purchasePrice, 0); const totalAmount = saleItems.reduce((sum, item) => sum + item.sellingPrice, 0); const totalProfit = saleItems.reduce((sum, item) => sum + item.profit, 0); const recordNo = nextRecordNo(saleDate);
       insertDynamic('sales_records', { id: recordId, recordNo, saleChannel: channel.channelName, saleOrderNo, saleDate, trackingNo, items: JSON.stringify(saleItems), totalQuantity: saleItems.length, totalCost, totalAmount, totalProfit, status: 'completed', remark, deleted: 0, createdBy: userId, createdAt: now });
