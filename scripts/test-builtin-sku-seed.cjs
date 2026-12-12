@@ -22,6 +22,7 @@ function createDatabase() {
 
 const expectedRamOptions = ['8GB', '16GB', '24GB', '32GB'];
 const phoneSkus = catalog.skus.filter((sku) => sku.productType === '手机');
+const legacyPhoneModels = ['iPhone 18 Pro', 'iPhone 18 Pro Max', 'iPhone Air', 'iPhone 17', 'iPhone 17e', 'iPhone 16'];
 const fresh = createDatabase();
 try {
   assert.equal(formatCPUDisplay('AMD 锐龙 5 5600H'), 'R5-5600H');
@@ -36,8 +37,8 @@ try {
   assert.equal(catalog.skus.some((sku) => (sku.cpuOptions || []).some((value) => /^(?:Intel|英特尔|AMD|锐龙|Ryzen|酷睿)\b/i.test(value))), false);
   assert.equal(catalog.skus.some((sku) => (sku.gpuOptions || []).some((value) => /笔记本电脑 GPU|\d+GB/i.test(value))), false);
   assert.equal(catalog.skus.some((sku) => (sku.screenOptions || []).some((value) => /英寸|Hz|nits|sRGB|x\d/i.test(value))), false);
-  assert.equal(catalog.skus.length, 983);
-  assert.equal(phoneSkus.length, 6);
+  assert.equal(catalog.skus.length, 1013);
+  assert.equal(phoneSkus.length, 36);
   assert.equal(phoneSkus.every((sku) => sku.ramOptions.length === 0 && sku.gpuOptions.length === 0 && sku.screenOptions.length === 0), true,
     'phone catalog records must not contain computer-only options');
   assert.equal(catalog.skus.filter((sku) => sku.productType !== '手机').every((sku) => JSON.stringify(sku.ramOptions) === JSON.stringify(expectedRamOptions)), true,
@@ -136,6 +137,51 @@ try {
   assert.equal(iphoneCatalogUpgrade.prepare("SELECT model FROM skus WHERE id = 'local-unrelated-sku'").get().model, '本地型号');
 } finally {
   iphoneCatalogUpgrade.close();
+}
+
+const incrementalPhoneMigration = createDatabase();
+try {
+  seedBuiltinSkus(incrementalPhoneMigration);
+  const iphone7 = phoneSkus.find((sku) => sku.model === 'iPhone 7');
+  const iphone16 = phoneSkus.find((sku) => sku.model === 'iPhone 16');
+  const retainedPhoneIds = new Set(legacyPhoneModels.map((model) => phoneSkus.find((sku) => sku.model === model))
+    .map((sku) => `builtin_sku_${createHash('sha256').update(JSON.stringify([sku.productType, sku.brand, sku.model, sku.year])).digest('hex').slice(0, 24)}`));
+  const existingPhoneRows = incrementalPhoneMigration.prepare('SELECT id FROM skus WHERE productType = ?').all('手机');
+  const deletePhone = incrementalPhoneMigration.prepare('DELETE FROM skus WHERE id = ?');
+  for (const row of existingPhoneRows) {
+    if (!retainedPhoneIds.has(row.id)) deletePhone.run(row.id);
+  }
+  incrementalPhoneMigration.prepare(`UPDATE skus SET colorOptions = ? WHERE productType = ? AND brand = ? AND model = ? AND year = ?`)
+    .run(JSON.stringify(['本地已用颜色']), iphone16.productType, iphone16.brand, iphone16.model, iphone16.year);
+  const legacyLaptop = catalog.skus.find((sku) => sku.productType === '笔记本电脑');
+  incrementalPhoneMigration.prepare(`UPDATE skus SET cpuOptions = ? WHERE productType = ? AND brand = ? AND model = ? AND year = ?`)
+    .run(JSON.stringify(['LOCAL-CPU']), legacyLaptop.productType, legacyLaptop.brand, legacyLaptop.model, legacyLaptop.year);
+  assert.equal(incrementalPhoneMigration.prepare('SELECT COUNT(*) AS count FROM skus WHERE productType = ?').get('手机').count, 6,
+    'legacy catalog fixture should begin with the six previously bundled phone models');
+  incrementalPhoneMigration.prepare('DELETE FROM schema_migrations WHERE version = 44').run();
+  initDatabase(incrementalPhoneMigration);
+
+  const migratedPhones = incrementalPhoneMigration.prepare('SELECT model FROM skus WHERE productType = ?').all('手机').map((row) => row.model);
+  assert.equal(migratedPhones.length, 36, 'phone catalog migration should upgrade the legacy six-model catalog to all 36 models');
+  assert(phoneSkus.every((sku) => migratedPhones.includes(sku.model)), 'phone catalog migration should include each historical iPhone and SE model');
+  assert(incrementalPhoneMigration.prepare(`SELECT id FROM skus
+    WHERE productType = ? AND brand = ? AND model = ? AND year = ?`)
+    .get(iphone7.productType, iphone7.brand, iphone7.model, iphone7.year), 'phone catalog migration should add iPhone 7');
+  const mergedColors = incrementalPhoneMigration.prepare(`SELECT colorOptions FROM skus
+    WHERE productType = ? AND brand = ? AND model = ? AND year = ?`)
+    .get(iphone16.productType, iphone16.brand, iphone16.model, iphone16.year);
+  assert.deepEqual(JSON.parse(mergedColors.colorOptions), [...new Set(['本地已用颜色', ...iphone16.colorOptions])],
+    'phone migration should append catalog colors without dropping locally used options');
+  assert.deepEqual(incrementalPhoneMigration.prepare(`SELECT cpuOptions FROM skus
+    WHERE productType = ? AND brand = ? AND model = ? AND year = ?`)
+    .get(legacyLaptop.productType, legacyLaptop.brand, legacyLaptop.model, legacyLaptop.year),
+  { cpuOptions: '["LOCAL-CPU"]' }, 'phone-only migration must preserve locally managed non-phone SKU configuration');
+  const totalBeforeRerun = incrementalPhoneMigration.prepare('SELECT COUNT(*) AS count FROM skus').get().count;
+  initDatabase(incrementalPhoneMigration);
+  assert.equal(incrementalPhoneMigration.prepare('SELECT COUNT(*) AS count FROM skus').get().count, totalBeforeRerun,
+    'historical iPhone migration must be idempotent');
+} finally {
+  incrementalPhoneMigration.close();
 }
 
 const existing = createDatabase();

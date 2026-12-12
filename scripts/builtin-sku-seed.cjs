@@ -101,7 +101,7 @@ function mergeExistingSku(db, row, sku) {
 }
 
 /** Add catalog records and option variants without replacing local SKU data. */
-function syncBuiltinSkuCatalog(db) {
+function syncBuiltinSkuCatalog(db, { productType } = {}) {
   if (catalog.schemaVersion !== 1 || !Array.isArray(catalog.skus)) {
     throw new Error('Built-in SKU catalog has an unsupported format.');
   }
@@ -118,6 +118,7 @@ function syncBuiltinSkuCatalog(db) {
     let skipped = 0;
 
     for (const sourceSku of catalog.skus) {
+      if (productType && sourceSku.productType !== productType) continue;
       const sku = normalizeSku(sourceSku);
       const id = getSkuId(sku);
       const existing = selectExistingSku(db, sku, id);

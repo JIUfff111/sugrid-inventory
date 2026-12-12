@@ -1432,6 +1432,11 @@ function applyVersionedMigrations(db) {
     const result = syncBuiltinSkuCatalog(db);
     console.log(`内置 SKU 目录升级：新增 ${result.inserted} 条、补充或规范 ${result.updated} 条、保留 ${result.skipped} 条本地记录`);
   });
+  migrate(44, 'add iPhone 7 to 15 built-in SKU models', () => {
+    if (!db.prepare('SELECT 1 FROM skus LIMIT 1').get()) return;
+    const result = syncBuiltinSkuCatalog(db, { productType: '手机' });
+    console.log(`内置手机 SKU 目录升级：新增 ${result.inserted} 条、补充 ${result.updated} 条、保留 ${result.skipped} 条本地记录`);
+  });
 }
 
 module.exports = { initDatabase, seedDatabase };
