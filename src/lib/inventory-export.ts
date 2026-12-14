@@ -1,7 +1,8 @@
 import { INVENTORY_TABLE_COLUMN_DEFINITIONS, type InventoryTableColumnKey } from '@/lib/inventory-table-preferences';
+import { destinationLabels } from '@/lib/inventory-destinations';
 import { formatProductName } from '@/lib/product-name';
 
-export type InventoryExportRow = Record<string, unknown> & {
+export type InventoryExportRow = {
   id: string;
   productType: string;
   brand: string;
@@ -23,12 +24,16 @@ export type InventoryExportRow = Record<string, unknown> & {
   warehouseName: string | null;
   purchasePrice: number | null;
   status: string;
+  businessLabel: string;
   customStatusName: string | null;
   customStatusLocation: string | null;
   afterSaleStockStatus: string | null;
   saleChannel: string | null;
   inboundDate: string;
-  inboundDays: number;
+  inboundDays: number | null;
+  destination: string;
+  daysInWarehouse: number | null;
+  overdue: boolean;
 };
 
 export const INVENTORY_EXPORT_COLUMNS: ReadonlyArray<{ key: InventoryTableColumnKey; label: string }> =
@@ -40,13 +45,13 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 function destination(row: InventoryExportRow) {
-  if (row.status === 'after_sale') return row.afterSaleStockStatus === 'stored' ? '售后暂存 · 不计入正式库存' : '售后处理中 · 待收机或处理';
-  if (row.status === 'sold') return row.saleChannel ? `已交付 · ${row.saleChannel}` : '已销售出库';
-  if (row.status === 'renting') return '租赁出库 · 待归还';
-  if (row.status === 'returning') return `供应商退货办理中 · ${row.supplierName || '原供应商'}`;
-  if (row.status === 'returned') return `已退回 · ${row.supplierName || '原供应商'}`;
-  if (row.status === 'custom') return row.customStatusLocation || '已登记自定义状态';
-  return row.warehouseName || '原归属仓库';
+  const label = destinationLabels[row.destination] || '待核实';
+  const detail = row.destination === 'after_sale' && row.afterSaleStockStatus === 'stored' ? '暂存'
+    : row.destination === 'sold' ? row.saleChannel
+    : row.destination === 'renting' && row.overdue ? '逾期未还'
+    : row.destination === 'current_stock' ? row.customStatusLocation || row.warehouseName
+    : row.customStatusLocation;
+  return [label, detail].filter(Boolean).join(' · ');
 }
 
 export function inventoryExportValue(key: InventoryTableColumnKey, row: InventoryExportRow) {
@@ -57,20 +62,27 @@ export function inventoryExportValue(key: InventoryTableColumnKey, row: Inventor
   const remarks = [row.remark && `机器备注：${row.remark}`, row.skuRemark && `SKU备注：${row.skuRemark}`].filter(Boolean).join('；');
   const source = [row.supplierName, row.purchaseNo].filter(Boolean).join(' · ');
   const serial = [row.sn, row.itemNumber && `编号：${row.itemNumber}`].filter(Boolean).join(' · ');
-  const inbound = `${row.inboundDate || '-'} · 库龄 ${Number(row.inboundDays || 0)} 天`;
+  const first = row.inboundDays === null ? '待核实' : `${row.inboundDays} 天`;
+  const stay = row.daysInWarehouse === null ? '待核实' : `${row.daysInWarehouse} 天`;
+  const inboundDate = row.inboundDays === null ? '待核实' : row.inboundDate;
+  const inbound = `${inboundDate} · 首次入库距今 ${first}`
+    + (row.destination === 'current_stock' ? ` · 连续在仓 ${stay}` : '');
+  const statusLabel = row.destination === 'in_transit' || row.destination === 'unverified' ? destinationLabels[row.destination] : status;
   const values: Record<InventoryTableColumnKey, unknown> = {
     machine: formatProductName(row, '未命名商品'), productType: row.productType, brand: row.brand, model: row.model, year: row.year,
     configuration: configurations, cpu: row.cpu, ram: row.ram, storage: row.storage, gpu: row.gpu, screen: row.screen,
     touchScreen: row.touchScreen == null ? '' : Number(row.touchScreen) ? '是' : '否',
     remarks, machineRemark: row.remark, skuRemark: row.skuRemark, serial, sn: row.sn, itemNumber: row.itemNumber,
     source, supplier: row.supplierName, purchaseNo: row.purchaseNo, warehouse: row.warehouseName,
-    purchasePrice: row.purchasePrice, status: `${status} · ${destination(row)}`, statusOnly: status, destination: destination(row),
-    inbound, inboundDate: row.inboundDate, inboundDays: row.inboundDays,
+    purchasePrice: row.purchasePrice, destination: destination(row),
+    status: [destination(row), row.customStatusName, row.businessLabel].filter(Boolean).join(' · '),
+    statusOnly: `${statusLabel} · ${row.businessLabel}`,
+    inbound, inboundDate, inboundDays: row.destination === 'current_stock' ? `连续在仓 ${stay}` : `首次入库距今 ${first}`,
   };
   return values[key] ?? '';
 }
 
-function csvCell(value: unknown) {
+export function csvCell(value: unknown) {
   const text = value == null ? '' : String(value);
   const safe = typeof value === 'string' && /^[\t\r\n ]*[=+\-@]/.test(text) ? `'${text}` : text;
   return `"${safe.replaceAll('"', '""')}"`;

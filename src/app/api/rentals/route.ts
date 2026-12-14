@@ -22,7 +22,7 @@ import {
 import { addRentalDays, calculateRentalDuration, isValidRentalDate, normalizeRentalPricingMode } from '@/lib/rental-duration';
 import { editRentalOrderInfo, RentalOrderChangeError } from '@/lib/rental-order-info';
 import { assertRentalDueAmountValid, correctRentalPeriods } from '@/lib/rental-term-corrections';
-import { applyRentalSettlementAction, assertRentalTermsCanChange, initializeRentalSettlement, parseRentalPaymentTerms, RentalSettlementError } from '@/lib/rental-settlement';
+import { applyRentalSettlementAction, assertRentalTermsCanChange, initializeRentalSettlement, parseRentalPaymentTerms, RentalSettlementError, rentalSettlementToday } from '@/lib/rental-settlement';
 
 type InventoryRow = {
   id: string;
@@ -150,8 +150,11 @@ type RentalToReturn = {
   rentalRecordId: string | null;
 };
 
-function readRentalReturnInput(body: Record<string, unknown>, defaultDate: string) {
-  const returnDate = typeof body.returnDate === 'string' && body.returnDate.trim() ? body.returnDate.trim() : defaultDate;
+function readRentalReturnInput(body: Record<string, unknown>) {
+  const today = rentalSettlementToday();
+  const returnDate = typeof body.returnDate === 'string' && body.returnDate.trim() ? body.returnDate.trim() : today;
+  if (!validDate(returnDate)) throw new Error('归还日期无效');
+  if (returnDate > today) throw new Error('实际归还日期不能晚于今天，请在收到机器后办理归还');
   const returnType = String(body.returnType || '正常归还').trim();
   const returnWarehouseId = String(body.returnWarehouseId || '').trim();
   return { returnDate, returnType, returnWarehouseId };
@@ -163,7 +166,7 @@ function applyRentalReturns(
   actorId: string,
   now: string,
 ) {
-  if (!validDate(returnDate) || rentals.some(item => returnDate < item.rentalStartDate)) {
+  if (rentals.some(item => returnDate < item.rentalStartDate)) {
     throw new Error('归还日期不能早于租赁开始日期');
   }
   if (!returnWarehouseId) throw new Error('请选择实际接收仓库');
@@ -628,7 +631,7 @@ export async function PATCH(request: NextRequest) {
       if (!rentalOrderId || !expectedIds.size || expectedIds.has('') || expectedIds.size !== requestedIds.length) {
         return jsonError(ErrorCode.VALIDATION_ERROR, '归还机器清单无效，请重新打开租赁单');
       }
-      const options = readRentalReturnInput(body, now.slice(0, 10));
+      const options = readRentalReturnInput(body);
       const result = db.transaction(() => {
         if (!db.prepare('SELECT 1 FROM rental_orders WHERE id = ?').get(rentalOrderId)) return null;
         const rentals = db.prepare(`SELECT r.id, r.rentalOrderId, r.inventoryId, r.status, r.rentalStartDate,
@@ -825,12 +828,14 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (action === 'buyout') {
-      const saleDate = typeof body.saleDate === 'string' && body.saleDate.trim() ? body.saleDate.trim() : now.slice(0, 10);
+      const today = rentalSettlementToday();
+      const saleDate = typeof body.saleDate === 'string' && body.saleDate.trim() ? body.saleDate.trim() : today;
       const sellingPrice = typeof body.sellingPrice === 'number' ? body.sellingPrice : typeof body.sellingPrice === 'string' && body.sellingPrice.trim() ? Number(body.sellingPrice) : NaN;
       const buyerName = typeof body.buyerName === 'string' ? body.buyerName.trim() : rental.customerName;
       const buyoutSource = typeof body.buyoutSource === 'string' ? body.buyoutSource.trim() : '';
       const requestedSaleOrderNo = typeof body.saleOrderNo === 'string' ? body.saleOrderNo.trim() : '';
       if (!validDate(saleDate) || saleDate < rental.rentalStartDate) return jsonError(ErrorCode.VALIDATION_ERROR, '买断日期不能早于租赁开始日期');
+      if (saleDate > today) return jsonError(ErrorCode.VALIDATION_ERROR, '买断日期不能晚于今天');
       if (!Number.isFinite(sellingPrice) || sellingPrice < 0) return jsonError(ErrorCode.VALIDATION_ERROR, '买断价格必须是大于或等于 0 的金额');
       if (!buyerName || buyerName.length > 120) return jsonError(ErrorCode.VALIDATION_ERROR, '请填写买断方（最多 120 个字符）');
       if (!buyoutSource || buyoutSource.length > 100) return jsonError(ErrorCode.VALIDATION_ERROR, '请填写买断来源/渠道（最多 100 个字符）');
@@ -898,7 +903,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (action !== 'return') return jsonError(ErrorCode.VALIDATION_ERROR, '不支持的租赁操作');
-    const options = readRentalReturnInput(body, now.slice(0, 10));
+    const options = readRentalReturnInput(body);
     db.transaction(() => applyRentalReturns([rental], options, user.id, now)).immediate();
     return NextResponse.json(successResponse({ id, sn: rental.sn, status: 'returned', returnDate: options.returnDate, warehouseId: options.returnWarehouseId }));
   } catch (error) {

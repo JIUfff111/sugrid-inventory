@@ -39,6 +39,9 @@ export async function GET(request: NextRequest) {
     const total = Number((db.prepare(`SELECT COUNT(*) AS total ${base}`).get(...params) as { total: number }).total || 0);
     const isCsv = searchParams.get('format') === 'csv';
     const rows = db.prepare(`SELECT m.*, i.sn, i.brand, i.model, i.year, COALESCE(w.name, w.warehouseName) AS warehouseName, COALESCE(fw.name, fw.warehouseName) AS fromWarehouseName, COALESCE(tw.name, tw.warehouseName) AS toWarehouseName, u.realName AS actorName, u.username AS actorUsername ${base} ORDER BY m.createdAt DESC ${isCsv ? 'LIMIT 10000' : 'LIMIT ? OFFSET ?'}`).all(...(isCsv ? params : [...params, pageSize, (page - 1) * pageSize]));
+    if (user.role === 'viewer') {
+      for (const row of rows as Array<Record<string, unknown>>) delete row.snapshot;
+    }
     if (isCsv) {
       const header = ['时间', 'SN', '品牌', '型号', '事件', '来源仓', '目标仓', '操作人', '关联单号', '备注'];
       const lines = [header, ...(rows as Array<Record<string, unknown>>).map((row) => [row.createdAt, row.sn, row.brand, row.model, inventoryMovementLabel(String(row.movementType || '')), row.fromWarehouseName || '', row.toWarehouseName || '', row.actorName || row.actorUsername || '', row.referenceId || '', row.note || ''])].map((line) => line.map((value) => `"${String(value ?? '').replaceAll('"', '""')}"`).join(','));

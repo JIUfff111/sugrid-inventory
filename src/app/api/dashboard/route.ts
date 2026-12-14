@@ -1,4 +1,4 @@
-import { requireRole, authErrorResponse } from '@/lib/auth';
+import { requireRole, authErrorResponse, warehouseScope } from '@/lib/auth';
 /**
  * 首页工作台数据
  * GET /api/dashboard
@@ -40,13 +40,14 @@ export async function GET(request: Request) {
     const user = await requireRole('admin');
     const canViewInventory = user.isSystemAccount || user.canViewInventory;
     const period = resolveDashboardPeriod(new URL(request.url).searchParams);
+    const scope = warehouseScope(user, new URL(request.url).searchParams.get('warehouseId'), 'i');
     const inventory = canViewInventory ? db.prepare(`
       SELECT
-        SUM(CASE WHEN ${warehouseStockSql('i')} THEN 1 ELSE 0 END) AS inStock,
-        COALESCE(SUM(CASE WHEN ${warehouseStockSql('i')} THEN purchasePrice ELSE 0 END), 0) AS inStockCost
+        COUNT(*) AS inStock,
+        COALESCE(SUM(ROUND(i.purchasePrice * 100)), 0)/100.0 AS inStockCost
       FROM inventory i
-      WHERE i.deleted = 0
-    `).get() as CountRow : { inStock: 0, inStockCost: 0 };
+      WHERE i.deleted = 0 AND ${scope.sql} AND ${warehouseStockSql('i')}
+    `).get(...scope.params) as CountRow : { inStock: 0, inStockCost: 0 };
 
     const orderStats = db.prepare(`
       SELECT COUNT(*) AS pending

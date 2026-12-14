@@ -96,6 +96,7 @@ async function main() {
       },
     };
     const deps = { '@/lib/db': database, '@/lib/auth': auth, '@/lib/api-helpers': helpers, '@/lib/inventory-status': inventoryStatus };
+    deps['@/lib/inventory-status-actions'] = load('src/lib/inventory-status-actions.ts', deps);
     const statusRoute = load('src/app/api/inventory/status-records/route.ts', deps);
     const batchStatusRoute = load('src/app/api/inventory/status-records/batch/route.ts', deps);
     const transferRoute = load('src/app/api/transfers/route.ts', deps);
@@ -108,7 +109,7 @@ async function main() {
       const response = await route[method](request);
       const payload = await response.json();
       assert.equal(response.status, expectedStatus, `${method} ${url}: ${JSON.stringify(payload)}`);
-      return payload.data;
+      return payload.success ? payload.data : payload.error;
     }
 
     function createCustomRecord(machine, definitionId, capabilities = null, locationType = 'warehouse') {
@@ -173,8 +174,10 @@ async function main() {
     }
 
     createCustomRecord(legacyMachine, 'qa-consignment', null, 'warehouse');
-    assert.equal(eligible(legacyMachine.id, 'sales'), true, 'legacy rows fall back to status-wide allowStockOperations');
-    assert.equal(db.prepare(`SELECT ${inventoryStatus.warehouseStockSql('i')} AS counted FROM inventory i WHERE i.id=?`).get(legacyMachine.id).counted, 1, 'company-internal custom status remains in the owned stock count');
+    assert.equal(eligible(legacyMachine.id, 'sales'), false, 'a migration default alone cannot establish the physical location');
+    const destination = id => db.prepare(`SELECT ${inventoryStatus.inventoryDestinationSql('i')} AS destination FROM inventory i WHERE i.id=?`).get(id).destination;
+    assert.equal(destination(legacyMachine.id), 'unverified');
+    assert.equal(destination(singleRegisteredMachine.id), 'unverified');
     createCustomRecord(blockedMachine, 'qa-consignment', { sales: true, rentals: false, transfers: false, supplierReturns: false }, 'external');
     createCustomRecord(migratedExternalMachine, 'qa-consignment', null, 'external');
     db.prepare('DELETE FROM schema_migrations WHERE version=33').run();
@@ -225,6 +228,7 @@ async function main() {
       batches: [{ sourceWarehouseId: 'warehouse_south', inventoryIds: [eastMachine.id] }],
     }, 403);
     currentUser.id = 'qa-viewer'; currentUser.role = 'viewer'; currentUser.canViewInventory = true;
+    await call(batchStatusRoute, 'POST', { action: 'preview', operation: 'apply', inventoryIds: [legacyMachine.id] }, 403);
     await call(transferRoute, 'POST', {
       targetWarehouseId: 'warehouse_west',
       batches: [{ sourceWarehouseId: mainWarehouseId, inventoryIds: [mainMachine.id] }],
@@ -244,9 +248,127 @@ async function main() {
     assert.equal(eligible(externalMachine.id, 'transfers'), true);
     assert.equal(eligible(externalMachine.id, 'supplierReturns'), true);
 
+    const status = (body, expected = 200) => call(batchStatusRoute, 'POST', body, expected);
+    const previewStatus = inventoryIds => status({ action: 'preview', operation: 'apply', inventoryIds });
+    const batch = (...machines) => machines.map(machine => machine.id);
+    const apply = ({ eligible }, changes, expected) => status({
+      action: 'apply', inventoryIds: batch(...eligible), revisions: Object.fromEntries(eligible.map(item => [item.id, item.revision])), ...changes,
+    }, expected);
+    const undo = ({ inventoryIds, revisions, movementIds }, expected) => status({ action: 'undo', inventoryIds, revisions, movementIds }, expected);
+    const paused = {
+      definitionId: 'qa-consignment', targetType: 'custom', locationType: 'warehouse',
+      expectedDefinition: db.prepare("SELECT * FROM inventory_status_definitions WHERE id='qa-consignment'").get(),
+      businessCapabilities: { sales: false, rentals: false, transfers: false, supplierReturns: false },
+    };
+    const external = {
+      ...paused, locationType: 'external', location: '平台', responsiblePerson: '保管方',
+      businessCapabilities: { ...paused.businessCapabilities, sales: true },
+    };
+    const locked = await previewStatus(batch(mainMachine, legacyMachine));
+    assert.equal(locked.blocked.length, 1);
+    assert.match(locked.blocked[0].reason, /调拨/);
+    await apply(locked, { ...external, resultNote: '确认实际保管方' });
+    assert.equal(eligible(legacyMachine.id, 'sales'), true);
+    assert.equal(destination(legacyMachine.id), 'external');
+
+    const first = addMachine('qa-first', 'QA-FIRST');
+    const second = addMachine('qa-second', 'QA-SECOND');
+    const bothIds = batch(first, second);
+    const before = await previewStatus(bothIds);
+    assert.deepEqual(before.selected, { inStock: 2, saleable: 2, costCents: 200000, totalCents: 200000 });
+    await apply(before, { ...external, responsiblePerson: '' }, 400);
+    await apply(before, { ...external, location: '' }, 400);
+    await apply(before, { ...paused, businessCapabilities: { sales: false } }, 400);
+    await apply(before, { ...paused, locationType: '' }, 400);
+    await apply(before, { ...paused, expectedDefinition: undefined }, 409);
+    // Keep updatedAt fixed to reproduce two edits within the same second.
+    const rename = db.prepare('UPDATE inventory_status_definitions SET name=? WHERE id=?');
+    rename.run('QA 已更名', paused.definitionId);
+    const changed = await apply(before, paused, 409);
+    assert.equal(changed.details.definitionChanged, true);
+    assert.match(changed.message, /重新选择/);
+    assert.equal(inventoryStatus.statusDetails(first.id), null);
+    assert.equal(inventoryStatus.statusDetails(second.id), null);
+    rename.run(paused.expectedDefinition.name, paused.definitionId);
+    const firstChange = await apply(before, paused);
+    const inRepair = await previewStatus(bothIds);
+    const expectedRecordIds = Object.fromEntries(inRepair.eligible.map(row => [row.id, row.currentStatusRecordId]));
+    const singleRestore = { action: 'restore', inventoryId: first.id, resultNote: '已核对' };
+    await call(statusRoute, 'PATCH', { ...singleRestore, expectedRecordIds: { [first.id]: 'stale' } }, 400);
+    await call(statusRoute, 'PATCH', { ...singleRestore, id: expectedRecordIds[first.id], expectedRecordIds: {} }, 400);
+    await call(statusRoute, 'PATCH', { ...singleRestore, id: 'stale', expectedRecordIds }, 400);
+    await call(statusRoute, 'PATCH', { ...singleRestore, expectedRecordIds, revisions: null }, 400);
+    await call(statusRoute, 'PATCH', { ...singleRestore, action: 'transition', ...external, expectedRecordIds: {} }, 400);
+    const transitionBatch = { action: 'transition', inventoryIds: bothIds, targetType: 'warehouse', resultNote: '核对批量恢复' };
+    await status(transitionBatch, 409);
+    const partialRecords = { [first.id]: expectedRecordIds[first.id] };
+    const incomplete = await status({ ...transitionBatch, expectedRecordIds: partialRecords, revisions: firstChange.revisions }, 409);
+    assert.deepEqual(batch(...incomplete.details.blocked), [second.id]);
+    await status({ ...transitionBatch, expectedRecordIds, revisions: { [first.id]: firstChange.revisions[first.id] } }, 409);
+    assert.equal(inventoryStatus.statusDetails(first.id).id, expectedRecordIds[first.id]);
+    assert.equal(inventoryStatus.statusDetails(second.id).id, expectedRecordIds[second.id]);
+    const staleSelection = await status({
+      action: 'preview', operation: 'apply', inventoryIds: bothIds,
+      expectedRecordIds: { [first.id]: null, [second.id]: firstChange.items[1].currentStatusRecordId },
+    });
+    assert.deepEqual(batch(...staleSelection.blocked), [first.id]);
+    assert.deepEqual(batch(...staleSelection.eligible), [second.id]);
+    await status({ action: 'apply', inventoryIds: bothIds, ...paused, resultNote: '缺少预检版本' }, 409);
+    assert.equal(inRepair.totals.inStock, before.totals.inStock);
+    assert.equal(inRepair.totals.costCents, before.totals.costCents);
+    assert.equal(inRepair.totals.saleable, before.totals.saleable - 2);
+    assert.equal(destination(first.id), 'current_stock');
+    for (const operation of Object.keys(paused.businessCapabilities)) assert.equal(eligible(first.id, operation), false);
+    await apply(before, external, 409);
+    await apply(inRepair, external, 400);
+    const moved = await apply(inRepair, { ...external, resultNote: '已交接' });
+    await call(statusRoute, 'PATCH', { ...singleRestore, expectedRecordIds }, 400);
+    await status({ ...transitionBatch, expectedRecordIds }, 409);
+    const consignment = await previewStatus(bothIds);
+    assert.equal(consignment.totals.inStock, before.totals.inStock - 2);
+    assert.equal(consignment.totals.costCents, before.totals.costCents - 200000);
+    assert.equal(consignment.totals.saleable, before.totals.saleable);
+    const recovered = await undo(moved);
+    assert.equal(recovered.items[0].currentStatusRecordId, firstChange.items[0].currentStatusRecordId);
+    assert.equal(recovered.items[0].statusRecord.createdAt, firstChange.items[0].statusRecord.createdAt);
+    assert.equal(eligible(first.id, 'sales'), false);
+    await undo(moved, 409);
+    const restored = await apply(await previewStatus(bothIds), { targetType: 'warehouse', resultNote: '维修结束' });
+    assert.equal(restored.items[0].status, 'in_stock');
+    await undo(restored);
+    assert.equal(eligible(first.id, 'sales'), false);
+    const more = await apply(await previewStatus(bothIds), { ...paused, resultNote: '继续维修' });
+    const later = await apply(await previewStatus(batch(second)), { ...external, resultNote: '单独移交' });
+    await undo(more, 409);
+    assert.equal(inventoryStatus.statusDetails(first.id).id, more.items[0].currentStatusRecordId, 'one conflict blocks the entire undo');
+    assert.equal(inventoryStatus.statusDetails(second.id).id, later.items[0].currentStatusRecordId);
+    const third = addMachine('qa-third', 'QA-THIRD');
+    const started = await apply(await previewStatus(batch(third)), external);
+    currentUser.id = 'qa-other-admin';
+    await undo(started, 409);
+    currentUser.id = 'qa-admin';
+    await undo(started);
+    assert.equal(inventoryStatus.statusDetails(third.id), null);
+    assert.equal(destination(third.id), 'current_stock');
+
+    const mixed = await apply(await previewStatus(batch(second, third)), { ...paused, resultNote: '统一转入仓内检修' });
+    assert.equal(destination(second.id), 'current_stock');
+    assert.equal(eligible(third.id, 'sales'), false);
+    await undo(mixed);
+    assert.equal(destination(second.id), 'external');
+    assert.equal(inventoryStatus.statusDetails(second.id).id, later.items[0].currentStatusRecordId);
+    assert.equal(inventoryStatus.statusDetails(third.id), null);
+    assert.equal(eligible(third.id, 'sales'), true);
+
+    const currentRecords = Object.fromEntries(bothIds.map(id => [id, inventoryStatus.statusDetails(id).id]));
+    const confirmed = await status({ ...transitionBatch, expectedRecordIds: currentRecords });
+    assert.equal(confirmed.count, 2);
+    assert.equal(inventoryStatus.statusDetails(first.id), null);
+    assert.equal(inventoryStatus.statusDetails(second.id), null);
+
     assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
     assert.equal(db.pragma('foreign_key_check').length, 0);
-    console.log('PASS inventory transfer/consignment: migrations 32-33, single and batch status permission snapshots, external sale-only status transition, restore to warehouse, legacy eligibility fallback, transfer preflight reasons, business lookups, multi-source transfer success and rollback, warehouse scope, viewer denial, SQLite integrity');
+    console.log('PASS inventory transfer/consignment: legacy location confirmation, warehouse pause, external sale, preview, stale conflicts, atomic undo, transfer preflight, lookups, multi-source rollback, permissions, SQLite integrity');
   } finally {
     db.close();
   }

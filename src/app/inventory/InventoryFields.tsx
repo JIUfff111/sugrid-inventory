@@ -1,25 +1,27 @@
 import CopyTextButton from '@/components/CopyTextButton';
 import type { InventoryStatusDefinition } from '@/components/InventoryStatusDialog';
+import type { InventoryTablePreferences } from '@/lib/inventory-table-preferences';
 import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay } from '@/lib/sku-display';
+export { inventoryBusinessCapabilityText } from '@/lib/inventory-destinations';
 
-export function groupInventoryStatuses(definitions: InventoryStatusDefinition[], pinnedIds: string[], availableWidth: number) {
-  const eligible = definitions.filter(item => item.isActive === true || item.isActive === 1 || Number(item.machineCount) > 0);
-  const pinned = pinnedIds.flatMap(id => eligible.filter(item => item.id === id));
-  const unpinned = eligible.filter(item => !pinnedIds.includes(item.id));
-  // 每个按钮保留 24px 内边距和 6px 间距，超长名称在栏内省略，菜单中可读全文。
-  const widths = pinned.map(item => Math.min(144, Array.from(item.name).length * 12 + 24) + 6);
-  const needsMenu = unpinned.length > 0 || widths.reduce((sum, width) => sum + width, 0) > availableWidth;
-  let remaining = availableWidth - (needsMenu ? 136 : 0);
-  let visibleCount = 0;
-  for (const width of widths) {
-    if (width > remaining) break;
-    remaining -= width;
-    visibleCount++;
-  }
-  return {
-    visible: pinned.slice(0, visibleCount),
-    other: [...pinned.slice(visibleCount), ...unpinned],
-  };
+export function inventoryVisiblePreferences(preferences: InventoryTablePreferences, canViewAmount: boolean) {
+  if (canViewAmount) return preferences;
+  // 权限变更前可能只勾选了采购价。显示基础标识，同时保留用户原列设置。
+  const fallback = !preferences.columns.some(column => column.visible && column.key !== 'purchasePrice');
+  const columns = preferences.columns.map(column => {
+    if (column.key === 'purchasePrice') return { ...column, visible: false };
+    if (fallback && (column.key === 'serial' || column.key === 'machine')) return { ...column, visible: true };
+    return column;
+  });
+  return { ...preferences, columns };
+}
+
+export function groupInventoryStatuses(definitions: InventoryStatusDefinition[], pinnedIds: string[], selectedIds: string[]) {
+  const eligible = definitions.filter(item => item.isActive || Number(item.machineCount) > 0 || selectedIds.includes(item.id));
+  return [
+    ...pinnedIds.flatMap(id => eligible.filter(item => item.id === id)),
+    ...eligible.filter(item => !pinnedIds.includes(item.id)),
+  ];
 }
 
 export function inventoryStatusMenuPosition(
@@ -86,26 +88,26 @@ export function InventoryConfiguration({ item }: { item: Configuration }) {
 
 type StockLocation = {
   status: string;
-  locationType?: string;
-  statusRecord?: { locationType?: string | null } | null;
+  destination: string;
   exchangeReservationId?: string | null;
 };
 
 export function showInventoryDestination(item: StockLocation, warehouseVisible: boolean) {
-  return !warehouseVisible || item.status !== 'in_stock' || Boolean(item.exchangeReservationId);
+  return !warehouseVisible || item.destination !== 'current_stock' || item.status !== 'in_stock' || Boolean(item.exchangeReservationId);
 }
 
-export function inventoryAge(item: StockLocation & { inboundDays: number }) {
-  const external = item.locationType === 'external' || item.statusRecord?.locationType === 'external';
-  const inWarehouse = item.status === 'in_stock' || (item.status === 'custom' && !external);
-  const days = Math.max(0, Number(item.inboundDays || 0));
+export function inventoryAge(item: { destination: string; inboundDays: number | null; daysInWarehouse: number | null }) {
+  const inWarehouse = item.destination === 'current_stock';
+  const days = inWarehouse ? item.daysInWarehouse : item.inboundDays;
+  const value = days !== null && Number.isFinite(days) && days >= 0 ? `${days} 天` : '待核实';
   let color = 'text-ink';
-  if (inWarehouse && days > 30) color = 'text-danger';
-  else if (inWarehouse && days > 7) color = 'text-warning';
+  if (value === '待核实') color = 'text-warning';
+  else if (inWarehouse && days !== null && days > 30) color = 'text-danger';
+  else if (inWarehouse && days !== null && days > 7) color = 'text-warning';
   return {
-    label: inWarehouse ? '在库天数' : '入库距今',
-    value: `${days} 天`,
-    text: `${inWarehouse ? '在库' : '距入库'} ${days} 天`,
+    label: inWarehouse ? '连续在仓天数' : '首次入库距今',
+    value,
+    text: `${inWarehouse ? '在仓' : '首次入库'} ${value}`,
     color,
   };
 }

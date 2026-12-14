@@ -83,12 +83,12 @@ export const INVENTORY_TABLE_COLUMN_DEFINITIONS: ReadonlyArray<{
   { key: 'purchaseNo', label: '采购单号', defaultWidth: 150, defaultVisible: false },
   { key: 'warehouse', label: '仓库', defaultWidth: 98 },
   { key: 'purchasePrice', label: '采购价', defaultWidth: 110 },
-  { key: 'status', label: '状态与去向（汇总）', defaultWidth: 144 },
-  { key: 'statusOnly', label: '状态', defaultWidth: 125, defaultVisible: false },
+  { key: 'status', label: '去向与业务资格（汇总）', defaultWidth: 144 },
+  { key: 'statusOnly', label: '状态与业务资格', defaultWidth: 125, defaultVisible: false },
   { key: 'destination', label: '当前去向', defaultWidth: 170, defaultVisible: false },
   { key: 'inbound', label: '入库日期 / 库龄（汇总）', defaultWidth: 120 },
-  { key: 'inboundDate', label: '入库日期', defaultWidth: 130, defaultVisible: false },
-  { key: 'inboundDays', label: '库龄', defaultWidth: 100, defaultVisible: false },
+  { key: 'inboundDate', label: '首次入库日期', defaultWidth: 130, defaultVisible: false },
+  { key: 'inboundDays', label: '在仓 / 首次入库天数', defaultWidth: 100, defaultVisible: false },
 ];
 
 export const INVENTORY_TABLE_COLUMN_GROUPS: ReadonlyArray<{

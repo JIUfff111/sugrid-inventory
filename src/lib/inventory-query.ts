@@ -1,4 +1,74 @@
 import { uniqueMachineScanTokens } from '@/lib/machine-scan';
+import { confirmedLocation, inventoryDestinationSql, inventoryOperationEligibleSql, stockEligibleSql, type InventoryBusinessOperation } from '@/lib/inventory-status';
+
+const operations = new Map<string, InventoryBusinessOperation>([
+  ['sales', 'sales'], ['sale', 'sales'], ['rental', 'rentals'], ['rentals', 'rentals'],
+  ['transfer', 'transfers'], ['transfers', 'transfers'], ['supplier-return', 'supplierReturns'], ['supplierReturns', 'supplierReturns'],
+]);
+
+const destinations = ['current_stock','renting','external','sold','in_transit','after_sale','returned','returning','unverified'];
+
+// Movement order follows the ledger, even for backdated rental returns. Corrections
+// cancel only their own movements. An unmatched cancellation leaves the date unknown.
+export const inventoryTimingSelect = `
+  i.inboundDate,
+  (SELECT r.rentalEndDate FROM rental_records r WHERE r.id=i.rentalRecordId AND r.inventoryId=i.id
+    AND r.deleted=0 AND r.status='renting') AS dueDate,
+  (SELECT CASE
+    WHEN m.movementType='rental_return' THEN COALESCE((SELECT r.returnDate FROM rental_records r
+      WHERE r.id=m.referenceId AND r.inventoryId=i.id AND r.status='returned'), '')
+    WHEN m.movementType IN ('transfer_in','sales_return','after_sale_restock')
+      OR (m.movementType IN ('custom_status_end','custom_status_transition') AND json_valid(m.snapshot)
+        AND CASE WHEN json_valid(m.snapshot) THEN COALESCE(json_extract(m.snapshot,'$.previousStatus.locationType'),
+          json_extract(m.snapshot,'$.statusRecord.locationType')) END='external')
+      THEN COALESCE(date(m.createdAt,'+8 hours'),'')
+    ELSE '' END
+    FROM inventory_movements m WHERE m.inventoryId=i.id AND (
+      m.movementType IN ('rental_return','transfer_in','sales_return','after_sale_restock',
+        'sale','sale_out','supplier_return','supplier_return_out','rental_out','exchange_out','transfer_out','after_sale_receive')
+      OR (m.movementType='sale_cancel' AND NOT EXISTS (SELECT 1 FROM inventory_movements sale
+        WHERE sale.inventoryId=m.inventoryId AND sale.referenceType='sales_record' AND m.referenceType=sale.referenceType
+          AND sale.referenceId=m.referenceId AND sale.referenceId<>'' AND sale.movementType IN ('sale','sale_out') AND sale.rowid<m.rowid))
+      OR (m.movementType IN ('custom_status_start','custom_status_end','custom_status_transition') AND
+        CASE WHEN json_valid(m.snapshot) THEN
+          NOT EXISTS (SELECT 1 FROM inventory_status_records hist WHERE hist.inventoryId=i.id
+            AND hist.id=COALESCE(json_extract(m.snapshot,'$.previousStatus.id'),json_extract(m.snapshot,'$.statusRecord.id'))
+            AND hist.locationType='warehouse' AND ${confirmedLocation('hist')})
+          OR (m.movementType='custom_status_transition' AND json_extract(m.snapshot,'$.nextStatus.locationType') IS NOT 'warehouse')
+        ELSE 1 END))
+    AND NOT EXISTS (SELECT 1 FROM inventory_movements cancelled WHERE m.movementType IN ('sale','sale_out','custom_status_end')
+      AND m.referenceType='sales_record' AND m.referenceId<>'' AND cancelled.inventoryId=m.inventoryId
+      AND cancelled.referenceType=m.referenceType AND cancelled.referenceId=m.referenceId
+      AND cancelled.movementType='sale_cancel' AND cancelled.rowid>m.rowid)
+    AND NOT EXISTS (SELECT 1 FROM inventory_movements undo WHERE undo.inventoryId=m.inventoryId
+      AND undo.referenceType='inventory_status_undo' AND undo.referenceId=m.id AND undo.movementType='custom_status_undo')
+    ORDER BY m.rowid DESC LIMIT 1) AS lastEntry`;
+
+export type InventoryTiming = { inboundDate: string; lastEntry: string | null; dueDate: string | null; destination: string };
+
+function businessDate(value: string | null) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}(?:[T ]|$)/.test(value)) return null;
+  const date = value.slice(0, 10);
+  const time = Date.parse(`${date}T00:00:00Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date ? time : null;
+}
+
+export function inventoryTiming<T extends InventoryTiming>(row: T) {
+  const { lastEntry, ...item } = row;
+  const day = 86400000;
+  const today = Math.floor((Date.now() + 8 * 3600000) / day) * day;
+  const first = businessDate(row.inboundDate);
+  const entry = lastEntry === null ? first : businessDate(lastEntry);
+  const due = row.destination === 'renting' ? businessDate(row.dueDate) : null;
+  return {
+    ...item,
+    inboundDays: first !== null && first <= today ? (today - first) / day : null,
+    daysInWarehouse: row.destination === 'current_stock' && entry !== null && entry <= today && (first === null || first <= entry)
+      ? (today - entry) / day : null,
+    dueDate: due === null ? null : row.dueDate,
+    overdue: due !== null && due < today,
+  };
+}
 
 export interface InventoryFilters {
   brand?: string;
@@ -46,6 +116,10 @@ export function inventoryFiltersFromParams(searchParams: URLSearchParams): Inven
 }
 
 export function validateInventoryQuery(searchParams: URLSearchParams) {
+  const business = searchParams.get('business');
+  if (business && business !== 'paused' && !operations.has(business)) return '业务资格无效';
+  const statuses = searchParams.getAll('customStatusId');
+  if (statuses.length > 500 || statuses.some(value => value.length > 120)) return '自定义状态筛选无效';
   if ((searchParams.get('inventoryId') || '').length > 120) return '机器档案 ID 无效';
   for (const key of ['search', 'configSearch', ...stringFilterKeys]) {
     if ((searchParams.get(key) || '').length > 200) return `${key === 'configSearch' ? '配置搜索' : '筛选条件'}不能超过 200 个字符`;
@@ -76,10 +150,24 @@ export function getInventoryWhere(searchParams: URLSearchParams) {
     where.clause += ' AND i.id = ?';
     where.params.push(inventoryId);
   }
-  const customStatusId = searchParams.get('customStatusId')?.trim();
-  if (customStatusId) {
-    where.clause += ' AND EXISTS (SELECT 1 FROM inventory_status_records cr WHERE cr.id=i.currentStatusRecordId AND cr.definitionId=? AND cr.closedAt IS NULL)';
-    where.params.push(customStatusId);
+  const statuses = [...new Set(searchParams.getAll('customStatusId').map(value => value.trim()).filter(Boolean))];
+  if (statuses.length) {
+    where.clause += ` AND EXISTS (SELECT 1 FROM inventory_status_records cr WHERE cr.id=i.currentStatusRecordId
+      AND cr.inventoryId=i.id AND cr.definitionId IN (${statuses.map(() => '?').join(',')}) AND cr.closedAt IS NULL)`;
+    where.params.push(...statuses);
+  }
+  for (const key of ['business','availableFor']) {
+    const value = searchParams.get(key);
+    if (!value) continue;
+    const operation = operations.get(value);
+    if (operation) where.clause += ` AND ${inventoryOperationEligibleSql(operation)}`;
+    else if (key === 'business' && value === 'paused') {
+      where.clause += ` AND i.status='custom' AND EXISTS (SELECT 1 FROM inventory_status_records cr
+        JOIN inventory_status_definitions d ON d.id=cr.definitionId WHERE cr.id=i.currentStatusRecordId
+        AND cr.inventoryId=i.id AND cr.closedAt IS NULL AND COALESCE(cr.allowSales,d.allowStockOperations)=0
+        AND COALESCE(cr.allowRentals,d.allowStockOperations)=0 AND COALESCE(cr.allowTransfers,d.allowStockOperations)=0
+        AND COALESCE(cr.allowSupplierReturns,d.allowStockOperations)=0)`;
+    } else where.clause += ` AND ${stockEligibleSql()}`;
   }
   return where;
 }
@@ -135,7 +223,7 @@ export function getWhere(
     }
   }
 
-  if (status === 'current_stock') conditions.push(`(i.status = 'in_stock' OR (i.status = 'custom' AND COALESCE((SELECT r.locationType FROM inventory_status_records r WHERE r.id = i.currentStatusRecordId AND r.closedAt IS NULL), 'warehouse') <> 'external'))`);
+  if (destinations.includes(status)) { conditions.push(`${inventoryDestinationSql()} = ?`); params.push(status); }
   else if (status && status !== 'all') { conditions.push('i.status = ?'); params.push(status); }
 
   if (filters.brand) { conditions.push('i.brand = ?'); params.push(filters.brand); }

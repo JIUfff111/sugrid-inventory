@@ -291,19 +291,15 @@ body {
 .data-table tbody tr:hover td {
   background: color-mix(in srgb, var(--color-primary) 4%, transparent);
 }
-.inventory-page-overview,
-.inventory-page-overview-stats {
+.inventory-page-overview {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 16px;
-}
-.inventory-page-overview {
   justify-content: space-between;
   margin-bottom: 12px;
 }
-.inventory-page-overview-stats > span { white-space: nowrap; }
-.inventory-page-overview-stats .btn-ghost,
+.inventory-page-overview .btn-ghost,
 .inventory-controls .btn-ghost {
   padding: 7px 12px;
   font-size: 12px;
@@ -319,27 +315,24 @@ body {
   flex: 1 1 540px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
 }
-.inventory-search + div { flex: 1 1 auto; }
 .inventory-cards {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
 }
-@container (max-width: 460px) {
-  .inventory-status-label { display: none; }
-  .inventory-basic-statuses { gap: 2px; }
-  .inventory-basic-statuses button,
+@container (max-width: 680px) {
+  .inventory-status-bar { gap: 3px; }
+  .inventory-status-bar > button,
   .inventory-status-trigger { padding-inline: 7px; }
   .inventory-controls .btn-ghost { padding-inline: 8px; }
-  .inventory-controls [aria-label="库存列表操作"] { gap: 4px; }
+  .inventory-controls [aria-label="库存列表操作"] { gap: 4px; margin-left: auto; }
 }
-@container (max-width: 284px) {
-  .inventory-status-bar { flex-wrap: wrap; }
-  .inventory-status-bar > div:last-child { flex-basis: 100%; }
-  .inventory-status-trigger { margin-left: 0; }
+@container (max-width: 520px) {
+  .inventory-status-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 94px), 1fr)); }
+  .inventory-status-bar > button { flex-wrap: wrap; gap: 3px; }
 }
 @media (max-width: 639px) {
-  .inventory-page-overview-stats { gap: 4px 10px; }
-  .inventory-page-overview-stats b { font-size: 13px; }
-  .inventory-page-shell > [role="tablist"] button { padding-block: 6px; }
+  .inventory-page-overview [role="tablist"] button { padding: 6px 8px; }
+  .inventory-page-overview { gap: 6px; }
+  .inventory-page-overview .btn-ghost { padding-inline: 8px; }
 }
 .inventory-results tbody tr:hover {
   --inventory-row: color-mix(in srgb, var(--color-primary) 4%, white);

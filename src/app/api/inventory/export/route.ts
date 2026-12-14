@@ -2,9 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import db from '@/lib/db';
 import { assertInventoryView, authErrorResponse, requireUser, warehouseScope } from '@/lib/auth';
 import { errorResponse, successResponse } from '@/lib/api-helpers';
-import { getInventoryWhere, validateInventoryQuery } from '@/lib/inventory-query';
+import { getInventoryWhere, inventoryTiming, inventoryTimingSelect, validateInventoryQuery, type InventoryTiming } from '@/lib/inventory-query';
 import { INVENTORY_EXPORT_COLUMNS, inventoryRowsToCsv, type InventoryExportRow } from '@/lib/inventory-export';
-import { stockEligibleSql } from '@/lib/inventory-status';
+import { effectiveCapabilities, inventoryDestinationSql, stockEligibleSql } from '@/lib/inventory-status';
+import { inventoryBusinessCapabilityText, type CapabilityFlags } from '@/lib/inventory-destinations';
 import type { InventoryTableColumnKey } from '@/lib/inventory-table-preferences';
 
 const MAX_SELECTED_IDS = 5000;
@@ -16,12 +17,12 @@ const inventoryExportSelect = `
     i.touchScreen, i.sn, i.itemNumber, i.remark, i.skuRemark, i.supplierName, po.purchaseNo,
     w.name AS warehouseName, i.purchasePrice, i.status, isd.name AS customStatusName,
     isr.location AS customStatusLocation, ast.stockStatus AS afterSaleStockStatus,
-    i.saleChannel, i.inboundDate,
-    MAX(0, CAST(julianday(date('now', 'localtime')) - julianday(date(i.inboundDate)) AS INTEGER)) AS inboundDays
+    isr.allowSales, isr.allowRentals, isr.allowTransfers, isr.allowSupplierReturns, isd.allowStockOperations,
+    i.saleChannel, ${inventoryDestinationSql()} AS destination, ${stockEligibleSql()} AS available, ${inventoryTimingSelect}
   FROM inventory i
   LEFT JOIN purchase_orders po ON po.id = i.purchaseOrderId
   LEFT JOIN warehouses w ON w.id = i.warehouseId
-  LEFT JOIN inventory_status_records isr ON isr.id = i.currentStatusRecordId AND isr.closedAt IS NULL
+  LEFT JOIN inventory_status_records isr ON isr.id = i.currentStatusRecordId AND isr.inventoryId = i.id AND isr.closedAt IS NULL
   LEFT JOIN inventory_status_definitions isd ON isd.id = isr.definitionId
   LEFT JOIN after_sale_records a ON a.id = (
     SELECT ar.id FROM after_sale_records ar WHERE ar.inventoryId = i.id AND ar.deleted = 0
@@ -57,7 +58,6 @@ function queryWhere(user: Awaited<ReturnType<typeof requireUser>>, params: URLSe
     };
   }
   const where = getInventoryWhere(params);
-  if (params.get('availableFor')) where.clause += ` AND ${stockEligibleSql('i')}`;
   return { clause: `${where.clause} AND ${scope.sql}`, values: [...where.params, ...scope.params] };
 }
 
@@ -104,9 +104,14 @@ export async function POST(request: NextRequest) {
       .get(...values) as { total: number };
     if (action === 'preview') return NextResponse.json(successResponse({ total: Number(count.total || 0) }));
 
-    const rows = db.prepare(`${inventoryExportSelect} ${clause} ORDER BY CASE i.status WHEN 'in_stock' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, i.createdAt DESC`)
-      .all(...values) as InventoryExportRow[];
-    const csv = inventoryRowsToCsv(rows, columns);
+    const rows = db.prepare(`${inventoryExportSelect} ${clause} ORDER BY CASE i.status WHEN 'in_stock' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END, i.createdAt DESC, i.id`)
+      .all(...values) as Array<Omit<InventoryExportRow, 'businessLabel'> & InventoryTiming & CapabilityFlags & { available: number }>;
+    const csv = inventoryRowsToCsv(rows.map(row => {
+      const businessLabel = inventoryBusinessCapabilityText({
+        status: row.status, statusRecord: row, ...effectiveCapabilities(row.status, Boolean(row.available), row),
+      });
+      return { ...inventoryTiming(row), businessLabel };
+    }), columns);
     const date = new Date().toISOString().slice(0, 10);
     const filename = `库存导出-${date}.csv`;
     return new NextResponse(csv, {

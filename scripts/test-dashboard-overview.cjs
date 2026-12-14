@@ -4,7 +4,7 @@ const path = require('node:path');
 const Module = require('node:module');
 const ts = require('typescript');
 const Database = require('better-sqlite3');
-const { createFixture } = require('./create-experience-qa.cjs');
+const { initDatabase } = require('./database.cjs');
 
 const root = path.resolve(__dirname, '..');
 
@@ -20,6 +20,55 @@ function load(relativePath, overrides = {}) {
     fileName: filename,
   }).outputText, filename);
   return target.exports;
+}
+
+function createFixture(db) {
+  db.pragma('foreign_keys = ON');
+  initDatabase(db);
+  db.exec(`
+    INSERT INTO users(id,username,password,realName,role,status,isSystemAccount) VALUES
+      ('qa-admin','experience-qa','test','管理员','admin','active',1),
+      ('qa-manager','qa-manager','test','仓库管理员','warehouse_manager','active',0);
+    INSERT INTO warehouses(id,code,name,warehouseName,status,isDefault,createdBy)
+      VALUES ('warehouse_east','EAST','东仓','东仓','active',0,'qa-admin');
+    INSERT INTO suppliers(id,supplierName,createdBy) VALUES ('qa-supplier','体验供应商','qa-admin');
+    INSERT INTO purchase_orders(id,purchaseNo,supplierOrderNo,supplierId,supplierName,purchaseDate,purchasedBy,createdBy,isInbounded)
+      VALUES ('qa-po','CG-QA','EXT-QA','qa-supplier','体验供应商','2026-10-01','qa-admin','qa-admin',1);
+    INSERT INTO return_orders(id,returnNo,items,purchaseOrderId,purchaseOrderNo,supplierId,supplierName,returnReason,refundAmount,createdBy)
+      VALUES ('qa-return','RT-QA','[{"inventoryId":"qa-returning"}]','qa-po','CG-QA','qa-supplier','体验供应商','测试退供',100,'qa-admin');
+    INSERT INTO inventory_status_definitions(id,name,color,allowStockOperations,isActive,createdBy,updatedBy,createdAt,updatedAt)
+      VALUES ('qa-custom','外修','#64748b',0,1,'qa-admin','qa-admin','2026-10-01','2026-10-01');
+  `);
+  const addItem = db.prepare(`INSERT INTO purchase_items(id,purchaseOrderId,productType,brand,model,cpu,ram,storage,screen,sn,purchasePrice)
+    VALUES (?, 'qa-po','笔记本电脑','ThinkPad','X390','i5','16GB','512GB','13.3',?,?)`);
+  const addStock = db.prepare(`INSERT INTO inventory(id,purchaseOrderId,purchaseItemId,warehouseId,sn,productType,brand,model,cpu,ram,storage,screen,purchasePrice,supplierId,supplierName,status,inboundDate)
+    SELECT ?,purchaseOrderId,id,?,sn,productType,brand,model,cpu,ram,storage,screen,purchasePrice,'qa-supplier','体验供应商',?,'2026-10-01' FROM purchase_items WHERE id=?`);
+  function machine(id, price, state, warehouse = 'warehouse_main') {
+    addItem.run(`item-${id}`, id, price);
+    addStock.run(id, warehouse, state, `item-${id}`);
+  }
+  machine('qa-stock', 750.01, 'in_stock');
+  machine('qa-east', 999.99, 'in_stock', 'warehouse_east');
+  machine('qa-returning', 100, 'returning');
+  for (const [id, place, snapshot] of [
+    ['qa-paused', 'warehouse', '{"locationConfirmed":true}'],
+    ['qa-unknown', 'warehouse', '{}'],
+    ['qa-external', 'external', '{"locationConfirmed":true}'],
+  ]) {
+    machine(id, 349.49, 'custom');
+    db.prepare(`INSERT INTO inventory_status_records(id,inventoryId,definitionId,definitionSnapshot,reason,location,responsiblePerson,warehouseId,createdBy,createdAt,locationType,allowSales,allowRentals,allowTransfers,allowSupplierReturns)
+      VALUES (?,?,'qa-custom',?,'维修','测试点','经手人','warehouse_main','qa-admin','2026-10-01',?,?,0,0,0)`)
+      .run(`status-${id}`, id, snapshot, place, Number(place === 'external'));
+    db.prepare('UPDATE inventory SET currentStatusRecordId=? WHERE id=?').run(`status-${id}`, id);
+  }
+  for (const date of ['2026-10-25', '2026-11-01']) {
+    const id = `sale-${date}`;
+    machine(id, 100, 'sold');
+    const lines = [{ inventoryId: id, sn: id, warehouseId: 'warehouse_main', sellingPrice: 200, purchasePrice: 100, profit: 100 }];
+    db.prepare(`INSERT INTO sales_records(id,recordNo,saleChannel,saleOrderNo,saleDate,items,totalQuantity,totalCost,totalAmount,totalProfit,createdBy)
+      VALUES (?,?,'测试渠道',?,?,?,1,100,200,100,'qa-admin')`).run(id, id, id, date, JSON.stringify(lines));
+  }
+  return { adminId: 'qa-admin' };
 }
 
 async function main() {
@@ -93,6 +142,20 @@ async function main() {
     });
     assert.equal(result.data.stats.pendingOrderCount, 1);
     assert.equal(result.data.stats.pendingReturnCount, 1);
+    assert.equal(result.data.stats.inStock, 3);
+    assert.equal(result.data.stats.inStockCost, 2099.49);
+    for (const [warehouse, count, cost] of [['warehouse_main', 2, 1099.50], ['warehouse_east', 1, 999.99]]) {
+      const scoped = await route.GET(new Request(`http://localhost/api/dashboard?warehouseId=${warehouse}`));
+      assert.equal(scoped.status, 200);
+      const { stats } = (await scoped.json()).data;
+      const direct = db.prepare(`SELECT COUNT(*) AS inStock, SUM(ROUND(i.purchasePrice*100))/100.0 AS inStockCost
+        FROM inventory i WHERE i.deleted=0 AND i.warehouseId=? AND ${inventoryStatus.warehouseStockSql('i')}`).get(warehouse);
+      assert.deepEqual(direct, { inStock: count, inStockCost: cost });
+      assert.equal(stats.inStock, direct.inStock);
+      assert.equal(stats.inStockCost, direct.inStockCost);
+    }
+    const missingWarehouse = await route.GET(new Request('http://localhost/api/dashboard?warehouseId=unknown'));
+    assert.equal(missingWarehouse.status, 403);
     assert.equal(result.data.pendingOrders.length, 1);
     assert.equal(result.data.pendingOrders[0].id, 'qa-pending-order');
     const emptySalesFilters = { search: '', channel: '', warehouseId: '', status: '' };
@@ -103,6 +166,7 @@ async function main() {
       ...emptySalesFilters, dateFrom: '', dateTo: '',
     }).summary;
     assert.equal(result.data.stats.salesQuantity, expectedSales.quantity, 'custom date range should filter sales');
+    assert.equal(result.data.stats.salesQuantity, 1);
     assert.ok(result.data.stats.salesQuantity < allSales.quantity, 'period summary should not return all-time sales');
     assert.ok(result.data.updatedAt);
     assert.equal(Object.hasOwn(result.data, 'messages'), false);
@@ -126,7 +190,8 @@ async function main() {
     assert.equal(restricted.data.stats.inStockCost, 0);
     assert.equal(restricted.data.stats.pendingReturnCount, 0);
 
-    console.log('PASS dashboard overview: Beijing date ranges, actionable pending records, period sales, input validation and role visibility');
+    assert.deepEqual(db.pragma('foreign_key_check'), []);
+    console.log('PASS dashboard overview: warehouse scope, physical stock and cost, Beijing date ranges, pending records, period sales, validation and role visibility');
   } finally {
     db.close();
   }

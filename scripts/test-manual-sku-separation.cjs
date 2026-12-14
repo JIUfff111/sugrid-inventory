@@ -97,13 +97,8 @@ Module._load = function(request, parent, isMain) {
     formatScreenDisplay: value => skuDisplay.formatScreenDisplay(value),
   };
   if (request === '@/lib/manual-sku-options') return manualSKUOptions;
-  if (request === '@/lib/inventory-status') return {
-    listInventoryStatusDefinitions: () => [],
-    serializeInventoryStatus: row => row,
-    stockEligibleSql: () => '1 = 1',
-    assertStockEligible: () => ({}),
-    endCustomStatus: () => {},
-  };
+  if (request === '@/lib/inventory-status') return loadRoute('../src/lib/inventory-status.ts');
+  if (request === '@/lib/inventory-status-actions') return loadRoute('../src/lib/inventory-status-actions.ts');
   if (request === '@/lib/inventory-purge') return { createPurgeBackup: () => '', getPurgeCandidate: () => null };
   if (request === '@/lib/machine-scan') return loadRoute('../src/lib/machine-scan.ts');
   if (request === '@/lib/inventory-query') return loadRoute('../src/lib/inventory-query.ts');

@@ -222,7 +222,11 @@ export async function POST(request: NextRequest) {
       const totalCost = saleItems.reduce((sum, item) => sum + item.purchasePrice, 0); const totalAmount = saleItems.reduce((sum, item) => sum + item.sellingPrice, 0); const totalProfit = saleItems.reduce((sum, item) => sum + item.profit, 0); const recordNo = nextRecordNo(saleDate);
       insertDynamic('sales_records', { id: recordId, recordNo, saleChannel: channel.channelName, saleOrderNo, saleDate, trackingNo, items: JSON.stringify(saleItems), totalQuantity: saleItems.length, totalCost, totalAmount, totalProfit, status: 'completed', remark, deleted: 0, createdBy: userId, createdAt: now });
       if (tableExists('sales_record_items')) for (const item of saleItems) insertDynamic('sales_record_items', { id: generateId('sale_item'), salesRecordId: recordId, saleRecordId: recordId, inventoryId: item.inventoryId, sn: item.sn, warehouseId: item.warehouseId, snapshot: JSON.stringify(item), purchasePrice: item.purchasePrice, sellingPrice: item.sellingPrice, profit: item.profit, remark: item.remark, createdAt: now });
-      for (const inventory of inventoryRows) insertInventoryMovement({ inventoryId: inventory.id, warehouseId: inventory.warehouseId || 'warehouse_main', fromWarehouseId: inventory.warehouseId || 'warehouse_main', movementType: 'sale', referenceType: 'sales_record', referenceId: recordId, actorId: userId, note: saleOrderNo, createdAt: now });
+      for (const inventory of inventoryRows) insertInventoryMovement({
+        inventoryId: inventory.id, warehouseId: inventory.warehouseId || 'warehouse_main', fromWarehouseId: inventory.warehouseId || 'warehouse_main',
+        movementType: 'sale', referenceType: 'sales_record', referenceId: recordId, actorId: userId, note: saleOrderNo,
+        statusFrom: inventory.status, statusTo: 'sold', createdAt: now,
+      });
       db.prepare('UPDATE sales_channels SET usageCount = usageCount + ?, updatedAt = ? WHERE id = ?').run(saleItems.length, now, channel.id);
       return { id: recordId, recordNo, saleChannel: channel.channelName, saleOrderNo, saleDate, trackingNo, status: 'completed', items: saleItems, totalQuantity: saleItems.length, totalCost, totalAmount, totalProfit, remark };
     })();
@@ -237,8 +241,8 @@ function snapshotItemsForRecord(recordId: string, snapshot: string): SaleItemSna
 function resolveRecord(body: SaleRequestBody) { const value = [body.id, body.recordId, body.recordNo].find((item) => typeof item === 'string' && item.trim()) as string | undefined; if (!value) throw new Error('销售记录 ID 不能为空'); return db.prepare(`${saleRecordSelect(true)} AND (sr.id = ? OR sr.recordNo = ?)`).get(value.trim(), value.trim()) as Record<string, any> | undefined; }
 
 function assertCancellationAllowed(recordId: string, inventoryId: string) {
-  const lastMovement = db.prepare(`SELECT movementType, referenceId FROM inventory_movements
-    WHERE inventoryId = ? ORDER BY rowid DESC LIMIT 1`).get(inventoryId) as { movementType: string; referenceId: string } | undefined;
+  const lastMovement = db.prepare(`SELECT movementType, referenceId, statusFrom FROM inventory_movements
+    WHERE inventoryId = ? ORDER BY rowid DESC LIMIT 1`).get(inventoryId) as { movementType: string; referenceId: string; statusFrom: string | null } | undefined;
   if (lastMovement && (lastMovement.movementType !== 'sale' || lastMovement.referenceId !== recordId)) {
     throw new Error('机器已有后续业务，无法撤销原销售');
   }
@@ -247,6 +251,37 @@ function assertCancellationAllowed(recordId: string, inventoryId: string) {
       throw new Error('销售存在售后或租赁记录，无法撤销');
     }
   }
+  return lastMovement?.statusFrom;
+}
+
+// Older sales omitted statusFrom. The closed registration and its ledger snapshot must agree.
+function reopenSaleStatus(recordId: string, inventoryId: string, warehouseId: string, statusFrom: string | null | undefined) {
+  const records = db.prepare(`SELECT * FROM inventory_status_records WHERE inventoryId=?
+    AND (closedAt IS NULL OR (closingReferenceType='sales_record' AND closingReferenceId=?))`).all(inventoryId, recordId) as Array<Record<string, unknown>>;
+  const closures = db.prepare(`SELECT warehouseId, actorId, createdAt, snapshot FROM inventory_movements
+    WHERE inventoryId=? AND referenceType='sales_record' AND referenceId=? AND movementType='custom_status_end'`).all(inventoryId, recordId) as
+    Array<{ warehouseId: string; actorId: string; createdAt: string; snapshot: string }>;
+  if (!records.length && !closures.length && statusFrom !== 'custom') return null;
+
+  const conflict = new Error('原自定义状态记录与销售流水不符，无法撤销，请核对机器历史');
+  if (records.length !== 1 || closures.length !== 1 || (statusFrom && statusFrom !== 'custom')) throw conflict;
+  const [record] = records;
+  const [closure] = closures;
+  if (!record.closedAt || record.closedAt !== closure.createdAt || record.closedBy !== closure.actorId ||
+      record.warehouseId !== warehouseId || closure.warehouseId !== warehouseId) throw conflict;
+  let original: Record<string, unknown>;
+  try { original = JSON.parse(closure.snapshot).statusRecord; }
+  catch { throw conflict; }
+  if (!original || original.id !== record.id || original.inventoryId !== inventoryId || original.warehouseId !== warehouseId ||
+      original.definitionId !== record.definitionId || original.locationType !== record.locationType ||
+      ['location', 'responsiblePerson', 'definitionSnapshot', 'allowSales', 'allowRentals', 'allowTransfers', 'allowSupplierReturns']
+        .some(key => original[key] !== record[key])) throw conflict;
+
+  const reopened = db.prepare(`UPDATE inventory_status_records SET closedAt=NULL,closedBy=NULL,resultNote=NULL,
+    closingReferenceType=NULL,closingReferenceId=NULL WHERE id=? AND inventoryId=? AND closedAt IS NOT NULL
+    AND closingReferenceType='sales_record' AND closingReferenceId=?`).run(record.id, inventoryId, recordId);
+  if (reopened.changes !== 1) throw conflict;
+  return record;
 }
 
 export async function PATCH(request: NextRequest) {
@@ -256,9 +291,28 @@ export async function PATCH(request: NextRequest) {
     if (record.transactionType === 'rental_buyout') throw new Error('租赁买断记录请从租赁详情执行专用撤销，不能按普通销售撤销');
     const result = db.transaction(() => {
       const now = formatDateTime(); const items = snapshotItemsForRecord(record.id, record.items); if (!items.length) throw new Error('销售记录没有机器明细');
-      for (const item of items) assertCancellationAllowed(record.id, item.inventoryId);
       const cancellationWarehouseField = tableColumns('inventory').has('warehouseId') ? ', warehouseId' : '';
-      for (const item of items) { const inventory = db.prepare(`SELECT id, sn, status${cancellationWarehouseField} FROM inventory WHERE id = ? AND deleted = 0`).get(item.inventoryId) as { id: string; sn: string; status: string; warehouseId?: string | null } | undefined; if (!inventory) throw new Error(`机器 ${item.sn || item.inventoryId} 不存在，无法撤销销售`); if (inventory.status !== 'sold') throw new Error(`SN [${inventory.sn}] 当前状态不是已售，无法撤销`); if (db.prepare("UPDATE inventory SET status = 'in_stock', soldDate = NULL, sellingPrice = NULL, saleChannel = NULL, saleOrderNo = NULL, profit = NULL, updatedAt = ? WHERE id = ? AND status = 'sold' AND deleted = 0").run(now, inventory.id).changes !== 1) throw new Error(`SN [${inventory.sn}] 状态已变化，请刷新后重试`); insertInventoryMovement({ inventoryId: inventory.id, warehouseId: inventory.warehouseId || 'warehouse_main', toWarehouseId: inventory.warehouseId || 'warehouse_main', movementType: 'sale_cancel', referenceType: 'sales_record', referenceId: record.id, actorId: userId, note: reason, createdAt: now }); }
+      const findMachine = db.prepare(`SELECT id, sn, status${cancellationWarehouseField} FROM inventory WHERE id=? AND deleted=0`);
+      const restoreMachine = db.prepare(`UPDATE inventory SET status=?, currentStatusRecordId=?, soldDate=NULL, sellingPrice=NULL,
+        saleChannel=NULL, saleOrderNo=NULL, profit=NULL, updatedAt=? WHERE id=? AND status='sold' AND currentStatusRecordId IS NULL AND deleted=0`);
+      for (const item of items) {
+        const statusFrom = assertCancellationAllowed(record.id, item.inventoryId);
+        const inventory = findMachine.get(item.inventoryId) as Pick<InventoryForSale, 'id' | 'sn' | 'status' | 'warehouseId'> | undefined;
+        if (!inventory) throw new Error(`机器 ${item.sn || item.inventoryId} 不存在，无法撤销销售`);
+        if (inventory.status !== 'sold') throw new Error(`SN [${inventory.sn}] 当前状态不是已售，无法撤销`);
+        const warehouseId = inventory.warehouseId || 'warehouse_main';
+        const restored = reopenSaleStatus(record.id, inventory.id, warehouseId, statusFrom);
+        const statusTo = restored ? 'custom' : 'in_stock';
+        if (restoreMachine.run(statusTo, restored?.id ?? null, now, inventory.id).changes !== 1) {
+          throw new Error(`SN [${inventory.sn}] 状态已变化，请刷新后重试`);
+        }
+        insertInventoryMovement({
+          inventoryId: inventory.id, warehouseId, toWarehouseId: restored?.locationType === 'external' ? null : warehouseId,
+          movementType: 'sale_cancel', referenceType: 'sales_record', referenceId: record.id, actorId: userId,
+          statusFrom: 'sold', statusTo, note: reason, createdAt: now,
+          ...(restored ? { snapshot: JSON.stringify({ sn: inventory.sn, restoredRecord: restored }) } : {}),
+        });
+      }
       const columns = tableColumns('sales_records'); const updates: string[] = []; const values: unknown[] = []; if (columns.has('status')) { updates.push('status = ?'); values.push('cancelled'); } if (columns.has('cancelledAt')) { updates.push('cancelledAt = ?'); values.push(now); } if (columns.has('cancelledBy')) { updates.push('cancelledBy = ?'); values.push(userId); } if (columns.has('cancelReason')) { updates.push('cancelReason = ?'); values.push(reason); } if (updates.length) { values.push(record.id); db.prepare(`UPDATE sales_records SET ${updates.join(', ')} WHERE id = ?`).run(...values); } db.prepare('UPDATE sales_channels SET usageCount = MAX(0, usageCount - ?), updatedAt = ? WHERE channelName = ?').run(items.length, now, record.saleChannel); return serializeRecord(db.prepare(`${saleRecordSelect(true)} AND sr.id = ?`).get(record.id) as Record<string, any>);
     })();
     return NextResponse.json(successResponse(result));

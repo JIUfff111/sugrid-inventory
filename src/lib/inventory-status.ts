@@ -1,5 +1,6 @@
 import db from '@/lib/db';
 import { formatDateTime, generateId } from '@/lib/api-helpers';
+import type { CapabilityFlags } from '@/lib/inventory-destinations';
 
 export type InventoryBusinessOperation = 'sales' | 'rentals' | 'transfers' | 'supplierReturns';
 
@@ -10,8 +11,56 @@ const operationColumns: Record<InventoryBusinessOperation, string> = {
   supplierReturns: 'allowSupplierReturns',
 };
 
+// The warehouse default added by migration 32 was not a physical location confirmation.
+export function confirmedLocation(record: string) {
+  return `(${record}.locationType = 'external' OR (${record}.locationType = 'warehouse' AND (
+    CASE WHEN json_valid(${record}.definitionSnapshot) THEN json_extract(${record}.definitionSnapshot,'$.locationConfirmed') END = 1
+    OR EXISTS (SELECT 1 FROM inventory_movements proof WHERE proof.inventoryId=${record}.inventoryId
+      AND proof.movementType='custom_status_transition' AND proof.referenceId=${record}.id
+      AND CASE WHEN json_valid(proof.snapshot) THEN json_extract(proof.snapshot,'$.nextStatus.id')=${record}.id
+        AND json_extract(proof.snapshot,'$.nextStatus.locationType')='warehouse' END)
+  )))`;
+}
+
+function openTransfers(alias: string, excludeTransferId?: string) {
+  const exclusion = excludeTransferId ? ` AND t.id <> '${excludeTransferId.replaceAll("'", "''")}'` : '';
+  return `FROM transfer_items ti JOIN transfers t ON t.id=ti.transferId WHERE ti.inventoryId=${alias}.id
+    AND t.status IN ('pending','approved','in_transit')${exclusion}`;
+}
+
+function activeRentals(alias: string) {
+  return `FROM rental_records rr WHERE rr.inventoryId=${alias}.id AND rr.deleted=0 AND rr.status='renting'`;
+}
+
+function storedAfterSale(alias: string) {
+  return `FROM after_sale_stock astock JOIN after_sale_records ar ON ar.id=astock.afterSaleId
+    WHERE astock.inventoryId=${alias}.id AND ar.inventoryId=${alias}.id AND ar.deleted=0 AND astock.stockStatus='stored'`;
+}
+
+/** The lifecycle status is preserved for legacy callers. Each machine has exactly one physical destination. */
+export function inventoryDestinationSql(alias = 'i') {
+  const transfers = openTransfers(alias);
+  const rentals = activeRentals(alias);
+  const stored = storedAfterSale(alias);
+  return `(CASE
+    WHEN EXISTS (SELECT 1 ${rentals} AND (${alias}.status<>'renting' OR rr.id IS NOT ${alias}.rentalRecordId))
+      OR (${alias}.status<>'after_sale' AND EXISTS (SELECT 1 ${stored}))
+      OR EXISTS (SELECT 1 ${transfers} AND (${alias}.status NOT IN ('in_stock','custom') OR t.sourceWarehouseId IS NOT ${alias}.warehouseId))
+      OR (SELECT COUNT(*) ${transfers})>1 THEN 'unverified'
+    WHEN EXISTS (SELECT 1 ${transfers} AND t.status='in_transit') THEN 'in_transit'
+    WHEN ${alias}.status='in_stock' AND ${alias}.currentStatusRecordId IS NULL AND ${alias}.warehouseId IS NOT NULL THEN 'current_stock'
+    WHEN ${alias}.status='custom' THEN COALESCE((SELECT CASE WHEN loc.locationType='external' THEN 'external' ELSE 'current_stock' END
+      FROM inventory_status_records loc WHERE loc.id=${alias}.currentStatusRecordId AND loc.inventoryId=${alias}.id
+      AND loc.warehouseId=${alias}.warehouseId AND loc.closedAt IS NULL AND ${confirmedLocation('loc')}),'unverified')
+    WHEN ${alias}.status='renting' AND EXISTS (SELECT 1 ${rentals} AND rr.id=${alias}.rentalRecordId) THEN 'renting'
+    WHEN ${alias}.status='after_sale' AND (EXISTS (SELECT 1 ${stored} AND (ar.status IN ('received','processing') OR (ar.status='resolved' AND ar.resolutionType='exchange')))
+      OR EXISTS (SELECT 1 FROM after_sale_records pending WHERE pending.inventoryId=${alias}.id AND pending.deleted=0 AND pending.status='created')) THEN 'after_sale'
+    WHEN ${alias}.status IN ('sold','returning','returned') THEN ${alias}.status
+    ELSE 'unverified' END)`;
+}
+
 export function warehouseStockSql(alias = 'i') {
-  return `(${alias}.status = 'in_stock' OR (${alias}.status = 'custom' AND COALESCE((SELECT location_record.locationType FROM inventory_status_records location_record WHERE location_record.id = ${alias}.currentStatusRecordId AND location_record.closedAt IS NULL), 'warehouse') <> 'external'))`;
+  return `(${inventoryDestinationSql(alias)}='current_stock')`;
 }
 
 export function listInventoryStatusDefinitions(
@@ -32,12 +81,16 @@ export function listInventoryStatusDefinitions(
 
 /** SQL fragments only accept application-owned aliases and operation names. */
 function stockEligibilitySql(alias: string, eligibleCustomStatusSql: string, excludeTransferId?: string) {
-  const transferExclusion = excludeTransferId ? ` AND t.id <> '${excludeTransferId.replaceAll("'", "''")}'` : '';
-  return `(${alias}.deleted = 0 AND EXISTS (SELECT 1 FROM warehouses eligible_warehouse WHERE eligible_warehouse.id=${alias}.warehouseId AND eligible_warehouse.status='active') AND (${alias}.status = 'in_stock' OR (${alias}.status = 'custom' AND EXISTS (
+  // A shipment already on the road supplies location evidence for its own receipt only.
+  const receipt = excludeTransferId ? ` OR EXISTS (SELECT 1 ${openTransfers(alias)}
+    AND t.id='${excludeTransferId.replaceAll("'", "''")}' AND t.status='in_transit' AND t.sourceWarehouseId=${alias}.warehouseId)` : '';
+  return `(${alias}.deleted = 0 AND EXISTS (SELECT 1 FROM warehouses eligible_warehouse WHERE eligible_warehouse.id=${alias}.warehouseId AND eligible_warehouse.status='active')
+  AND ((${alias}.status = 'in_stock' AND ${alias}.currentStatusRecordId IS NULL) OR (${alias}.status = 'custom' AND EXISTS (
     SELECT 1 FROM inventory_status_records csr JOIN inventory_status_definitions csd ON csd.id = csr.definitionId
-    WHERE csr.id = ${alias}.currentStatusRecordId AND csr.inventoryId = ${alias}.id AND csr.closedAt IS NULL AND (${eligibleCustomStatusSql})
-  ))) AND NOT EXISTS (SELECT 1 FROM transfer_items ti JOIN transfers t ON t.id = ti.transferId
-    WHERE ti.inventoryId = ${alias}.id AND t.status IN ('pending','approved','in_transit')${transferExclusion})
+    WHERE csr.id = ${alias}.currentStatusRecordId AND csr.inventoryId = ${alias}.id AND csr.closedAt IS NULL
+      AND csr.warehouseId=${alias}.warehouseId AND (${confirmedLocation('csr')}${receipt}) AND (${eligibleCustomStatusSql})
+  ))) AND NOT EXISTS (SELECT 1 ${openTransfers(alias, excludeTransferId)})
+    AND NOT EXISTS (SELECT 1 ${activeRentals(alias)}) AND NOT EXISTS (SELECT 1 ${storedAfterSale(alias)})
     AND NOT EXISTS (SELECT 1 FROM after_sale_records exchange_lock
       WHERE exchange_lock.reservedReplacementId = ${alias}.id AND exchange_lock.deleted = 0))`;
 }
@@ -68,7 +121,7 @@ export function assertStockEligible(inventoryId: string, excludeTransferId?: str
 export function statusDetails(inventoryId: string) {
   return db.prepare(`SELECT r.*, d.name, d.color, d.allowStockOperations, d.isActive FROM inventory_status_records r
     JOIN inventory_status_definitions d ON d.id = r.definitionId JOIN inventory i ON i.currentStatusRecordId = r.id
-    WHERE i.id = ? AND r.closedAt IS NULL`).get(inventoryId) || null;
+    WHERE i.id = ? AND r.inventoryId=i.id AND r.closedAt IS NULL`).get(inventoryId) || null;
 }
 
 /** Caller owns the transaction. Ends metadata without changing the lifecycle status itself. */
@@ -86,17 +139,36 @@ export function endCustomStatus(inventoryId: string, actorId: string, resultNote
     VALUES (?,?,?,'custom_status_end',?,?,?,?,?,?,?,?)`).run(generateId('movement'), inventoryId, current.warehouseId, referenceType, referenceId, actorId, resultNote, current.status, statusTo, JSON.stringify({ sn: current.sn, statusRecord: record, status: statusTo, warehouseId: current.warehouseId }), now);
 }
 
+export function effectiveCapabilities(status: string, available: boolean, record: CapabilityFlags | null) {
+  const enabled = (field: keyof CapabilityFlags) => record?.[field] == null
+    ? Boolean(record?.allowStockOperations)
+    : Boolean(record[field]);
+  const inStock = status === 'in_stock';
+  return {
+    allowSales: available && (inStock || enabled('allowSales')), allowRentals: available && (inStock || enabled('allowRentals')),
+    allowTransfers: available && (inStock || enabled('allowTransfers')), allowSupplierReturns: available && (inStock || enabled('allowSupplierReturns')),
+    allowStockOperations: available,
+  };
+}
+
 export function serializeInventoryStatus<T extends { id: string }>(row: T) {
   const record = statusDetails(row.id) as Record<string, unknown> | null;
   const exchangeReservation = db.prepare('SELECT id, afterSaleNo FROM after_sale_records WHERE reservedReplacementId = ? AND deleted = 0').get(row.id) as { id: string; afterSaleNo: string } | undefined;
-  const enabled = (field: string) => record?.[field] == null
-    ? Boolean(record?.allowStockOperations)
-    : Boolean(record[field]);
-  const inStock = (row as T & { status?: string }).status === 'in_stock';
+  const state = 'destination' in row && typeof row.destination === 'string' && 'available' in row && 'status' in row
+    ? row
+    : db.prepare(`SELECT i.status, ${inventoryDestinationSql()} AS destination, ${stockEligibleSql()} AS available
+    FROM inventory i WHERE i.id=?`).get(row.id) as { status: string; destination: string; available: number };
   return { ...row, customStatusId: record?.definitionId || null, customStatusName: record?.name || null,
-    customStatusColor: record?.color || null, locationType: record?.locationType || 'warehouse',
+    customStatusColor: record?.color || null, destination: state.destination,
+    locationType: state.destination === 'current_stock' ? 'warehouse' : state.destination,
     exchangeReservationId: exchangeReservation?.id || null, exchangeReservationNo: exchangeReservation?.afterSaleNo || null,
-    allowSales: !exchangeReservation && (inStock || enabled('allowSales')), allowRentals: !exchangeReservation && (inStock || enabled('allowRentals')),
-    allowTransfers: !exchangeReservation && (inStock || enabled('allowTransfers')), allowSupplierReturns: !exchangeReservation && (inStock || enabled('allowSupplierReturns')),
-    allowStockOperations: !exchangeReservation && (inStock || Object.values(operationColumns).some(column => enabled(column))), statusRecord: record };
+    ...effectiveCapabilities(String(state.status), Boolean(state.available), record), statusRecord: record };
+}
+
+export function inventoryForRole<T extends { id: string }>(row: T, role: string) {
+  const item: Record<string, unknown> = serializeInventoryStatus(row);
+  if (role === 'viewer') {
+    for (const key of ['purchasePrice', 'sellingPrice', 'profit', 'originalSellingPrice', 'originalPurchasePrice', 'originalProfit']) delete item[key];
+  }
+  return item;
 }

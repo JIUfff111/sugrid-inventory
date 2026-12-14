@@ -1,6 +1,8 @@
 const movementLabels: Record<string, string> = {
   asset_change: '资产配置变更',
   custom_status_start: '登记库存状态',
+  custom_status_transition: '转库存状态',
+  custom_status_undo: '撤销库存状态',
   custom_status_end: '结束库存状态',
   opening_balance: '历史库存初始化',
   purchase_in: '采购入库',

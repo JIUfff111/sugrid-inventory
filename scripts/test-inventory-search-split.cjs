@@ -66,6 +66,7 @@ function run() {
 
     const { getInventoryWhere } = load('src/lib/inventory-query.ts', {
       '@/lib/machine-scan': load('src/lib/machine-scan.ts'),
+      '@/lib/inventory-status': { inventoryDestinationSql: () => 'i.status', confirmedLocation: () => '1' },
     });
     const find = (query) => {
       const { clause, params } = getInventoryWhere(new URLSearchParams(query));

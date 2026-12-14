@@ -24,10 +24,12 @@ const DENSITIES: Array<{ value: InventoryTableDensity; label: string }> = [
 
 export default function InventoryColumnSettingsDialog({
   initialValue,
+  canViewAmount,
   onClose,
   onSave,
 }: {
   initialValue: InventoryTablePreferences;
+  canViewAmount: boolean;
   onClose: () => void;
   onSave: (preferences: InventoryTablePreferences) => boolean;
 }) {
@@ -36,8 +38,9 @@ export default function InventoryColumnSettingsDialog({
   const [draggedKey, setDraggedKey] = useState<InventoryTableColumnKey | null>(null);
   const [message, setMessage] = useState('');
   const selectAllRef = useRef<HTMLInputElement>(null);
-  const visibleCount = draft.columns.filter((column) => column.visible).length;
-  const frozenCount = draft.columns.filter((column) => column.visible && column.freeze !== 'none').length;
+  const columns = draft.columns.filter(column => canViewAmount || column.key !== 'purchasePrice');
+  const visibleCount = columns.filter((column) => column.visible).length;
+  const frozenCount = columns.filter((column) => column.visible && column.freeze !== 'none').length;
 
   useEffect(() => {
     setDraft(normalizeInventoryTablePreferences(initialValue));
@@ -45,8 +48,8 @@ export default function InventoryColumnSettingsDialog({
   }, [initialValue]);
 
   useEffect(() => {
-    if (selectAllRef.current) selectAllRef.current.indeterminate = visibleCount > 0 && visibleCount < draft.columns.length;
-  }, [visibleCount, draft.columns.length]);
+    if (selectAllRef.current) selectAllRef.current.indeterminate = visibleCount > 0 && visibleCount < columns.length;
+  }, [visibleCount, columns.length]);
 
   const updateColumn = (key: InventoryTableColumnKey, update: Partial<InventoryTableColumnPreference>) => {
     setDraft((current) => normalizeInventoryTablePreferences({
@@ -89,9 +92,9 @@ export default function InventoryColumnSettingsDialog({
   const moveWithKeyboard = (event: KeyboardEvent<HTMLButtonElement>, key: InventoryTableColumnKey) => {
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
     event.preventDefault();
-    const index = draft.columns.findIndex((column) => column.key === key);
+    const index = columns.findIndex((column) => column.key === key);
     const target = event.key === 'ArrowUp' ? index - 1 : index + 1;
-    const neighbor = draft.columns[target];
+    const neighbor = columns[target];
     if (neighbor) reorder(key, neighbor.key);
   };
 
@@ -139,7 +142,15 @@ export default function InventoryColumnSettingsDialog({
           <thead className="bg-white/75 text-ink-soft">
             <tr>
               <th className="w-14 border-b border-line/70 px-3 py-3 text-center">
-                <input ref={selectAllRef} type="checkbox" checked={visibleCount === draft.columns.length} onChange={(event) => { setDraft((current) => normalizeInventoryTablePreferences({ ...current, columns: current.columns.map((column, index) => ({ ...column, visible: event.target.checked || index === 0 })) })); setMessage(event.target.checked ? '' : '至少保留一列可见'); }} aria-label="显示全部列" title="显示全部列" />
+                <input ref={selectAllRef} type="checkbox" checked={visibleCount === columns.length} onChange={(event) => {
+                  const checked = event.target.checked;
+                  setDraft(current => normalizeInventoryTablePreferences({
+                    ...current,
+                    columns: current.columns.map(column => !canViewAmount && column.key === 'purchasePrice'
+                      ? column : { ...column, visible: checked || column.key === columns[0].key }),
+                  }));
+                  setMessage(checked ? '' : '至少保留一列可见');
+                }} aria-label="显示全部列" title="显示全部列" />
               </th>
               <th className="border-b border-line/70 px-3 py-3 font-medium">列标题</th>
               <th className="w-40 border-b border-line/70 px-3 py-3 font-medium">列宽（像素）</th>
@@ -147,7 +158,7 @@ export default function InventoryColumnSettingsDialog({
             </tr>
           </thead>
           <tbody>
-            {draft.columns.map((column) => {
+            {columns.map((column) => {
               const definition = INVENTORY_TABLE_COLUMN_DEFINITIONS.find((entry) => entry.key === column.key)!;
               const freezeOptions: Array<{ value: InventoryTableColumnPreference['freeze']; label: string }> = [
                 { value: 'left', label: '左侧' },
@@ -170,7 +181,7 @@ export default function InventoryColumnSettingsDialog({
         </table>
       </div>
       <div className="mt-3 flex min-h-5 items-center justify-between gap-3 text-[11px] text-ink-soft">
-        <span>{visibleCount} / {draft.columns.length} 列显示 · 已冻结 {frozenCount} 列</span>
+        <span>{visibleCount} / {columns.length} 列显示 · 已冻结 {frozenCount} 列</span>
         {message && <span role="status" className="text-warning">{message}</span>}
       </div>
     </BusinessDialog>

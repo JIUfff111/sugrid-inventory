@@ -47,7 +47,7 @@ const TopNav = load('src/components/TopNav.tsx', {
 }).default;
 const user = role => ({ id: role, username: role, realName: null, role, canViewInventory: true, canEditInventory: false, warehouses: [] });
 const viewer = renderToStaticMarkup(React.createElement(TopNav, { user: user('viewer') }));
-assert.match(viewer, /在库清单/);
+assert.match(viewer, /库存清单/);
 assert.match(viewer, /普通用户/);
 assert.match(viewer, /个人账号/);
 for (const unavailable of ['采购订单', '库存分析', '租赁管理', '销售出库', '账号与权限', '仓库管理', '库存调拨']) {
@@ -76,6 +76,6 @@ assert.equal(access.canVisit('viewer', '/data', true, workbookAccess.canAccessWo
 const workbookOnlyUser = { ...user('warehouse_manager'), canViewInventory: false, workbookPermissions: workbookUser.workbookPermissions };
 const workbookOnlyNav = renderToStaticMarkup(React.createElement(TopNav, { user: workbookOnlyUser }));
 assert.match(workbookOnlyNav, /href="\/data"/, 'workbook access does not require inventory access');
-assert.doesNotMatch(workbookOnlyNav, /在库清单/);
+assert.doesNotMatch(workbookOnlyNav, /库存清单/);
 assert.equal(access.canVisit('warehouse_manager', '/data', false, workbookAccess.canAccessWorkbooks(workbookOnlyUser)), true);
 console.log('Viewer navigation, Data link grants and route visibility checks passed');

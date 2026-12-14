@@ -29,6 +29,7 @@ function load(relativePath, overrides = {}) {
 
 const CopyButton = ({ value, label }) => React.createElement('button', { 'data-copy': value, 'aria-label': label });
 const fields = load('src/app/inventory/InventoryFields.tsx', {
+  '@/lib/inventory-destinations': load('src/lib/inventory-destinations.ts'),
   '@/components/CopyTextButton': { __esModule: true, default: CopyButton },
   '@/lib/sku-display': {
     formatCPUDisplay: value => value || '', formatGPUDisplay: value => value || '', formatScreenDisplay: value => value || '',
@@ -48,24 +49,75 @@ test('similar SNs, leading-zero IMEI and long asset numbers keep a visible suffi
   }
 });
 
-test('fitting pins keeps personal order, preserves disabled statuses with stock and restores pins when resized', () => {
+test('the searchable menu preserves personal pin order, stocked inactive statuses and selections across warehouses', () => {
   const definitions = ['寄卖', '返修', '样机', '借用', '待检', '保留', '已停用', '已清空'].map((name, i) => ({
     id: String(i), name, isActive: i < 6, machineCount: i === 6 ? 2 : 0,
   }));
   const pins = Object.freeze(['3', '2', '1', '0']);
-  const ids = statuses => statuses.map(item => item.id);
-  const narrow = fields.groupInventoryStatuses(definitions, pins, 100);
-  assert.deepEqual(ids(narrow.visible), []);
-  assert.deepEqual(ids(narrow.other), ['3', '2', '1', '0', '4', '5', '6']);
-  const middle = fields.groupInventoryStatuses(definitions, pins, 245);
-  assert.deepEqual(ids(middle.visible), ['3', '2']);
-  assert.deepEqual(ids(middle.other), ['1', '0', '4', '5', '6']);
-  const wide = fields.groupInventoryStatuses(definitions, pins, 600);
-  assert.deepEqual(ids(wide.visible), pins);
-  assert.deepEqual(ids(wide.other), ['4', '5', '6']);
-  const noOverflow = fields.groupInventoryStatuses(definitions.slice(0, 4), pins, 220);
-  assert.deepEqual(ids(noOverflow.visible), pins);
-  assert.deepEqual(noOverflow.other, []);
+  const menu = selected => fields.groupInventoryStatuses(definitions, pins, selected).map(item => item.id);
+  assert.deepEqual(menu([]), ['3', '2', '1', '0', '4', '5', '6']);
+  assert.deepEqual(menu(['7', '3']), ['3', '2', '1', '0', '4', '5', '6', '7']);
+});
+
+const query = load('src/app/inventory/inventoryListQuery.ts');
+test('list, analysis and export share all conditions including repeated status and SN fields', () => {
+  const raw = new URLSearchParams('status=external&business=sales&customStatusId=1&customStatusId=2&sn=012&sn=ABC&configSearch=E490&page=3&pageSize=50&scrollTop=245');
+  for (const key of Object.keys(query.EMPTY_FILTERS)) raw.set(key, `筛选 ${key}`);
+  const state = query.readInventoryListQuery(raw);
+  assert.equal(state.status, 'external');
+  assert.equal(state.business, 'sales');
+  assert.equal(state.filters.color, '筛选 color');
+  assert.deepEqual(state.customStatusIds, ['1', '2']);
+  assert.deepEqual(state.serials, ['012', 'ABC']);
+  assert.equal(state.page, 3);
+  assert.equal(state.pageSize, 50);
+  const listParams = query.buildInventoryQueryParams(state);
+  assert.deepEqual(query.readInventoryListQuery(listParams), state);
+  const exportParams = query.buildInventoryQueryParams(state, false);
+  raw.delete('scrollTop');
+  raw.delete('page');
+  raw.delete('pageSize');
+  exportParams.sort();
+  raw.sort();
+  assert.equal(exportParams.toString(), raw.toString());
+});
+
+test('the list defaults to current stock while legacy links can still open sold or rented machines', () => {
+  const read = search => query.readInventoryListQuery(new URLSearchParams(search));
+  assert.equal(read('').status, 'current_stock');
+  assert.equal(read('sn=ABC').status, 'all');
+  assert.equal(read('inventoryId=legacy').status, 'all');
+  assert.equal(read('status=custom&customStatusId=1').status, 'all');
+  assert.equal(read('status=renting&sn=A').status, 'renting');
+  assert.equal(read('business=paused').business, 'paused');
+  assert.equal(read('page=0&pageSize=-1').pageSize, 20);
+  const search = query.buildInventoryQueryParams(read('search=ABC&configSearch=E490&status=all'));
+  assert.equal(search.get('status'), 'all');
+  assert.equal(search.get('searchMode'), 'machine');
+  assert.equal(search.get('configSearch'), 'E490');
+});
+
+test('amount restrictions preserve saved column preferences even when only purchase price was visible', () => {
+  const prefs = { columns: ['purchasePrice', 'machine', 'serial'].map(key => ({ key, visible: key === 'purchasePrice' })) };
+  assert.deepEqual(fields.inventoryVisiblePreferences(prefs, false).columns, [
+    { key: 'purchasePrice', visible: false }, { key: 'machine', visible: true }, { key: 'serial', visible: true },
+  ]);
+  assert.equal(fields.inventoryVisiblePreferences(prefs, true), prefs);
+  assert.deepEqual(prefs.columns.map(column => column.visible), [true, false, false]);
+});
+
+test('business capability labels stay independent of stock location', () => {
+  assert.equal(fields.inventoryBusinessCapabilityText({ destination: 'external', allowSales: true }), '可销售');
+  assert.equal(fields.inventoryBusinessCapabilityText({ allowRentals: true, allowTransfers: true }), '可出租、调拨');
+  const repair = { destination: 'current_stock', status: 'custom', statusRecord: {
+    allowSales: false, allowRentals: 0, allowTransfers: false, allowSupplierReturns: 0, allowStockOperations: 1,
+  } };
+  assert.equal(fields.inventoryBusinessCapabilityText(repair), '全部暂停');
+  assert.equal(fields.inventoryBusinessCapabilityText({ ...repair, statusRecord: { allowStockOperations: 0 } }), '全部暂停');
+  assert.equal(fields.inventoryBusinessCapabilityText({ ...repair, statusRecord: { ...repair.statusRecord, allowTransfers: 1 } }), '暂不可办');
+  for (const status of ['in_stock', 'renting', 'sold']) {
+    assert.equal(fields.inventoryBusinessCapabilityText({ status, allowSales: false }), '暂不可办');
+  }
 });
 
 test('the inventory status menu fits within the viewport and opens toward available space', () => {
@@ -95,19 +147,22 @@ test('computer configurations omit empty separators and phone configurations sho
 });
 
 test('warehouse and special destinations are shown without duplicating an ordinary in-stock warehouse', () => {
-  assert.equal(fields.showInventoryDestination({ status: 'in_stock' }, true), false);
-  assert.equal(fields.showInventoryDestination({ status: 'in_stock' }, false), true);
-  assert.equal(fields.showInventoryDestination({ status: 'in_stock', exchangeReservationId: 'exchange-1' }, true), true);
-  assert.equal(fields.showInventoryDestination({ status: 'sold' }, true), true);
+  assert.equal(fields.showInventoryDestination({ status: 'in_stock', destination: 'current_stock' }, true), false);
+  assert.equal(fields.showInventoryDestination({ status: 'in_stock', destination: 'current_stock' }, false), true);
+  assert.equal(fields.showInventoryDestination({ status: 'in_stock', destination: 'current_stock', exchangeReservationId: 'exchange-1' }, true), true);
+  assert.equal(fields.showInventoryDestination({ status: 'sold', destination: 'sold' }, true), true);
 });
 
-test('age labels distinguish warehouse stock from sold, rental and external consignment', () => {
-  assert.deepEqual(fields.inventoryAge({ status: 'in_stock', inboundDays: 45 }), {
-    label: '在库天数', value: '45 天', text: '在库 45 天', color: 'text-danger',
+test('first inbound date and continuous warehouse age remain distinct after a return or an unknown date', () => {
+  assert.deepEqual(fields.inventoryAge({ destination: 'current_stock', inboundDays: 45, daysInWarehouse: 2 }), {
+    label: '连续在仓天数', value: '2 天', text: '在仓 2 天', color: 'text-ink',
   });
-  assert.equal(fields.inventoryAge({ status: 'renting', inboundDays: 45 }).label, '入库距今');
-  assert.equal(fields.inventoryAge({ status: 'custom', locationType: 'external', inboundDays: 45 }).label, '入库距今');
-  assert.equal(fields.inventoryAge({ status: 'custom', statusRecord: { locationType: 'external' }, inboundDays: 45 }).color, 'text-ink');
+  assert.equal(fields.inventoryAge({ destination: 'current_stock', daysInWarehouse: 0 }).value, '0 天');
+  assert.equal(fields.inventoryAge({ destination: 'current_stock', daysInWarehouse: 45 }).color, 'text-danger');
+  assert.equal(fields.inventoryAge({ destination: 'current_stock', inboundDays: 45, daysInWarehouse: null }).value, '待核实');
+  assert.equal(fields.inventoryAge({ destination: 'renting', inboundDays: 45 }).label, '首次入库距今');
+  assert.equal(fields.inventoryAge({ destination: 'external', inboundDays: 45 }).color, 'text-ink');
+  assert.equal(fields.inventoryAge({ destination: 'unverified', inboundDays: null }).value, '待核实');
 });
 
 test('empty remarks do not create placeholder copy and full remarks remain readable', () => {
@@ -124,6 +179,16 @@ test('inventory result presentation keeps selection controls in a fixed-height t
   assert.match(page, /role="group" aria-label="所选机器操作"/);
   assert.match(page, /aria-selected=\{!isViewer && checkedIds\.has\(item\.id\)\}/);
   assert.match(page, /data-density=\{displayedTablePreferences\.density\}/);
+});
+
+test('clearing list filters retains the destination while clearing status, business and both searches', () => {
+  const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
+  const handler = page.match(/const clearListFilters = \(\) => \{([\s\S]*?)\n  \};/)[1];
+  for (const action of ["searchMachines('')", 'clearConfigSearch()', "setBusiness('')", 'setCustomStatusIds([])', 'resetFilters()']) {
+    assert.ok(handler.includes(action), `missing ${action}`);
+  }
+  assert.doesNotMatch(handler, /setStatus\(|selectStatus\(/);
+  assert.match(page, /onClick=\{clearListFilters\}/);
 });
 
 test('inventory table uses displayed widths for layout and base widths for manual resizing', () => {
@@ -144,7 +209,8 @@ test('inventory status overflow menu is viewport-anchored and does not resize it
   assert.match(page, /window\.addEventListener\('scroll', positionMenu, true\)/);
   assert.match(page, /focusin', closeOutside/);
   assert.match(page, /menu\.focus\(\{ preventScroll: true \}\)/);
-  assert.match(page, /const selectedOtherStatus = otherStatusDefinitions\.find/);
+  assert.match(page, /checked=\{customStatusIds\.includes\(item.id\)\}/);
+  assert.match(page, /aria-label="搜索自定义状态"/);
   assert.doesNotMatch(page, /statusMenuOpenUp/);
 
   const styles = fs.readFileSync(path.join(root, 'src/app/globals.css'), 'utf8');

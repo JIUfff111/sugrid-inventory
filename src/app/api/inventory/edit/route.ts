@@ -38,7 +38,14 @@ export async function GET(request: NextRequest) {
     const machine = db.prepare('SELECT warehouseId FROM inventory WHERE id=? AND deleted=0').get(inventoryId) as { warehouseId: string } | undefined;
     if (!machine) return NextResponse.json(errorResponse(ErrorCode.INVENTORY_NOT_FOUND, '库存记录不存在'), { status: 404 });
     assertWarehouseAccess(user, machine.warehouseId);
-    return NextResponse.json(successResponse({ history: loadHistory(inventoryId) }));
+    const history = loadHistory(inventoryId);
+    if (user.role === 'viewer') {
+      for (const row of history) {
+        delete row.beforeData?.purchasePrice;
+        delete row.afterData?.purchasePrice;
+      }
+    }
+    return NextResponse.json(successResponse({ history }));
   } catch (error) {
     return authErrorResponse(error) || NextResponse.json(errorResponse(ErrorCode.DATABASE_ERROR, error instanceof Error ? error.message : '获取机器资料修改记录失败'), { status: 500 });
   }

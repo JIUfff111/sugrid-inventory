@@ -35,6 +35,9 @@ async function main() {
     const api=load('src/lib/api-helpers.ts');
     const auth=load('src/lib/auth.ts',{'@/lib/db':database,'@/lib/api-helpers':api,'next/headers':{cookies:async()=>({get:()=>token?{value:token}:undefined})}});
     const deps={'@/lib/db':database,'@/lib/api-helpers':api,'@/lib/auth':auth,'@/lib/sku-brand':load('src/lib/sku-brand.ts'),'@/lib/sku-display':load('src/lib/sku-display.ts'),'@/lib/machine-scan':machineScan,'@/lib/manual-sku-options':load('src/lib/manual-sku-options.ts'),'@/lib/inventory-movement-labels':load('src/lib/inventory-movement-labels.ts'),'@/lib/rental-duration':load('src/lib/rental-duration.ts')};deps['@/lib/inventory-status']=load('src/lib/inventory-status.ts',deps);deps['@/lib/inventory-purge']=load('src/lib/inventory-purge.ts',{'@/lib/db':database});deps['@/lib/inventory-query']=load('src/lib/inventory-query.ts',deps);
+    deps['@/lib/inventory-destinations'] = load('src/lib/inventory-destinations.ts', deps);
+    deps['@/lib/inventory-analysis'] = load('src/lib/inventory-analysis.ts', deps);
+    deps['@/lib/inventory-status-actions'] = load('src/lib/inventory-status-actions.ts', deps);
     deps['@/lib/rental-order-info'] = load('src/lib/rental-order-info.ts', deps);
     deps['@/lib/rental-settlement'] = load('src/lib/rental-settlement.ts', deps);
     deps['@/lib/rental-term-corrections'] = load('src/lib/rental-term-corrections.ts', deps);
@@ -101,7 +104,10 @@ async function main() {
     }
     assert.equal(db.prepare("SELECT COUNT(*) n FROM inventory_status_records WHERE inventoryId IN (?,?,?)").get(...batchIds).n,5);
     assert.equal(db.prepare("SELECT COUNT(*) n FROM inventory_movements WHERE inventoryId IN (?,?,?) AND movementType='custom_status_start'").get(...batchIds).n,5);
-    const register=index=>call('inventory/status-records','POST',{inventoryId:machine(index).id,definitionId:definition.id,reason:'测试原因',location:'维修点',expectedReturnDate:'2026-10-25'},201);
+    const register=index=>call('inventory/status-records','POST',{
+      inventoryId:machine(index).id,definitionId:definition.id,reason:'测试原因',location:'维修点',expectedReturnDate:'2026-10-25',
+      locationType:'warehouse',businessCapabilities:{sales:true,rentals:true,transfers:true,supplierReturns:true},
+    },201);
     await call('inventory/status-records','POST',{inventoryId:machine(0).id,definitionId:definition.id},201);
     const blankStatus=db.prepare('SELECT reason,location FROM inventory_status_records WHERE id=?').get(machine(0).currentStatusRecordId);
     assert.equal(blankStatus.reason,'');assert.equal(blankStatus.location,'');
@@ -110,7 +116,12 @@ async function main() {
     await call('inventory/status-records','POST',{inventoryId:machine(0).id,definitionId:definition.id,reason:'重复',location:'重复'},400);
     let result=await call('inventory/lookup','GET',undefined,200,'?context=sale&q='+encodeURIComponent(machine(0).sn));assert.equal(result.total,0);
     result=await call('inventory','GET',undefined,200,`?status=custom&customStatusId=${definition.id}`);assert.equal(result.total,1);assert.equal(result.items[0].customStatusName,'外部保管');
-    result=await call('inventory/analysis','GET');assert.equal(result.summary.custom,1);assert.equal(result.summary.customCost,1000);assert.equal(result.byCustomStatus[0].name,'外部保管');
+    result = await call('inventory/analysis', 'GET', undefined, 200, '?status=all');
+    assert.equal(result.summary.custom, 1);
+    assert.equal(result.summary.customCost, 1000);
+    assert.equal(result.byCustomStatus[0].name, '外部保管');
+    assert.equal(result.byDestination.find(group => group.id === 'unverified').count, 1);
+    assert.equal(result.details.find(row => row.id === machine(0).id).destination, 'unverified');
     await call('inventory/status-records','PATCH',{inventoryId:machine(0).id,action:'restore'},400);
     await call('inventory/status-records','PATCH',{inventoryId:machine(0).id,action:'restore',resultNote:'已取回'});assert.equal(machine(0).status,'in_stock');assert.equal(machine(0).currentStatusRecordId,null);
     await call('inventory/status-definitions','PATCH',{id:definition.id,allowStockOperations:true});
@@ -125,8 +136,45 @@ async function main() {
     db.prepare('UPDATE inventory_status_records SET allowSales=0 WHERE id=?').run(machine(0).currentStatusRecordId);
     await call('sales','POST',saleBody(0),400);assert.equal(machine(0).status,'custom');
     db.prepare('UPDATE inventory_status_records SET allowSales=1 WHERE id=?').run(machine(0).currentStatusRecordId);
-    const sale=await call('sales','POST',saleBody(0),201);assert.equal(machine(0).status,'sold');assert.equal(machine(0).currentStatusRecordId,null);
-    await call('sales','PATCH',{id:sale.id,action:'cancel',cancelReason:'测试撤销'});assert.equal(machine(0).status,'in_stock');assert.equal(machine(0).currentStatusRecordId,null);
+    await call('inventory/status-records', 'POST', {
+      inventoryId: machine(15).id, definitionId: definition.id, locationType: 'external', location: '寄卖柜台',
+      responsiblePerson: '寄卖方', businessCapabilities: { sales: true, rentals: false, transfers: true, supplierReturns: false },
+    }, 201);
+    const originalRecords = [0, 15].map(index => db.prepare('SELECT * FROM inventory_status_records WHERE id=?').get(machine(index).currentStatusRecordId));
+    const warehouseAge = async id => (await call('inventory', 'GET', undefined, 200, '?inventoryId=' + id)).items[0].daysInWarehouse;
+    const ageBeforeSale = await warehouseAge(machine(0).id);
+    const sale = await call('sales', 'POST', { ...saleBody(0), items: [...saleBody(0).items, ...saleBody(15).items] }, 201);
+    const cancelSale = (expected = 200) => call('sales', 'PATCH', { id: sale.id, action: 'cancel', cancelReason: '测试撤销' }, expected);
+    // Old sale ledgers did not store statusFrom. The closure and original snapshot still identify the status.
+    db.prepare("UPDATE inventory_movements SET statusFrom=NULL WHERE movementType='sale' AND referenceId=? AND inventoryId=?").run(sale.id, machine(0).id);
+    const externalId = originalRecords[1].id;
+    const setClosingSale = db.prepare('UPDATE inventory_status_records SET closingReferenceId=? WHERE id=?');
+    setClosingSale.run('another-sale', externalId);
+    await cancelSale(400);
+    setClosingSale.run(sale.id, externalId);
+    db.prepare('UPDATE inventory_status_records SET allowRentals=1 WHERE id=?').run(externalId);
+    await cancelSale(400);
+    for (const original of originalRecords) {
+      assert.deepEqual(db.prepare('SELECT status,currentStatusRecordId FROM inventory WHERE id=?').get(original.inventoryId),
+        { status: 'sold', currentStatusRecordId: null });
+      assert.ok(db.prepare('SELECT closedAt FROM inventory_status_records WHERE id=?').get(original.id).closedAt);
+    }
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM inventory_movements WHERE movementType='sale_cancel' AND referenceId=?").get(sale.id).n, 0);
+    db.prepare('UPDATE inventory_status_records SET allowRentals=0 WHERE id=?').run(externalId);
+    await cancelSale();
+    await cancelSale();
+    assert.equal(await warehouseAge(machine(0).id), ageBeforeSale, 'cancelling a sale preserves the original warehouse stay');
+    assert.equal(await warehouseAge(machine(15).id), null, 'an external consignment remains outside after cancellation');
+    for (const original of originalRecords) {
+      assert.deepEqual(db.prepare('SELECT status,currentStatusRecordId FROM inventory WHERE id=?').get(original.inventoryId),
+        { status: 'custom', currentStatusRecordId: original.id });
+      assert.deepEqual(db.prepare('SELECT * FROM inventory_status_records WHERE id=?').get(original.id), original);
+      const movements = db.prepare("SELECT statusFrom,statusTo,toWarehouseId FROM inventory_movements WHERE movementType='sale_cancel' AND referenceId=? AND inventoryId=?").all(sale.id, original.inventoryId);
+      assert.deepEqual(movements, [{ statusFrom: 'sold', statusTo: 'custom', toWarehouseId: original.locationType === 'warehouse' ? warehouse : null }]);
+      const restored = await call('sales', 'GET', undefined, 200, '?search=' + encodeURIComponent(machine(original.id === externalId ? 15 : 0).sn));
+      assert.equal(restored.items[0].destination, original.id === externalId ? 'external' : 'current_stock');
+      assert.equal(restored.items[0].allowRentals, Boolean(original.allowRentals));
+    }
     const rental=await call('rentals','POST',{inventoryId:machine(1).id,customerName:'测试',customerPhone:'10000',customerAddress:'测试地址',handlerUserId:admin,salespersonName:'测试业务员',sourceType:'offline',rentalStartDate:'2026-10-21',rentalEndDate:'2026-10-25',rentalType:'day',rentalUnitPrice:100,deposit:500},201);
     assert.equal(machine(1).status,'renting');assert.equal(machine(1).currentStatusRecordId,null);
     await call('rentals','PATCH',{id:rental.id,action:'return',returnDate:'2026-10-25',returnType:'正常归还',returnWarehouseId:warehouse});assert.equal(machine(1).status,'in_stock');
@@ -144,6 +192,9 @@ async function main() {
     await call('after-sales','PATCH',{id:occupiedExchange.id,action:'reserve_exchange',replacementInventoryId:machine(3).id,expectedReplacementInventoryId:null},400);assert.equal(machine(9).status,'after_sale');
     assert.equal(db.prepare('SELECT status FROM after_sale_records WHERE id=?').get(occupiedExchange.id).status,'received');
     await call('after-sales','PATCH',{id:occupiedExchange.id,action:'cancel',originalReturnedToCustomer:true});
+    await call('transfers', 'PATCH', { id: transfer.id, action: 'approve' });
+    await call('transfers', 'PATCH', { id: transfer.id, action: 'start_transit' });
+    assert(machine(3).currentStatusRecordId, 'dispatch preserves the registration until receipt');
     await call('transfers','PATCH',{id:transfer.id,action:'complete'});assert.equal(machine(3).warehouseId,'cs-target');assert.equal(machine(3).status,'in_stock');assert.equal(machine(3).currentStatusRecordId,null);
     // A downstream log failure rolls back status closure, sale and inventory as one unit.
     db.exec("CREATE TRIGGER cs_force_failure BEFORE INSERT ON inventory_movements WHEN NEW.movementType='sale' BEGIN SELECT RAISE(ABORT,'forced test failure'); END");
@@ -155,11 +206,49 @@ async function main() {
     await call('after-sales','PATCH',{id:afterSale.id,action:'reserve_exchange',replacementInventoryId:machine(5).id,expectedReplacementInventoryId:null});
     assert.equal(machine(5).status,'custom');assert(machine(5).currentStatusRecordId);
     await call('after-sales','PATCH',{id:afterSale.id,action:'ship_exchange',shippingTrackingNo:'CS-EXCHANGE-TRACKING',confirmedReplacementSn:machine(5).sn,expectedReplacementInventoryId:machine(5).id,resolutionNote:'测试换机'});assert.equal(machine(5).status,'sold');assert.equal(machine(5).currentStatusRecordId,null);
-    const rollbackTransfer=await call('transfers','POST',{sourceWarehouseId:warehouse,targetWarehouseId:'cs-target',inventoryIds:[machine(4).id]},201);
+    await register(13);
+    const rollbackTransfer = await call('transfers', 'POST', {
+      sourceWarehouseId: warehouse, targetWarehouseId: 'cs-target', inventoryIds: [machine(13).id],
+    }, 201);
+    const advance = (action, status = 200) => call('transfers', 'PATCH', { id: rollbackTransfer.id, action }, status);
+    await advance('approve');
+    await advance('start_transit');
     db.exec("CREATE TRIGGER cs_transfer_failure BEFORE INSERT ON inventory_movements WHEN NEW.movementType='transfer_in' BEGIN SELECT RAISE(ABORT,'forced transfer failure'); END");
-    const activeBefore=machine(4).currentStatusRecordId;await call('transfers','PATCH',{id:rollbackTransfer.id,action:'complete'},400);
-    assert.equal(machine(4).status,'custom');assert.equal(machine(4).currentStatusRecordId,activeBefore);assert.equal(machine(4).warehouseId,warehouse);assert.equal(db.prepare('SELECT status FROM transfers WHERE id=?').get(rollbackTransfer.id).status,'pending');
-    db.exec('DROP TRIGGER cs_transfer_failure');await call('transfers','PATCH',{id:rollbackTransfer.id,action:'cancel'});
+    const activeBefore = machine(13).currentStatusRecordId;
+    await advance('complete', 400);
+    assert.equal(machine(13).status, 'custom');
+    assert.equal(machine(13).currentStatusRecordId, activeBefore);
+    assert.equal(machine(13).warehouseId, warehouse);
+    assert.equal(db.prepare('SELECT closedAt FROM inventory_status_records WHERE id=?').get(activeBefore).closedAt, null);
+    assert.equal(db.prepare('SELECT status FROM transfers WHERE id=?').get(rollbackTransfer.id).status, 'in_transit');
+    db.exec('DROP TRIGGER cs_transfer_failure');
+    await advance('complete');
+    assert.equal(machine(13).currentStatusRecordId, null);
+    assert.equal(machine(13).warehouseId, 'cs-target');
+
+    // A legacy shipment can be signed for even if its old status lacks location proof and a dispatch timestamp.
+    await register(14);
+    const legacyMachine = machine(14);
+    const legacyRequest = { sourceWarehouseId: warehouse, targetWarehouseId: 'cs-target', inventoryIds: [legacyMachine.id] };
+    const legacyTransfer = await call('transfers', 'POST', legacyRequest, 201);
+    const patchLegacy = (action, status = 200) => call('transfers', 'PATCH', { id: legacyTransfer.id, action }, status);
+    await patchLegacy('approve');
+    const oldSnapshot = db.prepare('SELECT definitionSnapshot FROM inventory_status_records WHERE id=?').get(legacyMachine.currentStatusRecordId);
+    const setSnapshot = db.prepare('UPDATE inventory_status_records SET definitionSnapshot=? WHERE id=?');
+    setSnapshot.run('{}', legacyMachine.currentStatusRecordId);
+    await patchLegacy('start_transit', 400);
+    setSnapshot.run(oldSnapshot.definitionSnapshot, legacyMachine.currentStatusRecordId);
+    await patchLegacy('start_transit');
+    setSnapshot.run('{}', legacyMachine.currentStatusRecordId);
+    db.prepare("DELETE FROM inventory_movements WHERE referenceType='transfer' AND referenceId=? AND movementType='transfer_out'").run(legacyTransfer.id);
+    await call('transfers', 'POST', legacyRequest, 400);
+    await patchLegacy('complete');
+    assert.equal(machine(14).warehouseId, 'cs-target');
+    assert.equal(machine(14).currentStatusRecordId, null);
+    assert.equal(machine(14).status, 'in_stock');
+    const legacyMoves = db.prepare("SELECT movementType FROM inventory_movements WHERE referenceType='transfer' AND referenceId=? AND movementType IN ('transfer_out','transfer_in')").pluck().all(legacyTransfer.id);
+    assert.deepEqual(legacyMoves, ['transfer_in']);
+
     await call('inventory/status-definitions','PATCH',{id:definition.id,isActive:false});
     result=await call('inventory/lookup','GET',undefined,200,'?context=sale&q='+encodeURIComponent(machine(4).sn));assert.equal(result.total,1,'disabled definition retains existing permissions');
     result=await call('sales','GET',undefined,200,'?search='+encodeURIComponent(machine(4).sn));assert.equal(result.items[0].customStatusName,'外部保管');

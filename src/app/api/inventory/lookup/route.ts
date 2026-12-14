@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import db from '@/lib/db';
 import { assertInventoryView, authErrorResponse, requireUser, warehouseScope } from '@/lib/auth';
-import { inventoryOperationEligibleSql, serializeInventoryStatus, stockEligibleSql, warehouseStockSql } from '@/lib/inventory-status';
+import { inventoryOperationEligibleSql, inventoryForRole, stockEligibleSql, warehouseStockSql } from '@/lib/inventory-status';
 import { errorResponse, successResponse, createPaginatedResponse } from '@/lib/api-helpers';
 
 const contexts = ['inventory','sale','rental','after-sale','exchange','supplier-return','transfer','movements','status-register','status-restore'];
@@ -66,7 +66,7 @@ export async function GET(request: NextRequest) {
       LEFT JOIN sales_records sr ON sr.id=sri.salesRecordId
       WHERE ${where.join(' AND ')} ORDER BY CASE WHEN lower(i.sn)=lower(?) THEN 0 WHEN lower(i.itemNumber)=lower(?) THEN 1 WHEN length(?)>=4 AND lower(substr(i.sn,-length(?)))=lower(?) THEN 2 ELSE 3 END,i.updatedAt DESC,i.id LIMIT ? OFFSET ?`)
       .all(...params,q,q,q,q,q,limit,(safePage-1)*limit) as Array<{id:string}>;
-    return NextResponse.json(successResponse(createPaginatedResponse(rows.map(serializeInventoryStatus),total,safePage,limit)));
+    return NextResponse.json(successResponse(createPaginatedResponse(rows.map(row => inventoryForRole(row, user.role)),total,safePage,limit)));
   } catch (error) {
     return authErrorResponse(error) || NextResponse.json(errorResponse('DATABASE_ERROR',error instanceof Error ? error.message : '机器查询失败'), {status:500});
   }

@@ -1,4 +1,4 @@
-import { listInventoryStatusDefinitions, serializeInventoryStatus, stockEligibleSql, warehouseStockSql } from '@/lib/inventory-status';
+import { inventoryDestinationSql, inventoryForRole, listInventoryStatusDefinitions, stockEligibleSql } from '@/lib/inventory-status';
 import { requireUser, requireSystemAccount, warehouseScope, authErrorResponse, assertWarehouseAccess, assertInventoryEdit, assertInventoryView } from '@/lib/auth';
 /**
  * 在库清单 API
@@ -21,13 +21,13 @@ import {
 import { verifyPassword } from '@/lib/auth';
 import { createPurgeBackup, getPurgeCandidate } from '@/lib/inventory-purge';
 import { canonicalSKUBrand } from '@/lib/sku-brand';
-import { getInventoryWhere, validateInventoryQuery } from '@/lib/inventory-query';
+import { getInventoryWhere, inventoryTiming, inventoryTimingSelect, validateInventoryQuery, type InventoryTiming } from '@/lib/inventory-query';
 
 function getErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
 }
 
-interface InventoryRow {
+interface InventoryRow extends InventoryTiming {
   id: string;
   purchaseOrderId: string;
   purchaseItemId: string;
@@ -49,8 +49,6 @@ interface InventoryRow {
   supplierId: string;
   supplierName: string;
   status: string;
-  inboundDate: string;
-  inboundDays: number;
   soldDate: string | null;
   sellingPrice: number | null;
   saleChannel: string | null;
@@ -93,11 +91,9 @@ const inventorySelect = `
     a.afterSaleNo,
     a.status AS afterSaleStatus,
     ast.stockStatus AS afterSaleStockStatus,
-    i.inboundDate,
-    MAX(0, CAST(
-      julianday(date('now', 'localtime')) - julianday(date(i.inboundDate))
-      AS INTEGER
-    )) AS inboundDays,
+    ${inventoryDestinationSql()} AS destination,
+    ${stockEligibleSql()} AS available,
+    ${inventoryTimingSelect},
     i.soldDate,
     i.sellingPrice,
     i.saleChannel,
@@ -178,16 +174,16 @@ export async function GET(request: NextRequest) {
 
     const scoped = warehouseScope(user, searchParams.get('warehouseId'), 'i');
     const where = getInventoryWhere(searchParams);
-    if (searchParams.get('availableFor')) where.clause += ` AND ${stockEligibleSql('i')}`;
-    let clause = where.clause + ' AND ' + scoped.sql;
+    const canViewAmount = user.role !== 'viewer';
+    const clause = where.clause + ' AND ' + scoped.sql;
     const params = [...where.params, ...scoped.params];
 
     const count = db.prepare(`
-      SELECT COUNT(*) AS total
+      SELECT COUNT(*) AS total, COALESCE(SUM(ROUND(i.purchasePrice * 100)),0)/100.0 AS cost
       FROM inventory i
       LEFT JOIN purchase_orders po ON po.id = i.purchaseOrderId
       ${clause}
-    `).get(...params) as { total: number };
+    `).get(...params) as { total: number; cost: number };
 
     const totalPages = Math.ceil(count.total / pageSize);
     const safePage = Math.min(page, Math.max(1, totalPages));
@@ -197,43 +193,38 @@ export async function GET(request: NextRequest) {
       ${clause}
       ORDER BY
         CASE i.status WHEN 'in_stock' THEN 0 WHEN 'returning' THEN 1 ELSE 2 END,
-        i.createdAt DESC
+        i.createdAt DESC, i.id
       LIMIT ? OFFSET ?
     `).all(...params, pageSize, offset) as InventoryRow[];
 
-    // 页面顶部统计只统计未删除记录，便于在切换状态和搜索时保持稳定的总览。
-    const stats = db.prepare(`
-      SELECT
-        COUNT(*) AS total,
-        SUM(CASE WHEN ${warehouseStockSql('i')} THEN 1 ELSE 0 END) AS inStock,
-        SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END) AS sold,
-        SUM(CASE WHEN status = 'returning' THEN 1 ELSE 0 END) AS returningCount,
-        SUM(CASE WHEN status = 'custom' AND COALESCE((SELECT location_record.locationType FROM inventory_status_records location_record WHERE location_record.id = i.currentStatusRecordId AND location_record.closedAt IS NULL),'warehouse') = 'external' THEN 1 ELSE 0 END) AS externalCount,
-        COALESCE(SUM(CASE WHEN ${warehouseStockSql('i')} THEN purchasePrice ELSE 0 END), 0) AS inStockCost
-      FROM inventory i
-      WHERE i.deleted = 0 AND ${scope.sql}
-    `).get(...scope.params) as {
-      total: number;
-      inStock: number;
-      sold: number;
-      returningCount: number;
-      externalCount: number;
-      inStockCost: number;
-    };
-
-    const extra = db.prepare(`SELECT SUM(CASE WHEN i.status='custom' THEN 1 ELSE 0 END) AS custom, COALESCE(SUM(CASE WHEN i.status='custom' THEN i.purchasePrice ELSE 0 END),0) AS customCost, SUM(CASE WHEN ${stockEligibleSql('i')} THEN 1 ELSE 0 END) AS available FROM inventory i WHERE i.deleted=0 AND ${warehouseScope(user, searchParams.get('warehouseId'),'i').sql}`).get(...scope.params) as {custom:number;customCost:number;available:number};
+    // The warehouse overview stays stable while the result count and cost follow all filters.
+    const groups = db.prepare(`
+      SELECT ${inventoryDestinationSql()} AS destination, COUNT(*) AS count,
+        SUM(ROUND(i.purchasePrice * 100)) AS costCents,
+        SUM(i.status='custom') AS custom,
+        SUM(CASE WHEN i.status='custom' THEN ROUND(i.purchasePrice * 100) ELSE 0 END) AS customCents,
+        SUM(${stockEligibleSql()}) AS available
+      FROM inventory i WHERE i.deleted=0 AND ${scoped.sql} GROUP BY destination
+    `).all(...scoped.params) as Array<{
+      destination: string; count: number; costCents: number; custom: number; customCents: number; available: number;
+    }>;
+    const places = Object.fromEntries(groups.map(group => [group.destination, group.count]));
+    const total = groups.reduce((sum, group) => sum + group.count, 0);
+    const stock = groups.find(group => group.destination === 'current_stock');
     return NextResponse.json(successResponse({
-      ...createPaginatedResponse(items.map(serializeInventoryStatus), count.total, safePage, pageSize),
+      ...createPaginatedResponse(items.map(item => inventoryForRole(inventoryTiming(item), user.role)), count.total, safePage, pageSize),
+      canViewAmount,
+      matchedCost: canViewAmount ? count.cost : undefined,
       stats: {
-        custom: Number(extra.custom || 0),
-        customCost: Number(extra.customCost || 0),
-        available: Number(extra.available || 0),
-        total: Number(stats.total || 0),
-        inStock: Number(stats.inStock || 0),
-        sold: Number(stats.sold || 0),
-        returning: Number(stats.returningCount || 0),
-        external: Number(stats.externalCount || 0),
-        inStockCost: Number(stats.inStockCost || 0),
+        total, places: { ...places, all: total },
+        inStock: stock?.count || 0,
+        sold: places.sold || 0,
+        returning: places.returning || 0,
+        external: places.external || 0,
+        custom: groups.reduce((sum, group) => sum + group.custom, 0),
+        available: groups.reduce((sum, group) => sum + group.available, 0),
+        inStockCost: canViewAmount ? (stock?.costCents || 0) / 100 : undefined,
+        customCost: canViewAmount ? groups.reduce((sum, group) => sum + group.customCents, 0) / 100 : undefined,
       },
     }));
   } catch (error: unknown) {
@@ -295,7 +286,7 @@ export async function PATCH(request: NextRequest) {
     ).run(remark, formatDateTime(), id);
 
     const updated = db.prepare(`${inventorySelect} WHERE i.id = ? AND i.deleted = 0`).get(id) as InventoryRow;
-    return NextResponse.json(successResponse(serializeInventoryStatus(updated)));
+    return NextResponse.json(successResponse(inventoryForRole(inventoryTiming(updated), user.role)));
   } catch (error: unknown) {
     const authFailure = authErrorResponse(error);
     if (authFailure) return authFailure;

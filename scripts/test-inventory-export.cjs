@@ -58,15 +58,16 @@ async function run() {
       '@/lib/api-helpers': helpers,
       'next/headers': { cookies: async () => ({ get: () => undefined }) },
     });
-    const query = load('src/lib/inventory-query.ts', { '@/lib/machine-scan': load('src/lib/machine-scan.ts') });
+    const inventoryStatus = load('src/lib/inventory-status.ts', { '@/lib/db': database, '@/lib/api-helpers': helpers });
+    const query = load('src/lib/inventory-query.ts', { '@/lib/machine-scan': load('src/lib/machine-scan.ts'), '@/lib/inventory-status': inventoryStatus });
     const statusPreferences = load('src/lib/inventory-status-preferences.ts');
     const tablePreferences = load('src/lib/inventory-table-preferences.ts');
     const productName = load('src/lib/product-name.ts', { '@/lib/sku-brand': load('src/lib/sku-brand.ts') });
     const exportHelpers = load('src/lib/inventory-export.ts', {
       '@/lib/inventory-table-preferences': tablePreferences,
       '@/lib/product-name': productName,
+      '@/lib/inventory-destinations': load('src/lib/inventory-destinations.ts'),
     });
-    const inventoryStatus = load('src/lib/inventory-status.ts', { '@/lib/db': database, '@/lib/api-helpers': helpers });
     let user = { id: adminId, role: 'admin', isSystemAccount: true, canViewInventory: true, canEditInventory: true, warehouses: [] };
     const authWithUser = { ...auth, requireUser: async () => user };
     const route = load('src/app/api/inventory/export/route.ts', {
@@ -76,6 +77,7 @@ async function run() {
       '@/lib/inventory-query': query,
       '@/lib/inventory-export': exportHelpers,
       '@/lib/inventory-status': inventoryStatus,
+      '@/lib/inventory-destinations': load('src/lib/inventory-destinations.ts'),
     });
     const inventoryRoute = load('src/app/api/inventory/route.ts', {
       '@/lib/db': database,
@@ -108,6 +110,17 @@ async function run() {
     const filtered = await post({ action: 'preview', mode: 'filtered', query: 'status=all&warehouseId=warehouse_east&brand=ThinkPad&model=X13&configSearch=i5-1340P', columns: ['sn'] });
     assert.equal((await filtered.json()).data.total, 28, 'export composes search, brand/model, status and warehouse scope');
     assert.equal((await getInventory('status=all&pageSize=100&warehouseId=warehouse_east&brand=ThinkPad&model=X13&configSearch=i5-1340P')).total, 28, 'list and export share the same warehouse and configuration filters');
+    const pending = 'status=unverified&customStatusId=other&customStatusId=qa-status&business=paused';
+    assert.equal((await getInventory(pending)).total, 2);
+    const pendingCsv = await post({ action: 'download', mode: 'filtered', query: pending, columns: ['destination', 'status'] });
+    assert.equal((await pendingCsv.text()).split('\r\n').filter(line => line.includes('待核实') && line.includes('全部暂停')).length, 2);
+    db.exec(`UPDATE inventory_status_records SET locationType='external', allowSales=1 WHERE inventoryId='qa-machine-0';
+      INSERT INTO inventory_movements(id,inventoryId,movementType,referenceType,referenceId,createdAt)
+      VALUES ('receipt','qa-machine-2','transfer_in','transfer','transfer-2',datetime('now'))`);
+    const businessCsv = await post({ action: 'download', mode: 'selected', ids: ['qa-machine-0','qa-machine-2'], columns: ['status','statusOnly','inboundDays'] });
+    const businessLines = (await businessCsv.text()).split('\r\n');
+    assert(businessLines.some(line => line.includes('外部保管') && line.includes('QA 自定义状态 · 可销售"') && line.includes('首次入库距今')));
+    assert(businessLines.some(line => line.includes('可销售、出租、调拨、退供') && line.includes('连续在仓 0 天')));
     const statusMeta = await getInventory('meta=filters');
     assert.equal(Number(statusMeta.statusDefinitions.find(item => item.id === 'qa-status').machineCount), 2, 'status option counts include active machines');
     for (const filter of ['productType=%E7%AC%94%E8%AE%B0%E6%9C%AC%E7%94%B5%E8%84%91', 'cpu=i5-1340P', 'ram=16GB', 'gpu=%E9%9B%86%E6%88%90%E6%98%BE%E5%8D%A1', 'screen=13.3', 'touchScreen=1', 'snContains=0001', 'itemNumberContains=ASSET-0001', 'remarks=备注%201']) {

@@ -1,228 +1,243 @@
-/**
- * 库存分析工作台
- */
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ChevronRight, Download, RefreshCw } from 'lucide-react';
 import { useWorkspace } from '@/components/WorkspaceContext';
 import { formatProductName } from '@/lib/product-name';
+import { destinationLabels } from '@/lib/inventory-destinations';
+import { csvCell } from '@/lib/inventory-export';
 import {
-  ArrowLeft,
-  BarChart3,
-  Clock3,
-  Download,
-  Package,
-  RefreshCw,
-  WalletCards,
-} from 'lucide-react';
+  attentionFilters, groupId, groupLabels, summarizeCosts,
+  type AnalysisData, type AnalysisItem, type Dimension,
+} from '@/lib/inventory-analysis';
+import { BUSINESS_OPTIONS, readInventoryListQuery } from '../inventoryListQuery';
 
-type GroupRow = { name: string; count: number; inStock: number; cost: number };
-type DetailRow = {
-  sn: string;
-  brand: string;
-  model: string;
-  year: number | null;
-  status: string;
-  customStatusName?: string | null;
-  purchasePrice: number;
-  supplierName: string;
-  inboundDate: string;
-  inboundDays: number;
+const filterLabels: Record<string, string> = {
+  brand: '品牌', model: '型号', inboundFrom: '入库自', inboundTo: '入库至', productType: '类型',
+  cpu: 'CPU', ram: '内存', storage: '硬盘', gpu: '显卡', screen: '屏幕', color: '颜色',
+  snContains: 'SN 包含', itemNumberContains: '编号包含', remarks: '备注', touchScreen: '触屏',
 };
-type AnalysisData = {
-  summary: {
-    total: number;
-    inStock: number;
-    sold: number;
-    returning: number;
-    renting: number;
-    afterSale: number;
-    reserved: number;
-    totalCost: number;
-    inStockCost: number;
-    averageCost: number;
-    custom?: number;
-    customCost?: number;
-    available?: number;
-    availableCost?: number;
-  };
-  byBrand: GroupRow[];
-  byModel: GroupRow[];
-  bySupplier: GroupRow[];
-  byAge: GroupRow[];
-  details: DetailRow[];
-  byCustomStatus?: Array<{ id: string; name: string; color: string; count: number; cost: number }>;
-};
+const groupSize = 6;
+const detailSize = 20;
+type Drill = { label: string; matches: (row: AnalysisItem) => boolean };
+const money = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' });
 
-function productName(item: Pick<DetailRow, 'brand' | 'model' | 'year'>) {
-  return formatProductName(item);
+function scopeDescription(query: string, data: AnalysisData) {
+  const params = new URLSearchParams(query);
+  const { status, business, search, configSearch, inventoryId } = readInventoryListQuery(params);
+  return [
+    data.warehouseName || '全部授权仓库', destinationLabels[status],
+    search && `机器 ${search}`, configSearch && `配置 ${configSearch}`, inventoryId && '指定机器',
+    data.statusNames.join(' 或 '), business && BUSINESS_OPTIONS.find(item => item.value === business)?.label,
+    ...Object.entries(filterLabels).map(([key, label]) => {
+      const value = params.get(key);
+      if (!value) return '';
+      if (key === 'touchScreen') return value === '1' ? '触屏' : '非触屏';
+      return `${label} ${value}`;
+    }),
+  ].filter(Boolean).join(' / ');
 }
 
-const EMPTY_DATA: AnalysisData = {
-  summary: {
-    total: 0,
-    inStock: 0,
-    sold: 0,
-    returning: 0,
-    renting: 0,
-    afterSale: 0,
-    reserved: 0,
-    totalCost: 0,
-    inStockCost: 0,
-    averageCost: 0,
-  },
-  byBrand: [],
-  byModel: [],
-  bySupplier: [],
-  byAge: [],
-  details: [],
-};
-
-const STATUS_LABELS: Record<string, string> = {
-  in_stock: '在库',
-  sold: '已售',
-  returning: '退货中',
-  renting: '租赁中',
-  reserved: '已预留',
-  after_sale: '售后中',
-  returned: '已退货',
-};
-
-function formatMoney(value: number) {
-  return `¥${Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-
-function formatDate(value: string) {
-  if (!value) return '-';
-  const date = new Date(value.replace(' ', 'T'));
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('zh-CN');
-}
-
-function csvCell(value: unknown) {
-  const text = String(value ?? '');
-  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+function exportDetails(items: AnalysisItem[]) {
+  const header = ['SN / IMEI', '编号', '品牌', '型号', '年份', '归属仓', '去向', '自定义状态', '采购价', '供应商',
+    '首次入库日期', '首次入库距今（天）', '连续在仓（天）', '租赁到期日', '逾期未还'];
+  const rows = items.map(item => [
+    item.sn, item.itemNumber, item.brand, item.model, item.year, item.warehouseName,
+    destinationLabels[item.destination], item.customStatusName, item.purchasePrice, item.supplierName,
+    item.inboundDays === null ? '待核实' : item.inboundDate, item.inboundDays ?? '待核实', item.destination === 'current_stock' ? item.daysInWarehouse ?? '待核实' : '',
+    item.destination === 'renting' ? item.dueDate || '待核实' : '', item.overdue ? '是' : '',
+  ]);
+  const csv = [header, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n');
+  const url = URL.createObjectURL(new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `库存分析-${items.length}台.csv`;
+  anchor.click();
+  URL.revokeObjectURL(url);
 }
 
 export default function InventoryAnalysisPage() {
+  const { searchParams } = useWorkspace();
+  const params = new URLSearchParams(searchParams);
+  if (!params.has('status')) params.set('status', readInventoryListQuery(params).status);
+  const query = params.toString();
+  return <AnalysisWorkspace key={query} query={query} />;
+}
+
+function AnalysisWorkspace({ query }: { query: string }) {
   const { active } = useWorkspace();
-  const [data, setData] = useState<AnalysisData>(EMPTY_DATA);
+  const [data, setData] = useState<AnalysisData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
+  const [dimension, setDimension] = useState<Dimension>('byModel');
+  const [sort, setSort] = useState<'cost' | 'count'>('cost');
+  const [groupPage, setGroupPage] = useState(1);
+  const [detailPage, setDetailPage] = useState(1);
+  const [drill, setDrill] = useState<Drill | null>(null);
+  const header = useRef<HTMLHeadingElement>(null);
+  const returnPosition = useRef<{ top: number; origin: string } | null>(null);
 
   useEffect(() => {
     if (!active) return;
-    let cancelled = false;
+    const controller = new AbortController();
     async function load() {
       setLoading(true);
       setError('');
       try {
-        const response = await fetch('/api/inventory/analysis', { cache: 'no-store' });
+        const response = await fetch(`/api/inventory/analysis?${query}`, { cache: 'no-store', signal: controller.signal });
         const result = await response.json();
         if (!response.ok || !result.success) throw new Error(result.error?.message || '加载库存分析失败');
-        if (!cancelled) setData(result.data as AnalysisData);
-      } catch (loadError) {
-        if (!cancelled) setError(loadError instanceof Error ? loadError.message : '加载库存分析失败');
+        if (!controller.signal.aborted) setData(result.data);
+      } catch (reason) {
+        if (controller.signal.aborted) return;
+        setData(null);
+        setError(reason instanceof Error ? reason.message : '加载库存分析失败');
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     }
     void load();
-    return () => { cancelled = true; };
-  }, [active, reloadKey]);
+    return () => controller.abort();
+  }, [active, query, reloadKey]);
 
-  const exportDetails = () => {
-    const header = ['SN / IMEI', '品牌', '型号', '年份', '状态', '采购价', '供应商', '入库日期', '库龄（天）'];
-    const rows = data.details.map((item) => [
-      item.sn,
-      item.brand,
-      item.model,
-      item.year || '',
-      item.customStatusName || STATUS_LABELS[item.status] || item.status,
-      item.purchasePrice,
-      item.supplierName,
-      formatDate(item.inboundDate),
-      item.inboundDays,
-    ]);
-    const csv = [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');
-    const blob = new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `库存分析-${new Date().toISOString().slice(0, 10)}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
-  };
+  const groups = useMemo(() => [...(data?.[dimension] || [])].sort((a, b) => b[sort] - a[sort]), [data, dimension, sort]);
+  const items = useMemo(() => {
+    if (!data) return [];
+    return drill ? data.details.filter(drill.matches) : data.details;
+  }, [data, drill]);
+  const attention = useMemo(() => Object.values(attentionFilters).map(filter => ({
+    filter, ...summarizeCosts(data?.details.filter(filter.matches) || []),
+  })), [data]);
+  const summary = useMemo(() => summarizeCosts(items), [items]);
+  const totalPages = Math.max(1, drill ? Math.ceil(items.length / detailSize) : Math.ceil(groups.length / groupSize));
+  const page = Math.min(totalPages, drill ? detailPage : groupPage);
+  const start = (page - 1) * (drill ? detailSize : groupSize);
+  const groupCost = dimension === 'byAge'
+    ? data?.byDestination.find(place => place.id === 'current_stock')?.cost || 0 : summary.totalCost;
+
+  function showDetails(next: Drill, origin: string) {
+    const container = header.current?.closest('[data-workspace-id="inventory-analysis"]');
+    returnPosition.current = { top: container?.scrollTop || 0, origin };
+    setDetailPage(1);
+    setDrill(next);
+  }
+
+  useLayoutEffect(() => {
+    const container = header.current?.closest('[data-workspace-id="inventory-analysis"]');
+    const restore = returnPosition.current;
+    if (!container || !restore) return;
+    if (drill) {
+      container.scrollTop = 0;
+      header.current?.focus({ preventScroll: true });
+    } else {
+      container.scrollTop = restore.top;
+      container.querySelector<HTMLElement>(`[data-origin="${restore.origin}"]`)?.focus({ preventScroll: true });
+      returnPosition.current = null;
+    }
+  }, [drill]);
 
   return (
-    <div className="mx-auto max-w-[1400px] page-transition-enter">
-      <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="mb-2 flex items-center gap-2 text-[12px] text-ink-soft">
-            <Link href="/inventory" className="inline-flex items-center gap-1 hover:text-primary"><ArrowLeft className="h-3.5 w-3.5" />在库清单</Link>
-            <span>/</span>
-            <span>库存分析</span>
-          </div>
-          <h1 className="text-xl font-bold tracking-wide text-ink-deep">库存分析工作台</h1>
-          <p className="mt-2 text-[13px] text-ink-soft">按状态、品牌、型号、供应商和库龄查看库存结构与成本占用</p>
+    <div className="mx-auto min-w-0 max-w-[1400px] space-y-3 text-[13px] text-ink-deep">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          {drill ? <button className="inline-flex items-center gap-1 text-primary" onClick={() => setDrill(null)}><ArrowLeft size={14} />返回分析</button>
+            : <Link className="inline-flex items-center gap-1 text-primary" href={`/inventory?${query}`} scroll={false}><ArrowLeft size={14} />返回库存清单</Link>}
+          <h1 ref={header} tabIndex={-1} className="mt-1 text-xl font-bold [overflow-wrap:anywhere]">{drill ? `${drill.label} · 机器明细` : '库存分析'}</h1>
         </div>
-        <div className="flex items-center gap-2">
-          <button type="button" onClick={() => setReloadKey((current) => current + 1)} disabled={loading} className="btn-ghost inline-flex items-center gap-1.5" title="刷新分析"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />刷新</button>
-          <button type="button" onClick={exportDetails} disabled={loading || data.details.length === 0} className="btn-primary inline-flex items-center gap-1.5"><Download className="h-4 w-4" />导出库存明细</button>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={() => setReloadKey(value => value + 1)} disabled={loading} className="btn-ghost inline-flex items-center gap-1.5"><RefreshCw size={15} className={loading ? 'animate-spin' : ''} />刷新</button>
+          <button onClick={() => exportDetails(items)} disabled={loading || !items.length} className="btn-primary inline-flex items-center gap-1.5"><Download size={15} />导出明细</button>
         </div>
       </header>
-
-      {error && <div role="alert" className="mb-4 rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-[13px] text-danger">{error}</div>}
-
-      <section className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <Metric icon={<Package className="h-5 w-5" />} label="库存总数" value={data.summary.total} />
-        <Metric icon={<Package className="h-5 w-5" />} label="当前在库" value={data.summary.inStock} tone="success" />
-        <Metric icon={<BarChart3 className="h-5 w-5" />} label="已售机器" value={data.summary.sold} tone="primary" />
-        <Metric icon={<Clock3 className="h-5 w-5" />} label="售后 / 退货 / 租赁" value={`${data.summary.afterSale} / ${data.summary.returning} / ${data.summary.renting}`} tone="warning" />
-        <Metric icon={<WalletCards className="h-5 w-5" />} label="在库成本" value={formatMoney(data.summary.inStockCost)} tone="primary" />
-      </section>
-
-      <section className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Metric icon={<Package className="h-5 w-5" />} label="自定义状态机器" value={data.summary.custom || 0} tone="warning" />
-        <Metric icon={<WalletCards className="h-5 w-5" />} label="自定义状态成本" value={formatMoney(data.summary.customCost || 0)} />
-        <Metric icon={<Package className="h-5 w-5" />} label="可参与在库业务" value={data.summary.available ?? data.summary.inStock} tone="success" />
-        <Metric icon={<WalletCards className="h-5 w-5" />} label="可参与业务成本" value={formatMoney(data.summary.availableCost ?? data.summary.inStockCost)} tone="primary" />
-      </section>
-      {!!data.byCustomStatus?.length && <section className="glass mb-5 overflow-hidden"><h2 className="border-b border-line/70 px-5 py-4 text-sm font-semibold">自定义状态分布</h2><div className="grid gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">{data.byCustomStatus.map(row => <div key={row.id} className="rounded-xl border border-line/70 bg-white/60 p-3"><p className="flex items-center gap-2 text-sm"><span className="h-2.5 w-2.5 rounded-full" style={{ background: row.color }} />{row.name}</p><p className="mt-2 font-mono text-sm">{row.count} 台 · {formatMoney(row.cost)}</p></div>)}</div></section>}
-
-      <section className="mb-5 grid gap-4 lg:grid-cols-2">
-        <GroupPanel title="品牌分布" rows={data.byBrand} />
-        <GroupPanel title="型号分布" rows={data.byModel} />
-        <GroupPanel title="供应商分布" rows={data.bySupplier} />
-        <GroupPanel title="库龄分布" rows={data.byAge} />
-      </section>
-
-      <section className="glass overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/70 px-5 py-4">
-          <div><h2 className="text-sm font-semibold text-ink-deep">成本概览</h2><p className="mt-1 text-[11px] text-ink-soft">采购总成本 {formatMoney(data.summary.totalCost)} · 平均单台 {formatMoney(data.summary.averageCost)}</p></div>
-          <span className="text-[12px] text-ink-soft">明细 {data.details.length} 条</span>
-        </div>
-        {loading ? <div className="p-8 text-center text-[13px] text-ink-soft">加载中...</div> : data.details.length === 0 ? <div className="p-8 text-center text-[13px] text-ink-soft">暂无库存记录</div> : (
-          <div className="overflow-x-auto">
-            <table className="data-table w-full min-w-[820px]">
-              <thead><tr><th>SN / IMEI</th><th>机器</th><th>供应商</th><th>状态</th><th>采购价</th><th>入库日期</th><th>库龄</th></tr></thead>
-              <tbody>{data.details.slice(0, 20).map((item) => <tr key={item.sn}><td className="font-mono text-[12px]">{item.sn}</td><td>{productName(item)}</td><td>{item.supplierName || '-'}</td><td>{item.customStatusName || STATUS_LABELS[item.status] || item.status}</td><td className="font-mono">{formatMoney(item.purchasePrice)}</td><td>{formatDate(item.inboundDate)}</td><td>{item.inboundDays} 天</td></tr>)}</tbody>
-            </table>
+      {error && <p role="alert" className="text-danger">{error}</p>}
+      {!data && loading && <p role="status">正在加载库存分析…</p>}
+      {data && <>
+        <section className="glass px-4 py-3" aria-label="分析范围" aria-busy={loading}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-ink-soft [overflow-wrap:anywhere]">{scopeDescription(query, data)}</p>
+            {!drill && !!items.length && <button className="inline-flex items-center gap-1 text-primary" data-origin="all" onClick={() => showDetails({ label: '全部匹配', matches: () => true }, 'all')}>查看匹配清单<ChevronRight size={15} /></button>}
           </div>
-        )}
-        {data.details.length > 20 && <p className="border-t border-line/70 px-5 py-3 text-[12px] text-ink-soft">页面展示前 20 条，导出按钮可下载完整明细。</p>}
-      </section>
+          <dl className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(140px,100%),1fr))] gap-3 text-xs text-ink-soft [&_dd]:mt-1 [&_dd]:text-lg [&_dd]:font-semibold [&_dd]:text-ink-deep [&_dd]:tabular-nums [&_dd]:[overflow-wrap:anywhere]">
+            <div><dt>匹配数量</dt><dd>{summary.total} 台</dd></div>
+            <div><dt>采购成本合计</dt><dd>{money.format(summary.totalCost)}</dd></div>
+            <div><dt>平均采购价</dt><dd>{items.length ? money.format(summary.averageCost) : '—'}</dd></div>
+          </dl>
+          {!drill && attention.some(row => row.total) && <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 border-t border-line/70 pt-3">
+            {attention.map(({ filter, total, totalCost }, index) => total > 0 && (
+              <button key={filter.label} data-origin={`attention-${index}`} className="text-primary hover:underline" onClick={() => showDetails(filter, `attention-${index}`)}>
+                {filter.label} · {total} 台 · {money.format(totalCost)} ›
+              </button>
+            ))}
+          </div>}
+        </section>
+        <section className="glass overflow-hidden" aria-label={drill ? '机器明细' : '采购成本分组'}>
+          {!drill && <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-4 py-2.5">
+            <label className="flex items-center gap-2">分组
+              <select className="field w-auto py-1.5 text-[13px]" value={dimension} onChange={event => { setDimension(event.target.value as Dimension); setGroupPage(1); }}>
+                {Object.entries(groupLabels).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+              </select>
+            </label>
+            {dimension === 'byAge' && <span className="text-xs text-ink-soft">仅统计当前在库，按在库采购成本计算占比</span>}
+            <div className="flex gap-1 rounded-lg bg-line/40 p-1" role="group" aria-label="降序排列">
+              {(['cost', 'count'] as const).map(key => <button key={key} aria-pressed={sort === key} className="rounded-md px-2 py-1 text-ink-soft aria-pressed:bg-white aria-pressed:text-primary aria-pressed:shadow-sm" onClick={() => { setSort(key); setGroupPage(1); }}>
+                {key === 'cost' ? '采购成本' : '台数'} ↓
+              </button>)}
+            </div>
+          </div>}
+          {!(drill ? items.length : groups.length) ? <p className="p-8 text-center text-ink-soft">{!drill && dimension === 'byAge' ? '当前筛选范围内没有在库机器' : '没有匹配的机器'}</p>
+            : drill ? <DetailsTable rows={items.slice(start, start + detailSize)} /> : (
+              <div className="overflow-x-auto">
+                <table className="data-table w-full tabular-nums [&_th:not(:first-child)]:text-right! max-sm:[&_th]:px-2! max-sm:[&_td]:px-2!">
+                  <thead><tr><th>{groupLabels[dimension]}</th><th>台数</th><th className="hidden md:table-cell">平均采购价</th><th>采购成本</th><th className="hidden lg:table-cell">金额占比</th></tr></thead>
+                  <tbody>{groups.slice(start, start + groupSize).map((group, index) => {
+                    const share = groupCost ? group.cost / groupCost * 100 : 0;
+                    const origin = `group-${start + index}`;
+                    return <tr key={group.id}>
+                      <td><button className="text-left font-medium text-primary [overflow-wrap:anywhere] hover:underline" data-origin={origin} onClick={() => showDetails({
+                        label: group.name, matches: row => groupId(row, dimension) === group.id,
+                      }, origin)}>{group.name} ›</button></td>
+                      <td className="text-right">{group.count}</td>
+                      <td className="hidden text-right md:table-cell">{money.format(Math.round(group.cost * 100 / group.count) / 100)}</td>
+                      <td className="text-right font-medium">{money.format(group.cost)}<small className="block text-ink-soft lg:hidden">占 {share.toFixed(1)}%</small></td>
+                      <td className="hidden lg:table-cell"><div className="flex items-center justify-end gap-2">
+                        <span aria-hidden="true" className="h-1.5 w-20 overflow-hidden rounded-full bg-line/70"><span className="block h-full rounded-full bg-primary" style={{ width: `${share}%` }} /></span>
+                        <span className="w-14 text-right">{share.toFixed(1)}%</span>
+                      </div></td>
+                    </tr>;
+                  })}</tbody>
+                </table>
+              </div>
+            )}
+          {totalPages > 1 && <nav aria-label="结果分页" className="flex flex-wrap items-center justify-end gap-3 border-t border-line/70 px-4 py-2.5">
+            <span className="mr-auto text-ink-soft" aria-live="polite">共 {drill ? `${items.length} 台` : `${groups.length} 组`} · {page} / {totalPages} 页</span>
+            <button className="btn-ghost" disabled={page === 1} onClick={() => drill ? setDetailPage(page - 1) : setGroupPage(page - 1)}>上一页</button>
+            <button className="btn-ghost" disabled={page === totalPages} onClick={() => drill ? setDetailPage(page + 1) : setGroupPage(page + 1)}>下一页</button>
+          </nav>}
+        </section>
+      </>}
     </div>
   );
 }
 
-function Metric({ icon, label, value, tone = 'default' }: { icon: React.ReactNode; label: string; value: string | number; tone?: 'default' | 'success' | 'primary' | 'warning' }) {
-  const colors = { default: 'bg-white/55 text-ink-deep', success: 'bg-success/10 text-success', primary: 'bg-primary/10 text-primary', warning: 'bg-warning/10 text-warning' };
-  return <div className="glass flex min-h-[112px] flex-col justify-between p-4"><div className={`inline-flex h-9 w-9 items-center justify-center rounded-lg ${colors[tone]}`}>{icon}</div><div><div className="text-[11px] text-ink-soft">{label}</div><strong className="mt-1 block font-mono text-lg text-ink-deep">{value}</strong></div></div>;
-}
-
-function GroupPanel({ title, rows }: { title: string; rows: GroupRow[] }) {
-  const maxCount = Math.max(...rows.map((row) => row.count), 1);
-  return <section className="glass overflow-hidden"><div className="border-b border-line/70 px-5 py-4"><h2 className="text-sm font-semibold text-ink-deep">{title}</h2></div>{rows.length === 0 ? <p className="p-5 text-[12px] text-ink-soft">暂无数据</p> : <div className="divide-y divide-line/60">{rows.slice(0, 8).map((row) => <div key={row.name} className="px-5 py-3"><div className="flex items-center justify-between gap-3 text-[12px]"><span className="min-w-0 truncate text-ink-deep">{row.name}</span><span className="shrink-0 font-mono text-ink-soft">{row.count} 台 · {formatMoney(row.cost)}</span></div><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-line/60"><div className="h-full rounded-full bg-primary" style={{ width: `${Math.max(5, (row.count / maxCount) * 100)}%` }} /></div><div className="mt-1 text-[10px] text-ink-soft">其中在库 {row.inStock} 台</div></div>)}</div>}</section>;
+function DetailsTable({ rows }: { rows: AnalysisItem[] }) {
+  const days = (value: number | null) => value === null ? '待核实' : `${value} 天`;
+  return <div className="overflow-x-auto">
+    <table className="data-table w-full tabular-nums [&_small]:block [&_small]:text-ink-soft [&_td]:[overflow-wrap:anywhere] max-sm:[&_th]:px-2! max-sm:[&_td]:px-2!">
+      <thead><tr><th>机器 / SN</th><th>去向及状态</th><th className="hidden lg:table-cell">归属仓 / 供应商</th><th className="hidden lg:table-cell">首次入库距今 / 连续在仓</th><th className="text-right!">采购价</th></tr></thead>
+      <tbody>{rows.map(item => <tr key={item.id}>
+        <td className="[overflow-wrap:anywhere]">{formatProductName(item)}<small>{[item.itemNumber, item.sn].filter(Boolean).join(' · ')}</small>
+          <span className="lg:hidden"><small>{item.warehouseName} · {item.supplierName || '未填写供应商'}</small>
+            <small>首次入库 {item.inboundDays === null ? '待核实' : `${item.inboundDate} · 距今 ${days(item.inboundDays)}`}</small>
+            {item.destination === 'current_stock' && <small>连续在仓 {days(item.daysInWarehouse)}</small>}
+          </span></td>
+        <td>{destinationLabels[item.destination]}<small>{item.customStatusName}</small>
+          {item.destination === 'renting' && <span className={`block text-xs ${item.overdue ? 'text-danger' : 'text-ink-soft'}`}>{item.overdue ? '逾期未还' : '到期日'} {item.dueDate || '待核实'}</span>}</td>
+        <td className="hidden lg:table-cell">{item.warehouseName || '—'}<small>{item.supplierName || '未填写供应商'}</small></td>
+        <td className="hidden lg:table-cell">{days(item.inboundDays)} / {item.destination === 'current_stock' ? days(item.daysInWarehouse) : '—'}<small>{item.inboundDays !== null && item.inboundDate}</small></td>
+        <td className="whitespace-nowrap text-right">{money.format(item.purchasePrice)}</td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
 }

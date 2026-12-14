@@ -109,7 +109,7 @@ async function testRentalWorkspace(call, fixtures) {
   assert.equal(partial.summary.today, 33);
 }
 
-async function testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse }) {
+async function testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse, shiftDate }) {
   const rentalOrderId = groupedAlertOrder.rentalOrderId;
   const detail = () => call('rentals', 'GET', undefined, 200, `?${new URLSearchParams({
     resource: 'order-detail', orderKey: `order:${rentalOrderId}`,
@@ -146,6 +146,7 @@ async function testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOr
   await submit({ returnWarehouseId: '' }, 400);
   await submit({ returnWarehouseId: 'missing-warehouse' }, 400);
   await submit({ returnDate: '2000-01-01' }, 400);
+  await submit({ returnDate: shiftDate(1) }, 400);
   await verifyNoChange();
 
   // Fail the last movement, after the transaction has already processed other machines.
@@ -446,6 +447,9 @@ async function main() {
     };
     deps['@/lib/product-name'] = load('src/lib/product-name.ts', deps);
     deps['@/lib/inventory-status'] = load('src/lib/inventory-status.ts', deps);
+    const { inventoryDestinationSql, stockEligibleSql } = deps['@/lib/inventory-status'];
+    const readPosition = db.prepare(`SELECT ${inventoryDestinationSql()} AS destination,
+      ${stockEligibleSql()} AS eligible, i.warehouseId FROM inventory i WHERE i.sn=? AND i.deleted=0`);
     deps['@/lib/machine-scan'] = load('src/lib/machine-scan.ts', deps);
     deps['@/lib/inventory-query'] = load('src/lib/inventory-query.ts', deps);
     deps['@/lib/inventory-purge'] = load('src/lib/inventory-purge.ts', deps);
@@ -540,6 +544,8 @@ async function main() {
     assert.equal(db.prepare("SELECT COUNT(*) n FROM inventory_movements WHERE movementType='rental_out' AND referenceId=? AND actorId='flow-admin'").get(returnedRental.id).n, 1);
     await call('rentals', 'PATCH', { id: returnedRental.id, action: 'return', returnDate: chinaToday }, 400, '', false);
     await call('rentals', 'PATCH', { id: returnedRental.id, action: 'return', returnDate: chinaToday, returnWarehouseId: 'missing-warehouse' }, 400, '', false);
+    await call('rentals', 'PATCH', { id: returnedRental.id, action: 'return', returnDate: shiftDate(1) }, 400);
+    assert.equal(readPosition.get('RTN-RETURN').destination, 'renting');
     assert.equal(inventory('RTN-RETURN').status, 'renting');
     const returnResult = await call('rentals', 'PATCH', { id: returnedRental.id, action: 'return', returnDate: chinaToday, returnType: '正常归还', returnWarehouseId: targetWarehouse.id });
     assert.equal(returnResult.status, 'returned');
@@ -777,6 +783,11 @@ async function main() {
       buyoutSource: '个人·转介绍', saleOrderNo, depositRefundAmount: 50, depositAppliedAmount: 100,
       depositRetainedAmount: 30, settlementAdjustment: -20, settlementNote: '抵扣其他欠款并留存部分押金',
     });
+    await call('rentals', 'PATCH', {
+      ...buyoutInput(batchItems[1].id, 'FLOW-RENTAL-BUYOUT-FUTURE'), saleDate: shiftDate(1),
+    }, 400);
+    assert.equal(inventory(batchItems[1].sn).status, 'renting');
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM sales_records').get().n, salesBeforeFailedBuyout);
     db.exec("CREATE TRIGGER flow_fail_buyout BEFORE INSERT ON sales_record_items BEGIN SELECT RAISE(ABORT, 'forced buyout item failure'); END");
     await call('rentals', 'PATCH', buyoutInput(batchItems[1].id, 'FLOW-RENTAL-BUYOUT-ROLLBACK'), 500);
     db.exec('DROP TRIGGER flow_fail_buyout');
@@ -801,10 +812,11 @@ async function main() {
     assert.equal(inventory(batchItems[1].sn).status, 'sold');
     const reversalRental = await addRental('RTN-BUYOUT-REVERSAL', shiftDate(5));
     const reversalBuyout = await call('rentals', 'PATCH', {
-      id: reversalRental.id, action: 'buyout', saleDate: chinaToday, sellingPrice: 800, buyerName: '撤销测试客户',
+      id: reversalRental.id, action: 'buyout', sellingPrice: 800, buyerName: '撤销测试客户',
       buyoutSource: '原租赁客户', depositRefundAmount: 100, depositAppliedAmount: 0, depositRetainedAmount: 0,
       saleOrderNo: 'FLOW-RENTAL-BUYOUT-REVERSAL',
     });
+    assert.equal(reversalBuyout.saleDate, chinaToday);
     await call('rentals', 'PATCH', { id: reversalRental.id, action: 'cancel_buyout', reason: '双方撤销买断约定' });
     assert.equal(db.prepare('SELECT status,salesRecordId FROM rental_records WHERE id=?').get(reversalRental.id).status, 'renting');
     assert.equal(inventory('RTN-BUYOUT-REVERSAL').status, 'renting');
@@ -905,8 +917,12 @@ async function main() {
     assert(!resolvedAlerts.items.some((item) => item.id === `after-sale:${afterSale.id}`), 'resolved after-sale must no longer alert');
 
     await testRentalWorkspace(call, { groupedAlertOrder, groupedAlertSns, batchRental, batchItems, originalSn, editedSn, chinaToday });
+    assert.equal(readPosition.get(groupedAlertSns[0]).destination, 'current_stock');
+    assert.equal(readPosition.get(groupedAlertSns[1]).destination, 'renting');
+    assert.equal(readPosition.get(batchItems[1].sn).destination, 'sold');
+    assert.equal(readPosition.get('RTN-BUYOUT-REVERSAL').destination, 'renting');
     await testFixedRentals(call, db, inventory, dueThree, shiftDate(4));
-    await testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse });
+    await testReturnEntireRentalOrder(call, db, inventory, { groupedAlertOrder, chinaToday, mainWarehouse, targetWarehouse, shiftDate });
     await testPostpaidRentalLifecycle(call, inventory, chinaToday, shiftDate, migratedLegacy.rentalOrderId);
 
     token = auth.createSession('flow-manager');
@@ -922,11 +938,18 @@ async function main() {
       sourceWarehouseId: mainWarehouse, targetWarehouseId: targetWarehouse.id, inventoryIds: [inventory('RTN-RETURN').id],
     }, 201);
     await call('transfers', 'PATCH', { id: ownTransfer.id, action: 'approve' }, 403);
+    await call('transfers', 'PATCH', { id: ownTransfer.id, action: 'start_transit' }, 403);
     await call('transfers', 'PATCH', { id: ownTransfer.id, action: 'complete' }, 403);
     await call('transfers', 'POST', {
       sourceWarehouseId: targetWarehouse.id, targetWarehouseId: mainWarehouse, inventoryIds: [inventory('TRF-MACHINE').id],
     }, 403);
     const managerTransfers = await call('transfers', 'GET', undefined);
+    const hiddenMachine = inventory(editedSn);
+    const hiddenPreview = await call('transfers', 'POST', {
+      action: 'preview', sourceWarehouseId: mainWarehouse, inventoryIds: [hiddenMachine.id],
+    });
+    assert.equal(hiddenPreview.items[0].eligible, false);
+    assert.notEqual(hiddenPreview.items[0].sn, hiddenMachine.sn, 'a mismatched source cannot disclose another warehouse SN');
     assert(managerTransfers.some((item) => item.id === ownTransfer.id), 'manager must be able to view the application they submitted');
     assert.equal(inventory('TRF-MACHINE').warehouseId, mainWarehouse);
 
@@ -935,10 +958,34 @@ async function main() {
     assert.equal(db.prepare('SELECT status FROM transfers WHERE id=?').get(rejectedTransfer.id).status, 'rejected');
     assert.equal(inventory('RTN-RETURN').warehouseId, mainWarehouse);
     assert.equal(db.prepare("SELECT COUNT(*) n FROM inventory_movements WHERE referenceType='transfer' AND referenceId=?").get(rejectedTransfer.id).n, 0);
-    await call('transfers', 'PATCH', { id: ownTransfer.id, action: 'approve' });
+    await call('transfers', 'POST', {
+      action: 'complete', sourceWarehouseId: mainWarehouse, targetWarehouseId: targetWarehouse.id,
+      inventoryIds: [inventory('RTN-RETURN').id],
+    }, 400);
+    const advance = (action, status = 200) => call('transfers', 'PATCH', { id: ownTransfer.id, action }, status);
+    const movements = () => db.prepare(`SELECT movementType FROM inventory_movements
+      WHERE referenceType='transfer' AND referenceId=? ORDER BY rowid`).pluck().all(ownTransfer.id);
+    const reserved = { destination: 'current_stock', eligible: 0, warehouseId: mainWarehouse };
+    assert.deepEqual(readPosition.get('TRF-MACHINE'), reserved);
+    await advance('complete', 400);
+    await advance('start_transit', 400);
+    await advance('approve');
     assert.equal(db.prepare('SELECT status FROM transfers WHERE id=?').get(ownTransfer.id).status, 'approved');
-    await call('transfers', 'PATCH', { id: ownTransfer.id, action: 'start_transit' });
-    const completed = await call('transfers', 'PATCH', { id: ownTransfer.id, action: 'complete' });
+    assert.deepEqual(readPosition.get('TRF-MACHINE'), reserved);
+    await advance('complete', 400);
+    db.exec("CREATE TRIGGER flow_fail_dispatch BEFORE INSERT ON inventory_movements WHEN NEW.movementType='transfer_out' BEGIN SELECT RAISE(ABORT, 'forced dispatch failure'); END");
+    await advance('start_transit', 400);
+    assert.deepEqual(readPosition.get('TRF-MACHINE'), reserved);
+    assert.deepEqual(movements(), []);
+    db.exec('DROP TRIGGER flow_fail_dispatch');
+    await advance('start_transit');
+    await advance('start_transit', 400);
+    await advance('cancel', 400);
+    assert.deepEqual(readPosition.get('TRF-MACHINE'), { ...reserved, destination: 'in_transit' });
+    assert.deepEqual(movements(), ['transfer_out']);
+    const completed = await advance('complete');
+    await advance('complete', 400);
+    assert.deepEqual(readPosition.get('TRF-MACHINE'), { destination: 'current_stock', eligible: 1, warehouseId: targetWarehouse.id });
     assert.equal(completed.action, 'complete');
     assert.equal(db.prepare('SELECT status FROM transfers WHERE id=?').get(ownTransfer.id).status, 'completed');
     assert.equal(inventory('TRF-MACHINE').warehouseId, targetWarehouse.id);
@@ -961,6 +1008,7 @@ async function main() {
       inventoryId: inventory('RTN-AFTERSALE').id, resolutionType: 'exchange', returnTrackingNo: 'SF-FLOW-EXCHANGE-001',
     }, 201);
     await call('after-sales', 'PATCH', { id: replacementAlertOrder.id, action: 'receive' });
+    assert.equal(readPosition.get('RTN-AFTERSALE').destination, 'after_sale');
     db.prepare('UPDATE after_sale_records SET receivedAt=? WHERE id=?').run(oldReceivedAt, replacementAlertOrder.id);
     const exchangeAlertTitle = async () => (await call('alerts', 'GET', undefined)).items.find(
       item => item.id === `after-sale:${replacementAlertOrder.id}`,
@@ -971,6 +1019,11 @@ async function main() {
       expectedReplacementInventoryId: null,
     });
     assert.match(await exchangeAlertTitle(), /SF-FLOW-EXCHANGE-001.*待发替换机/);
+    const replacementPreview = await call('transfers', 'POST', {
+      action: 'preview', sourceWarehouseId: targetWarehouse.id, inventoryIds: [inventory('TRF-MACHINE').id],
+    });
+    assert.equal(replacementPreview.items[0].eligible, false);
+    assert.match(replacementPreview.items[0].reason, /预留/);
 
     assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
     assert.deepEqual(db.pragma('foreign_key_check'), []);

@@ -52,8 +52,12 @@ async function run() {
     const skuDisplay = load('src/lib/sku-display.ts');
     const movementLabels = load('src/lib/inventory-movement-labels.ts');
     const machineScan = load('src/lib/machine-scan.ts');
-    const inventoryQuery = load('src/lib/inventory-query.ts', { '@/lib/machine-scan': machineScan });
+    const inventoryQuery = load('src/lib/inventory-query.ts', { '@/lib/machine-scan': machineScan, '@/lib/inventory-status': status });
     const base = { '@/lib/db': database, '@/lib/auth': auth, '@/lib/api-helpers': helpers, '@/lib/inventory-query': inventoryQuery, '@/lib/inventory-status': status };
+    base['@/lib/workbook-access'] = load('src/lib/workbook-access.ts');
+    base['@/lib/inventory-status-actions'] = load('src/lib/inventory-status-actions.ts', base);
+    base['@/lib/inventory-analysis'] = load('src/lib/inventory-analysis.ts');
+    base['@/lib/inventory-destinations'] = load('src/lib/inventory-destinations.ts');
     const routes = {
       users: load('src/app/api/users/route.ts', base),
       login: load('src/app/api/auth/login/route.ts', base),
@@ -98,12 +102,18 @@ async function run() {
     assert.equal((await auth.getCurrentUser()).role, 'viewer');
     const inventory = await call(routes.inventory.GET, '/api/inventory?page=1&pageSize=10', 200);
     assert.equal(inventory.items.some(item => item.id === 'viewer_inventory'), true, 'viewer must see an unassigned warehouse');
+    assert.equal(inventory.canViewAmount, false);
+    assert(!Object.hasOwn(inventory, 'matchedCost'));
+    assert(!Object.hasOwn(inventory.stats, 'inStockCost'));
+    assert(!Object.hasOwn(inventory.stats, 'customCost'));
+    assert(inventory.items.every(item => !Object.hasOwn(item, 'purchasePrice') && !Object.hasOwn(item, 'profit')));
     const filtered = await call(routes.inventory.GET, '/api/inventory?warehouseId=warehouse_viewer_second', 200);
     assert.equal(filtered.items.some(item => item.id === 'viewer_inventory'), true);
     const details = await call(routes.inventoryEdit.GET, '/api/inventory/edit?inventoryId=viewer_inventory', 200);
     assert(details, 'viewer can read the inventory detail');
     await call(routes.analysis.GET, '/api/inventory/analysis?warehouseId=warehouse_viewer_second', 403);
     const lookup = await call(routes.lookup.GET, '/api/inventory/lookup?context=inventory&q=QA-VIEWER-SN', 200);
+    assert(lookup.items.every(item => !Object.hasOwn(item, 'originalPurchasePrice') && !Object.hasOwn(item, 'purchasePrice')));
     assert(lookup.items?.some(item => item.id === 'viewer_inventory'));
     await call(routes.lookup.GET, '/api/inventory/lookup?context=transfer', 403);
     await call(routes.lookup.GET, '/api/inventory/lookup?context=movements', 403);
@@ -112,6 +122,7 @@ async function run() {
     assert(warehouses.every(item => !Object.hasOwn(item, 'address') && !Object.hasOwn(item, 'remark')));
     await call(routes.warehouses.GET, '/api/warehouses?resource=transfer-targets', 403);
     const movement = await call(routes.movements.GET, '/api/inventory/movements?inventoryId=viewer_inventory', 200);
+    assert(movement.items.every(item => !Object.hasOwn(item, 'snapshot')));
     assert(movement.items.some(item => item.id === 'viewer_movement'));
     await call(routes.movements.GET, '/api/inventory/movements', 403);
     await call(routes.movements.GET, '/api/inventory/movements?inventoryId=viewer_inventory&format=csv', 403);

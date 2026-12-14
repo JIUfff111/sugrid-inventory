@@ -16,7 +16,7 @@ const Loading = () => <div className="flex min-h-40 items-center justify-center 
 const workspaceRoutes: Record<string, { id: string; label: string; Component: ComponentType }> = {
   '/': { id: 'home', label: '首页', Component: dynamic(() => import('@/app/page'), { loading: Loading }) },
   '/orders': { id: 'orders', label: '采购订单', Component: dynamic(() => import('@/app/orders/page'), { loading: Loading }) },
-  '/inventory': { id: 'inventory', label: '在库清单', Component: dynamic(() => import('@/app/inventory/page'), { loading: Loading }) },
+  '/inventory': { id: 'inventory', label: '库存清单', Component: dynamic(() => import('@/app/inventory/page'), { loading: Loading }) },
   '/inventory/analysis': { id: 'inventory-analysis', label: '库存分析', Component: dynamic(() => import('@/app/inventory/analysis/page'), { loading: Loading }) },
   '/suppliers': { id: 'suppliers', label: '供应商', Component: dynamic(() => import('@/app/suppliers/page'), { loading: Loading }) },
   '/sales/out': { id: 'sales-out', label: '销售出库', Component: dynamic(() => import('@/app/sales/out/page'), { loading: Loading }) },
