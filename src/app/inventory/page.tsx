@@ -6,14 +6,14 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { type CSSProperties, FormEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, FormEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import CustomSelect from '@/components/CustomSelect';
 import BusinessDialog from '@/components/BusinessDialog';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import MachineSearchInput from '@/components/MachineSearchInput';
 import InventoryStatusDialog, { type InventoryStatusDefinition, type InventoryStatusRecord } from '@/components/InventoryStatusDialog';
-import { WorkspaceSection, useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
+import { InventoryNavigationContext, WorkspaceSection, useWorkspace, useWorkspaceDirty } from '@/components/WorkspaceContext';
 import InventoryMovementTimeline from '@/components/InventoryMovementTimeline';
 import InventoryPurgeDialog from '@/components/InventoryPurgeDialog';
 import { useInventoryLabelPrinter } from '@/components/InventoryLabelPrint';
@@ -26,7 +26,7 @@ import {
 } from './InventoryFields';
 import { destinationLabels } from '@/lib/inventory-destinations';
 import {
-  buildInventoryQueryParams, readInventoryListQuery, BUSINESS_OPTIONS, EMPTY_FILTERS,
+  buildInventoryQueryParams, readInventoryListQuery, inventoryAnalysisHref, inventoryNavigationTarget, BUSINESS_OPTIONS, EMPTY_FILTERS,
   PRIMARY_DESTINATIONS, OTHER_DESTINATIONS, type InventoryFilters,
 } from './inventoryListQuery';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
@@ -294,6 +294,7 @@ function productName(item: Pick<InventoryItem, 'brand' | 'model' | 'year'>) {
 export default function InventoryPage() {
   const router = useRouter();
   const { active, searchParams, user } = useWorkspace();
+  const { setQuery: setInventoryQuery } = useContext(InventoryNavigationContext);
   const isViewer = user?.role === 'viewer';
   const { printLabels, printing, printPortal } = useInventoryLabelPrinter();
   const [activeWorkspace, setActiveWorkspace] = useState<'list' | 'transfers'>('list');
@@ -303,8 +304,7 @@ export default function InventoryPage() {
   const [matchedCost, setMatchedCost] = useState<number | null>(null);
   const [total, setTotal] = useState(0);
   const [initialQuery] = useState(() => readInventoryListQuery(searchParams));
-  const lastQuery = useRef(searchParams.toString());
-  const restoreScrollTop = useRef<number | null>(Number(searchParams.get('scrollTop')) || null);
+  const [restoreScrollTop, setRestoreScrollTop] = useState<number | null>(null);
   const [page, setPage] = useState(initialQuery.page);
   const [pageSize, setPageSize] = useState(initialQuery.pageSize);
   const [pageJump, setPageJump] = useState(String(initialQuery.page));
@@ -406,7 +406,8 @@ export default function InventoryPage() {
     if (!Number.isFinite(requested)) { setPageJump(String(page)); return; }
     setPage(Math.min(totalPages, Math.max(1, requested)));
   };
-  useWorkspaceDirty(Boolean((selected && remark !== (selected.remark || '')) || (machineEditOpen && machineEditDirty)));
+  const editingMachine = Boolean((selected && remark !== (selected.remark || '')) || (machineEditOpen && machineEditDirty));
+  useWorkspaceDirty(editingMachine);
 
   useEffect(() => {
     const view = searchParams.get('view');
@@ -419,14 +420,16 @@ export default function InventoryPage() {
     if (view === 'movements') router.replace('/inventory', { scroll: false });
   }, [isViewer, router, searchParams]);
 
-  useEffect(() => {
-    // 工作区重新激活时保留用户后续操作，只有新传入的查询才重置清单。
-    const query = searchParams.toString();
-    if (lastQuery.current === query) return;
-    lastQuery.current = query;
-    if (!query || searchParams.has('view')) return;
-    const next = readInventoryListQuery(searchParams);
-    restoreScrollTop.current = Math.max(0, Number(searchParams.get('scrollTop')) || 0);
+  useLayoutEffect(() => {
+    if (active && activeWorkspace === 'list') setInventoryQuery(currentListQuery);
+  }, [active, activeWorkspace, currentListQuery, setInventoryQuery]);
+
+  // Read the latest local filters only on navigation, never on a local filter edit.
+  const applyNavigation = useEffectEvent((params: URLSearchParams) => {
+    const next = inventoryNavigationTarget(params, currentListQuery);
+    setRestoreScrollTop(next || params.has('scrollTop') ? Math.max(0, Number(params.get('scrollTop')) || 0) : null);
+    if (!next) return;
+    setLoading(true);
     setFocusedInventoryId(next.inventoryId);
     serialSearchTokens.current = next.serials;
     setSerialSearchList(next.serials);
@@ -442,8 +445,11 @@ export default function InventoryPage() {
     setCustomStatusIds(next.customStatusIds);
     setPageSize(next.pageSize);
     setPage(next.page);
-    setSelected(null);
-  }, [searchParams]);
+    if (!editingMachine && !savingMachineEdit && !savingRemark) setSelected(null);
+  });
+  useLayoutEffect(() => {
+    if (active) applyNavigation(searchParams);
+  }, [active, searchParams]);
 
   const selectWorkspace = (workspace: 'list' | 'transfers') => {
     if (isViewer && workspace === 'transfers') return;
@@ -672,13 +678,13 @@ export default function InventoryPage() {
   }, [active, activeWorkspace, currentListQuery, page, search, configSearch, reloadKey, isViewer]);
 
   useLayoutEffect(() => {
-    if (!active || loading || restoreScrollTop.current === null) return;
+    if (!active || activeWorkspace !== 'list' || loading || restoreScrollTop === null) return;
     const container = resultsRef.current?.closest<HTMLElement>('[data-workspace-id="inventory"]');
     if (container) {
-      container.scrollTop = restoreScrollTop.current;
-      restoreScrollTop.current = null;
+      container.scrollTop = restoreScrollTop;
+      setRestoreScrollTop(null);
     }
-  }, [active, loading, items]);
+  }, [active, activeWorkspace, loading, restoreScrollTop]);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -1365,7 +1371,7 @@ export default function InventoryPage() {
         {!isViewer && activeWorkspace === 'list' && (
           <button type="button" onClick={() => {
             const scrollTop = resultsRef.current?.closest('[data-workspace-id="inventory"]')?.scrollTop || 0;
-            router.push(`/inventory/analysis?${currentListQuery}&scrollTop=${Math.round(scrollTop)}`, { scroll: false });
+            router.push(inventoryAnalysisHref(currentListQuery, scrollTop), { scroll: false });
           }} className="btn-ghost inline-flex items-center gap-1.5 text-xs"><BarChart3 className="h-4 w-4" />库存分析</button>
         )}
       </header>

@@ -1,7 +1,10 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useState } from 'react';
+import { InventoryNavigationContext } from '@/components/WorkspaceContext';
+import { inventoryListHref } from './inventory/inventoryListQuery';
+import { destinationLabels } from '@/lib/inventory-destinations';
 import {
   AlertTriangle,
   ArrowRight,
@@ -71,6 +74,8 @@ const money = (value: number) => `¥${value.toLocaleString('zh-CN', { maximumFra
 const dateText = (value: string) => value?.slice(0, 10) || '-';
 
 export default function HomePage() {
+  const { query: inventoryQuery } = useContext(InventoryNavigationContext);
+  const destination = new URLSearchParams(inventoryQuery).get('status');
   const [payload, setPayload] = useState<DashboardPayload>(EMPTY_PAYLOAD);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -330,8 +335,8 @@ export default function HomePage() {
               <h2 className="text-[15px] font-semibold text-ink-deep">当前库存</h2>
               <p className="mt-1 text-[12px] text-ink-soft">在库数量与采购成本快照</p>
             </div>
-            <Link href="/inventory" className="inline-flex items-center gap-1 text-[12px] font-medium text-primary">
-              查看库存清单 <ArrowRight className="h-3.5 w-3.5" />
+            <Link href={inventoryListHref(inventoryQuery)} className="inline-flex items-center gap-1 text-[12px] font-medium text-primary">
+              查看库存清单{destination && ` · ${destinationLabels[destination]}`} <ArrowRight className="h-3.5 w-3.5" />
             </Link>
           </div>
           <dl className="mt-4 grid grid-cols-2 divide-x divide-line/70">

@@ -6,11 +6,12 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import TopNav from '@/components/TopNav';
 import { TabBar, type Tab } from '@/components/TabBar';
 import ConfirmDialog from '@/components/ConfirmDialog';
-import { WorkspaceProvider } from '@/components/WorkspaceContext';
+import { InventoryNavigationContext, WorkspaceProvider } from '@/components/WorkspaceContext';
 import { canVisit, type SessionUser } from '@/lib/access';
 import { canAccessWorkbooks } from '@/lib/workbook-access';
 import { LoaderCircle, RefreshCw, WifiOff } from 'lucide-react';
 import { clearWorkbookView } from './data/workbook-view-position';
+import { inventoryListHref } from './inventory/inventoryListQuery';
 
 const Loading = () => <div className="flex min-h-40 items-center justify-center text-sm text-ink-soft"><LoaderCircle className="mr-2 h-4 w-4 animate-spin" />正在加载…</div>;
 const workspaceRoutes: Record<string, { id: string; label: string; Component: ComponentType }> = {
@@ -80,6 +81,8 @@ function StandaloneWorkbookHost({ user, href }: { user: SessionUser; href: strin
 function WorkspaceHost({ user, pathname, href, testMode, children }: { user: SessionUser; pathname: string; href: string; testMode: boolean; children: ReactNode }) {
   const router = useRouter();
   const [tabs, setTabs] = useState<Tab[]>([]);
+  const [inventoryQuery, setInventoryQuery] = useState('');
+  const inventoryNavigation = useMemo(() => ({ query: inventoryQuery, setQuery: setInventoryQuery }), [inventoryQuery]);
   const [visited, setVisited] = useState<Set<string>>(() => new Set());
   const [hydrated, setHydrated] = useState(false);
   const [dirtyTabs, setDirtyTabs] = useState<Record<string, Record<string, boolean>>>({});
@@ -92,6 +95,10 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   const hasWorkbookAccess = canAccessWorkbooks(user);
   const activeRoute = workspaceRoutes[pathname];
   const activeId = activeRoute?.id || '';
+  const navigationTabs = tabs.map(tab => {
+    if (tab.id !== 'inventory' || !inventoryQuery || new URL(tab.href, 'http://workspace.local').searchParams.has('view')) return tab;
+    return { ...tab, href: inventoryListHref(inventoryQuery) };
+  });
   const onDirtyChange = useCallback((id: string, source: string, dirty: boolean) => setDirtyTabs(current => {
     if (!!current[id]?.[source] === dirty) return current;
     return { ...current, [id]: { ...current[id], [source]: dirty } };
@@ -142,6 +149,7 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   const closeTab = (id: string) => {
     if (tabs.find(tab => tab.id === id)?.pinned) return;
     if (id === 'data') clearWorkbookView(user.id, null);
+    if (id === 'inventory') setInventoryQuery('');
     const remaining = tabs.filter(tab => tab.id !== id);
     const index = tabs.findIndex(tab => tab.id === id);
     if (id === activeId) { closingId.current = id; closingHref.current = href; }
@@ -151,7 +159,8 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
     setPendingClose(null);
     if (id === activeId) {
       const fallback = user.role === 'admin' ? '/' : canVisit(user.role, '/inventory', user.canViewInventory ?? true) ? '/inventory' : '/settings/account';
-      const target = (remaining[index] || remaining[index - 1] || remaining[0])?.href || fallback;
+      const nextTab = remaining[index] || remaining[index - 1] || remaining[0];
+      const target = navigationTabs.find(tab => tab.id === nextTab?.id)?.href || fallback;
       if (!remaining.length && target === href && activeRoute) {
         closingId.current = null;
         closingHref.current = null;
@@ -162,17 +171,22 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
     }
   };
 
-  return <>
-    <div data-workspace-fullscreen-chrome="nav" className="contents"><TopNav user={user} workbookHref={tabs.find(tab => tab.id === 'data')?.href} /></div>
+  return <InventoryNavigationContext.Provider value={inventoryNavigation}>
+    <div data-workspace-fullscreen-chrome="nav" className="contents"><TopNav user={user} workbookHref={tabs.find(tab => tab.id === 'data')?.href} inventoryQuery={inventoryQuery} /></div>
     {testMode && <div data-workspace-fullscreen-chrome="qa" role="status" className="flex h-6 items-center justify-center border-y border-primary/15 bg-primary/8 px-3 text-[11px] font-medium text-primary">隔离测试库 · 此处录入不会写入正式数据库</div>}
-    <div data-workspace-fullscreen-chrome="tabs" className="contents"><TabBar tabs={tabs} activeTabId={activeId} dirtyIds={dirtyIds} onTabClose={id => dirtyIds.has(id) ? setPendingClose(id) : closeTab(id)} /></div>
+    <div data-workspace-fullscreen-chrome="tabs" className="contents"><TabBar tabs={navigationTabs} activeTabId={activeId} dirtyIds={dirtyIds} onTabClose={id => dirtyIds.has(id) ? setPendingClose(id) : closeTab(id)} /></div>
     <main data-workspace-fullscreen-main className={`relative overflow-hidden ${tabs.length ? (testMode ? 'h-[calc(100dvh-124px)]' : 'h-[calc(100dvh-100px)]') : (testMode ? 'h-[calc(100dvh-80px)]' : 'h-[calc(100dvh-56px)]')}`}>
-      {tabs.filter(tab => visited.has(tab.id)).map(tab => <WorkspaceSlot key={`${tab.id}:${instances[tab.id] || 0}`} tab={tab} active={tab.id === activeId} user={user} onDirtyChange={onDirtyChange} />)}
+      {tabs.filter(tab => visited.has(tab.id)).map(tab => {
+        // An Activity can resume before the effect that updates its cached tab URL.
+        const active = tab.id === activeId;
+        const currentTab = active && (tab.id === 'inventory' || tab.id === 'inventory-analysis') ? { ...tab, href } : tab;
+        return <WorkspaceSlot key={`${tab.id}:${instances[tab.id] || 0}`} tab={currentTab} active={active} user={user} onDirtyChange={onDirtyChange} />;
+      })}
       {!activeRoute && <div className="h-full overflow-y-auto px-4 py-6">{children}</div>}
       {activeRoute && (!hydrated || !visited.has(activeId)) && <Loading />}
     </main>
     <ConfirmDialog isOpen={pendingClose !== null} title="关闭未保存的标签？" message="此标签内有未提交内容，关闭后将放弃这些修改。" cancelText="继续编辑" confirmText="关闭并放弃" danger onCancel={() => setPendingClose(null)} onConfirm={() => { if (pendingClose) closeTab(pendingClose); }} />
-  </>;
+  </InventoryNavigationContext.Provider>;
 }
 
 function AuthenticatedLayout({ children }: { children: ReactNode }) {

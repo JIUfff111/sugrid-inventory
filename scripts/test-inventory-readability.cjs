@@ -60,6 +60,41 @@ test('the searchable menu preserves personal pin order, stocked inactive statuse
 });
 
 const query = load('src/app/inventory/inventoryListQuery.ts');
+test('the dashboard resumes an open rental list, and analysis returns all applied filters and position', () => {
+  assert.equal(query.inventoryListHref(''), '/inventory?status=current_stock');
+  const input = new URLSearchParams('status=renting&page=2&pageSize=50&warehouseId=W&sn=01&sn=02&customStatusId=A&customStatusId=B&business=paused&brand=甲&configSearch=E490');
+  const state = query.readInventoryListQuery(input);
+  const applied = query.buildInventoryQueryParams(state).toString();
+  const homeTarget = new URL(query.inventoryListHref(applied), 'http://workspace.local');
+  assert.equal(homeTarget.pathname, '/inventory');
+  assert.deepEqual(query.readInventoryListQuery(homeTarget.searchParams), state);
+  assert.equal(query.inventoryNavigationTarget(homeTarget.searchParams, applied), null);
+  assert.equal(query.inventoryNavigationTarget(new URLSearchParams('view=transfers'), applied), null);
+  const analysisTarget = new URL(query.inventoryAnalysisHref(applied, 384.7), homeTarget);
+  assert.equal(analysisTarget.pathname, '/inventory/analysis');
+  assert.equal(analysisTarget.searchParams.get('scrollTop'), '385');
+  assert.deepEqual(query.readInventoryListQuery(analysisTarget.searchParams), state);
+  assert.equal(query.inventoryNavigationTarget(analysisTarget.searchParams, applied), null);
+  assert.deepEqual(query.inventoryNavigationTarget(analysisTarget.searchParams, 'status=sold'), state);
+});
+
+test('reopening the same order or rental machine restores all destinations after a local stock filter', () => {
+  const inventoryId = '旧机+01/A & B';
+  const link = new URL(query.inventoryMachineHref(inventoryId), 'http://workspace.local');
+  const target = query.readInventoryListQuery(link.searchParams);
+  assert.equal(link.searchParams.get('status'), 'all');
+  assert.equal(target.inventoryId, inventoryId);
+  const first = query.buildInventoryQueryParams(target).toString();
+  assert.equal(query.inventoryNavigationTarget(link.searchParams, first), null);
+  const changed = query.buildInventoryQueryParams({ ...target, status: 'current_stock', page: 2 }).toString();
+  assert.deepEqual(query.inventoryNavigationTarget(link.searchParams, changed), target);
+  assert.deepEqual(query.inventoryNavigationTarget(new URLSearchParams({ inventoryId }), changed), target);
+  for (const page of ['orders', 'rental']) {
+    const source = fs.readFileSync(path.join(root, `src/app/${page}/page.tsx`), 'utf8');
+    assert.match(source, /href=\{inventoryMachineHref\(\w+\.inventoryId\)\}/);
+  }
+});
+
 test('list, analysis and export share all conditions including repeated status and SN fields', () => {
   const raw = new URLSearchParams('status=external&business=sales&customStatusId=1&customStatusId=2&sn=012&sn=ABC&configSearch=E490&page=3&pageSize=50&scrollTop=245');
   for (const key of Object.keys(query.EMPTY_FILTERS)) raw.set(key, `筛选 ${key}`);

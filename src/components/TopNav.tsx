@@ -9,6 +9,7 @@ import { useRouter } from "next/navigation";
 import { canVisit, type SessionUser } from "@/lib/access";
 import { canAccessWorkbooks } from "@/lib/workbook-access";
 import AlertCenter from '@/components/AlertCenter';
+import { inventoryAnalysisHref, inventoryListHref } from '@/app/inventory/inventoryListQuery';
 
 interface NavItem {
   label: string;
@@ -75,7 +76,7 @@ const NAV: NavItem[] = [
   },
 ];
 
-export default function TopNav({ user, workbookHref }: { user: SessionUser; workbookHref?: string }) {
+export default function TopNav({ user, workbookHref, inventoryQuery = '' }: { user: SessionUser; workbookHref?: string; inventoryQuery?: string }) {
   const router = useRouter();
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
@@ -90,6 +91,18 @@ export default function TopNav({ user, workbookHref }: { user: SessionUser; work
     } catch { setLogoutError('退出失败，请检查连接后重试'); } finally { setLoggingOut(false); }
   }
   const pathname = usePathname();
+  const analysisQuery = pathname === '/inventory' ? inventoryQuery : '';
+  function menuHref(path: string) {
+    if (path === '/inventory') return inventoryListHref(inventoryQuery);
+    if (path === '/inventory/analysis') return inventoryAnalysisHref(analysisQuery);
+    return path;
+  }
+  function openAnalysis(event: { preventDefault: () => void }) {
+    const inventory = document.querySelector('[data-workspace-id="inventory"][data-workspace-active="true"]');
+    if (!inventory) return;
+    event.preventDefault();
+    router.push(inventoryAnalysisHref(analysisQuery, inventory.scrollTop), { scroll: false });
+  }
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
   const [hoveredDropdown, setHoveredDropdown] = useState<string | null>(null);
   const [menuPosition, setMenuPosition] = useState({ left: 12, top: 56 });
@@ -342,7 +355,8 @@ export default function TopNav({ user, workbookHref }: { user: SessionUser; work
                         {children.map((child) => (
                           <Link
                             key={child.href}
-                            href={child.href}
+                            href={menuHref(child.href)}
+                            onNavigate={child.href === '/inventory/analysis' && analysisQuery ? openAnalysis : undefined}
                             role="menuitem"
                             className={`flex items-center gap-3 px-4 py-2.5 text-[13px] hover:bg-white/60 transition-colors
                               ${pathname === child.href ? 'text-primary font-medium' : 'text-ink'}`}

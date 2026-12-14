@@ -7,6 +7,7 @@
 import { useCallback, useRef, useState, useEffect } from 'react';
 import { Plus, Search, Package, FileText, ArrowLeft, Pencil, Trash2, RefreshCw, CheckCircle2, Check, X, Shuffle, AlertTriangle, ChevronDown, ChevronUp, ChevronLeft, ChevronRight } from 'lucide-react';
 import Link from 'next/link';
+import { inventoryMachineHref } from '../inventory/inventoryListQuery';
 import SKUSelector, { SelectedConfig } from '@/components/SKUSelector';
 import CustomSelect from '@/components/CustomSelect';
 import BatchInput from '@/components/BatchInput';
@@ -582,7 +583,7 @@ export default function OrdersPage() {
                             <span className="max-w-full break-all rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-ink-deep">SN {item.sn || '未记录'}</span>
                             {item.itemNumber && <span className="max-w-full break-all rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-ink-deep">编号 {item.itemNumber}</span>}
                             {item.inventoryId && (
-                              <Link href={`/inventory?inventoryId=${encodeURIComponent(item.inventoryId)}`} className="rounded-md bg-success/10 px-2 py-1 text-[11px] font-medium text-success hover:underline">
+                              <Link href={inventoryMachineHref(item.inventoryId)} className="rounded-md bg-success/10 px-2 py-1 text-[11px] font-medium text-success hover:underline">
                                 查看库存记录{item.inventoryWarehouseName ? ` · ${item.inventoryWarehouseName}` : ''}
                               </Link>
                             )}

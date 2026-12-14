@@ -3,6 +3,7 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarPlus, ChevronLeft, ChevronRight, CircleDollarSign, Copy, Laptop, List, MessageSquareText, Pencil, Plus, RotateCcw, Search, X } from 'lucide-react';
 import Link from 'next/link';
+import { inventoryMachineHref } from '../inventory/inventoryListQuery';
 import CustomSelect, { SelectOption } from '@/components/CustomSelect';
 import BusinessDialog from '@/components/BusinessDialog';
 import MachineSearchInput from '@/components/MachineSearchInput';
@@ -901,7 +902,7 @@ export default function RentalPage() {
               <DetailValue label="累计约定租金" value={money(selectedRental.cumulativeRentalAmount ?? selectedRental.rentalTotalPrice)} />
               {selectedRental.status === 'renting' && <DetailValue label="当前押金" value={money(selectedRental.deposit)} />}
             </dl>
-            {selectedRental.status === 'returned' && <div className="mt-3 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-900"><b>实际归还 {selectedRental.returnDate || '历史未记录'}</b><p className="mt-0.5 text-xs">{selectedRental.returnType || '归还方式未记录'} · 接收仓库：{warehouses.find(item => item.id === returnedTo)?.name || returnedTo || '历史未记录'}</p>{selectedRental.currentInventorySn && <Link href={`/inventory?inventoryId=${encodeURIComponent(selectedRental.inventoryId)}`} className="mt-1 inline-block text-xs font-medium text-primary hover:underline">在库存中查看这台机器{selectedRental.currentInventorySn !== selectedRental.sn ? ` · ${selectedRental.currentInventorySn}` : ''}</Link>}</div>}
+            {selectedRental.status === 'returned' && <div className="mt-3 rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-900"><b>实际归还 {selectedRental.returnDate || '历史未记录'}</b><p className="mt-0.5 text-xs">{selectedRental.returnType || '归还方式未记录'} · 接收仓库：{warehouses.find(item => item.id === returnedTo)?.name || returnedTo || '历史未记录'}</p>{selectedRental.currentInventorySn && <Link href={inventoryMachineHref(selectedRental.inventoryId)} className="mt-1 inline-block text-xs font-medium text-primary hover:underline">在库存中查看这台机器{selectedRental.currentInventorySn !== selectedRental.sn ? ` · ${selectedRental.currentInventorySn}` : ''}</Link>}</div>}
           </section>
           <details className="rounded-lg border border-line bg-white p-3"><summary className="cursor-pointer text-sm font-semibold">费用明细</summary>
             <dl className="mt-3 grid grid-cols-2 gap-3"><DetailValue label="原始计费方式" value={billingLabel(selectedRental.rentalType)} /><DetailValue label="初始约定租金" value={money(selectedRental.rentalTotalPrice)} /><DetailValue label="续租费用累计" value={money(selectedRental.renewalTotal || 0)} /><DetailValue label={selectedRental.status === 'renting' ? '当前押金' : '租赁记录押金'} value={money(selectedRental.deposit)} /></dl>

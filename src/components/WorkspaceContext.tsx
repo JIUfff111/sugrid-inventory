@@ -16,6 +16,11 @@ const fallbackActiveRef = { current: true };
 const fallback: WorkspaceValue = { active: true, href: '/', searchParams: new URLSearchParams(), user: null, activeRef: fallbackActiveRef, ownerActiveRef: fallbackActiveRef, setDirty: () => {} };
 const WorkspaceContext = createContext<WorkspaceValue>(fallback);
 
+// Only the active account's open inventory tab owns the applied list filters.
+export const InventoryNavigationContext = createContext<{ query: string; setQuery: (query: string) => void }>({
+  query: '', setQuery: () => {},
+});
+
 export function WorkspaceProvider({ active, href, user, setDirty, children }: { active: boolean; href: string; user: SessionUser; setDirty: WorkspaceValue['setDirty']; children: ReactNode }) {
   const activeRef = useRef(active);
   useLayoutEffect(() => { activeRef.current = active; }, [active]);

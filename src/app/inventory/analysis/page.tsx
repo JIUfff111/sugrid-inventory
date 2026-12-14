@@ -61,11 +61,13 @@ export default function InventoryAnalysisPage() {
   const { searchParams } = useWorkspace();
   const params = new URLSearchParams(searchParams);
   if (!params.has('status')) params.set('status', readInventoryListQuery(params).status);
+  const returnHref = `/inventory?${params}`;
+  params.delete('scrollTop');
   const query = params.toString();
-  return <AnalysisWorkspace key={query} query={query} />;
+  return <AnalysisWorkspace key={query} query={query} returnHref={returnHref} />;
 }
 
-function AnalysisWorkspace({ query }: { query: string }) {
+function AnalysisWorkspace({ query, returnHref }: { query: string; returnHref: string }) {
   const { active } = useWorkspace();
   const [data, setData] = useState<AnalysisData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -143,7 +145,7 @@ function AnalysisWorkspace({ query }: { query: string }) {
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           {drill ? <button className="inline-flex items-center gap-1 text-primary" onClick={() => setDrill(null)}><ArrowLeft size={14} />返回分析</button>
-            : <Link className="inline-flex items-center gap-1 text-primary" href={`/inventory?${query}`} scroll={false}><ArrowLeft size={14} />返回库存清单</Link>}
+            : <Link className="inline-flex items-center gap-1 text-primary" href={returnHref} scroll={false}><ArrowLeft size={14} />返回库存清单</Link>}
           <h1 ref={header} tabIndex={-1} className="mt-1 text-xl font-bold [overflow-wrap:anywhere]">{drill ? `${drill.label} · 机器明细` : '库存分析'}</h1>
         </div>
         <div className="flex flex-wrap gap-2">

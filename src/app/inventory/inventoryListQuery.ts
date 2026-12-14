@@ -79,3 +79,25 @@ export function buildInventoryQueryParams(input: ReturnType<typeof readInventory
   });
   return params;
 }
+
+export function inventoryMachineHref(inventoryId: string) {
+  return `/inventory?${new URLSearchParams({ status: 'all', inventoryId })}`;
+}
+
+export function inventoryListHref(query: string) {
+  return `/inventory?${query || 'status=current_stock'}`;
+}
+
+export function inventoryAnalysisHref(query: string, scrollTop?: number) {
+  if (!query) return '/inventory/analysis';
+  const params = new URLSearchParams(query);
+  if (scrollTop !== undefined) params.set('scrollTop', String(Math.max(0, Math.round(scrollTop))));
+  return `/inventory/analysis?${params}`;
+}
+
+// A repeated machine link can have the same URL but a different applied destination.
+export function inventoryNavigationTarget(params: URLSearchParams, appliedQuery: string) {
+  if (!params.size || params.has('view')) return null;
+  const next = readInventoryListQuery(params);
+  return buildInventoryQueryParams(next).toString() === appliedQuery ? null : next;
+}
