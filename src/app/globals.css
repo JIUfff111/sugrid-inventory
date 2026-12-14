@@ -291,19 +291,90 @@ body {
 .data-table tbody tr:hover td {
   background: color-mix(in srgb, var(--color-primary) 4%, transparent);
 }
-.inventory-configurable-frozen {
-  white-space: normal;
+.inventory-page-overview,
+.inventory-page-overview-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+.inventory-page-overview {
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.inventory-page-overview-stats > span { white-space: nowrap; }
+.inventory-page-overview-stats .btn-ghost,
+.inventory-controls .btn-ghost {
+  padding: 7px 12px;
+  font-size: 12px;
+}
+.inventory-controls {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  column-gap: 12px;
+}
+.inventory-search {
+  flex: 1 1 540px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.inventory-search + div { flex: 1 1 auto; }
+.inventory-cards {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+}
+@container (max-width: 460px) {
+  .inventory-status-label { display: none; }
+  .inventory-basic-statuses { gap: 2px; }
+  .inventory-basic-statuses button,
+  .inventory-status-trigger { padding-inline: 7px; }
+  .inventory-controls .btn-ghost { padding-inline: 8px; }
+  .inventory-controls [aria-label="库存列表操作"] { gap: 4px; }
+}
+@container (max-width: 284px) {
+  .inventory-status-bar { flex-wrap: wrap; }
+  .inventory-status-bar > div:last-child { flex-basis: 100%; }
+  .inventory-status-trigger { margin-left: 0; }
+}
+@media (max-width: 639px) {
+  .inventory-page-overview-stats { gap: 4px 10px; }
+  .inventory-page-overview-stats b { font-size: 13px; }
+  .inventory-page-shell > [role="tablist"] button { padding-block: 6px; }
+}
+.inventory-results tbody tr:hover {
+  --inventory-row: color-mix(in srgb, var(--color-primary) 4%, white);
+}
+.inventory-results tbody tr[aria-selected="true"] {
+  --inventory-row: color-mix(in srgb, var(--color-primary) 10%, white);
+}
+.inventory-results tbody tr:is(:hover, [aria-selected="true"]) td {
+  background-color: var(--inventory-row);
+}
+.inventory-results td {
   overflow-wrap: anywhere;
+}
+.inventory-results[data-density="normal"] tbody tr { height: 64px; }
+.inventory-results .status-pill { padding: 3px 8px; }
+.inventory-results .inventory-identifier button { height: 24px; width: 24px; }
+.inventory-configurable-frozen {
   box-shadow: inset -1px 0 0 color-mix(in srgb, var(--color-line-strong) 75%, transparent);
 }
-.data-table td.inventory-configurable-frozen .truncate {
-  overflow: visible;
-  overflow-wrap: anywhere;
-  text-overflow: clip;
-  white-space: normal;
+.inventory-batch {
+  scrollbar-width: thin;
 }
-.inventory-configurable-frozen .overflow-hidden {
-  overflow: visible;
+.inventory-batch button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 8px;
+  color: var(--color-ink-deep);
+  border-radius: 8px;
+}
+.inventory-batch svg { width: 15px; height: 15px; }
+.inventory-batch button:hover {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 8%, white);
 }
 
 @media (max-width: 767px) {

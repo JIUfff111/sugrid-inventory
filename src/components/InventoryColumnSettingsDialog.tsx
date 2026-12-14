@@ -118,7 +118,7 @@ export default function InventoryColumnSettingsDialog({
   return (
     <BusinessDialog
       title="库存列设置"
-      description="调整库存清单列的显示、顺序、宽度、冻结位置和行间距。冻结列会完整换行显示，其他列保持紧凑。"
+      description="拖动列标题旁的手柄调整顺序。表格空间不足时暂时取消冻结，空间恢复后自动启用。"
       size="wide"
       onClose={onClose}
       footer={<>

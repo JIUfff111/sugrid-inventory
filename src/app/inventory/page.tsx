@@ -6,7 +6,8 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { type CSSProperties, FormEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, FormEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import CustomSelect from '@/components/CustomSelect';
 import BusinessDialog from '@/components/BusinessDialog';
 import ConfirmDialog from '@/components/ConfirmDialog';
@@ -19,6 +20,10 @@ import { useInventoryLabelPrinter } from '@/components/InventoryLabelPrint';
 import CopyTextButton from '@/components/CopyTextButton';
 import InventoryColumnSettingsDialog from '@/components/InventoryColumnSettingsDialog';
 import InventoryListActions from '@/components/InventoryListActions';
+import {
+  groupInventoryStatuses, inventoryAge, inventoryStatusMenuPosition, showInventoryDestination,
+  InventoryConfiguration, InventoryIdentifier, InventoryRemarks,
+} from './InventoryFields';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
 import { formatProductName } from '@/lib/product-name';
 import { formatCPUDisplay, formatGPUDisplay, formatScreenDisplay, SKU_PRODUCT_TYPES } from '@/lib/sku-display';
@@ -31,6 +36,7 @@ import {
 } from '@/lib/inventory-status-preferences';
 import {
   createDefaultInventoryTablePreferences,
+  canFreezeInventoryTableColumns,
   clampInventoryTableColumnWidth,
   getInventoryTableFrozenOffsets,
   legacyInventoryTablePreferenceStorageKey,
@@ -74,6 +80,11 @@ import {
 } from 'lucide-react';
 
 type InventoryStatus = 'in_stock' | 'sold' | 'returning';
+
+const tableHeadings: Partial<Record<InventoryTableColumnKey, string>> = {
+  machine: '机型', serial: 'SN / 编号', configuration: '配置', warehouse: '归属仓',
+  status: '状态与去向', inbound: '库龄 / 入库', remarks: '备注', source: '采购来源',
+};
 
 interface InventoryItem {
   [key: string]: unknown;
@@ -400,7 +411,8 @@ export default function InventoryPage() {
   const [statusPinPreference, setStatusPinPreference] = useState<InventoryStatusPinPreference>({ userId: '', stored: null });
   const [statusOptionsLoaded, setStatusOptionsLoaded] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
-  const [statusMenuOpenUp, setStatusMenuOpenUp] = useState(false);
+  const [statusSpace, setStatusSpace] = useState(0);
+  const customStatusBarRef = useRef<HTMLDivElement>(null);
   const [statusMenuSearch, setStatusMenuSearch] = useState('');
   const statusMenuRef = useRef<HTMLDivElement>(null);
   const statusMenuTriggerRef = useRef<HTMLButtonElement>(null);
@@ -423,9 +435,12 @@ export default function InventoryPage() {
   const [savingRemark, setSavingRemark] = useState(false);
   const [saved, setSaved] = useState(false);
   const [remarkError, setRemarkError] = useState('');
-  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
-  const [viewHydrated, setViewHydrated] = useState(false);
-  const [tableColumnFreezingEnabled, setTableColumnFreezingEnabled] = useState(false);
+  const [preferredView, setPreferredView] = useState<'table' | 'cards' | null>(null);
+  const [narrowScreen, setNarrowScreen] = useState(false);
+  const resultsRef = useRef<HTMLElement>(null);
+  const [resultsWidth, setResultsWidth] = useState(0);
+  const narrowResults = resultsWidth > 0 ? resultsWidth < 768 : narrowScreen;
+  const viewMode = preferredView ?? (narrowResults ? 'cards' : 'table');
   const [tablePreferences, setTablePreferences] = useState<InventoryTablePreferences>(createDefaultInventoryTablePreferences);
   const [tablePreferencesHydrated, setTablePreferencesHydrated] = useState(false);
   const [tableSettingsOpen, setTableSettingsOpen] = useState(false);
@@ -464,11 +479,9 @@ export default function InventoryPage() {
   const pinnedStatusIds = statusPinPreference.userId === user?.id
     ? readPinnedInventoryStatusIds(statusPinRaw, statusDefinitions)
     : defaultPinnedInventoryStatusIds(statusDefinitions);
-  const activeStatusDefinitions = statusDefinitions.filter(item => item.isActive === true || item.isActive === 1);
-  const pinnedStatusDefinitions = activeStatusDefinitions.filter(item => pinnedStatusIds.includes(item.id));
-  const otherStatusDefinitions = statusDefinitions.filter(item => !pinnedStatusIds.includes(item.id)
-    && ((item.isActive === true || item.isActive === 1) || Number(item.machineCount || 0) > 0));
-  const selectedCustomStatus = statusDefinitions.find(item => status === `custom:${item.id}`);
+  const { visible: pinnedStatusDefinitions, other: otherStatusDefinitions } = groupInventoryStatuses(statusDefinitions, pinnedStatusIds, statusSpace);
+  const selectedOtherStatus = otherStatusDefinitions.find(item => status === `custom:${item.id}`);
+  const statusMenuAvailable = active && activeWorkspace === 'list' && otherStatusDefinitions.length > 0;
   const filteredOtherStatusDefinitions = otherStatusDefinitions.filter(item => item.name.toLocaleLowerCase().includes(statusMenuSearch.trim().toLocaleLowerCase()));
   useEffect(() => { setPageJump(String(page)); }, [page]);
   const applyPageJump = () => {
@@ -531,15 +544,19 @@ export default function InventoryPage() {
   useEffect(() => {
     try {
       const stored = window.localStorage.getItem('inventory-view-mode');
-      if (stored === 'cards' || stored === 'table') setViewMode(stored);
+      if (stored === 'cards' || stored === 'table') setPreferredView(stored);
     } catch {}
-    setViewHydrated(true);
+    const media = window.matchMedia('(max-width: 767px)');
+    const update = () => setNarrowScreen(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
   }, []);
 
-  useEffect(() => {
-    if (!viewHydrated) return;
-    try { window.localStorage.setItem('inventory-view-mode', viewMode); } catch {}
-  }, [viewHydrated, viewMode]);
+  const selectView = (mode: 'table' | 'cards') => {
+    setPreferredView(mode);
+    try { window.localStorage.setItem('inventory-view-mode', mode); } catch {}
+  };
 
   useEffect(() => {
     if (!user?.id) {
@@ -554,14 +571,13 @@ export default function InventoryPage() {
       const stored = window.localStorage.getItem(key);
       if (stored) {
         preferences = migrateCurrentInventoryTablePreferences(JSON.parse(stored));
-        window.localStorage.setItem(key, JSON.stringify(preferences));
       } else {
         const legacy = window.localStorage.getItem(legacyInventoryTablePreferenceStorageKey(user.id));
         const olderLegacy = window.localStorage.getItem(olderLegacyInventoryTablePreferenceStorageKey(user.id));
-        if (legacy) preferences = migrateCurrentInventoryTablePreferences(migrateStoredInventoryTablePreferences(JSON.parse(legacy)));
+        if (legacy) preferences = migrateStoredInventoryTablePreferences(JSON.parse(legacy));
         else if (olderLegacy) preferences = migrateLegacyInventoryTablePreferences(JSON.parse(olderLegacy));
-        try { window.localStorage.setItem(key, JSON.stringify(preferences)); } catch {}
       }
+      try { window.localStorage.setItem(key, JSON.stringify(preferences)); } catch {}
     } catch {
       preferences = createDefaultInventoryTablePreferences();
     }
@@ -585,34 +601,69 @@ export default function InventoryPage() {
     setStatusPinPreference({ userId: user.id, stored });
   }, [user?.id, statusOptionsLoaded, statusDefinitions, statusPinPreference]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!statusMenuOpen) return;
-    statusMenuSearchRef.current?.focus({ preventScroll: true });
-    const closeOutside = (event: PointerEvent) => {
-      if (!statusMenuRef.current?.contains(event.target as Node)) setStatusMenuOpen(false);
+    const trigger = statusMenuTriggerRef.current;
+    const menu = statusMenuRef.current;
+    if (!statusMenuAvailable || !menu || !trigger) {
+      setStatusMenuOpen(false);
+      return;
+    }
+    const positionMenu = () => {
+      const rect = trigger.getBoundingClientRect();
+      const viewport = document.documentElement;
+      if (rect.bottom <= 0 || rect.top >= viewport.clientHeight) {
+        setStatusMenuOpen(false);
+        return;
+      }
+      Object.assign(menu.style, inventoryStatusMenuPosition(rect, viewport.clientWidth, viewport.clientHeight));
+    };
+    positionMenu();
+    if (!window.matchMedia('(pointer: coarse)').matches) statusMenuSearchRef.current?.focus({ preventScroll: true });
+    else menu.focus({ preventScroll: true });
+    const closeOutside = (event: Event) => {
+      const target = event.target as Node;
+      if (!trigger.contains(target) && !menu.contains(target)) setStatusMenuOpen(false);
     };
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         setStatusMenuOpen(false);
         setStatusMenuSearch('');
-        statusMenuTriggerRef.current?.focus({ preventScroll: true });
+        trigger.focus({ preventScroll: true });
       }
     };
+    const observer = new ResizeObserver(positionMenu);
+    observer.observe(trigger);
+    window.addEventListener('resize', positionMenu);
+    window.addEventListener('scroll', positionMenu, true);
     document.addEventListener('pointerdown', closeOutside);
+    document.addEventListener('focusin', closeOutside);
     document.addEventListener('keydown', closeOnEscape);
     return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', positionMenu);
+      window.removeEventListener('scroll', positionMenu, true);
       document.removeEventListener('pointerdown', closeOutside);
+      document.removeEventListener('focusin', closeOutside);
       document.removeEventListener('keydown', closeOnEscape);
     };
-  }, [statusMenuOpen]);
+  }, [statusMenuOpen, statusMenuAvailable]);
 
   useEffect(() => {
-    const update = () => setTableColumnFreezingEnabled(window.innerWidth >= 768);
-    update();
-    window.addEventListener('resize', update);
-    return () => window.removeEventListener('resize', update);
-  }, []);
+    const results = resultsRef.current;
+    const statusBar = customStatusBarRef.current;
+    if (!results || !statusBar) return;
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target === results) setResultsWidth(entry.contentRect.width);
+        if (entry.target === statusBar) setStatusSpace(entry.contentRect.width);
+      }
+    });
+    observer.observe(results);
+    observer.observe(statusBar);
+    return () => observer.disconnect();
+  }, [activeWorkspace]);
 
   useEffect(() => {
     if (!active) return;
@@ -833,13 +884,6 @@ export default function InventoryPage() {
   };
 
   const toggleStatusMenu = () => {
-    if (!statusMenuOpen) {
-      const trigger = statusMenuTriggerRef.current?.getBoundingClientRect();
-      if (trigger) {
-        const roomBelow = window.innerHeight - trigger.bottom;
-        setStatusMenuOpenUp(roomBelow < 240 && trigger.top > roomBelow);
-      }
-    }
     setStatusMenuSearch('');
     setStatusMenuOpen(open => !open);
   };
@@ -1238,15 +1282,27 @@ export default function InventoryPage() {
     ? setInventoryTableColumnWidth(tablePreferences, columnResizePreview.key, columnResizePreview.width)
     : tablePreferences;
   const visibleTableColumns = displayedTablePreferences.columns.filter((column) => column.visible);
+  const warehouseVisible = visibleTableColumns.some((column) => column.key === 'warehouse');
   const selectionColumnWidth = isViewer ? 0 : 44;
-  const actionColumnWidth = 100;
+  const actionColumnWidth = 44;
+  const tableColumnFreezingEnabled = !narrowResults && canFreezeInventoryTableColumns(
+    visibleTableColumns, resultsWidth - selectionColumnWidth - actionColumnWidth,
+  );
   const frozenOffsets = getInventoryTableFrozenOffsets(displayedTablePreferences.columns, {
     selectionWidth: selectionColumnWidth,
     actionsWidth: actionColumnWidth,
   });
   const tableMinWidth = visibleTableColumns.reduce((width, column) => width + column.width, selectionColumnWidth + actionColumnWidth);
-  const cellPadding = displayedTablePreferences.density === 'compact' ? '6px 8px' : displayedTablePreferences.density === 'comfortable' ? '16px 16px' : '13px 14px';
-  const headerPadding = displayedTablePreferences.density === 'compact' ? '8px 8px' : displayedTablePreferences.density === 'comfortable' ? '13px 16px' : '11px 14px';
+  const cellPadding = { compact: '4px 6px', normal: '8px 8px', comfortable: '14px 10px' }[displayedTablePreferences.density];
+  const headerPadding = '10px 8px';
+  const warehouseName = (item: InventoryItem) => item.warehouseName || warehouses.find((w) => w.id === item.warehouseId)?.name || '未分仓';
+  const destination = (item: InventoryItem) => item.status === 'in_stock' && !item.exchangeReservationId
+    ? warehouseName(item) : machineDestination(item);
+  const statusPill = (item: InventoryItem) => (
+    <span className={`${statusClass(item.status)} max-w-full`} style={itemStatusStyle(item)} title={itemStatusLabel(item)}>
+      <span className="status-dot shrink-0" /><span className="truncate">{itemStatusLabel(item)}</span>
+    </span>
+  );
   const stickyColumnStyle = (key: InventoryTableColumnKey, header = false): CSSProperties => {
     if (!tableColumnFreezingEnabled) return {};
     const offsets = frozenOffsets[key];
@@ -1256,7 +1312,7 @@ export default function InventoryPage() {
       ...(offsets.left !== undefined ? { left: offsets.left } : {}),
       ...(offsets.right !== undefined ? { right: offsets.right } : {}),
       zIndex: header ? 30 : 10,
-      backgroundColor: 'white',
+      backgroundColor: header ? 'white' : 'var(--inventory-row, white)',
     };
   };
   const fixedColumnStyle = (side: 'left' | 'right', header = false): CSSProperties => {
@@ -1265,13 +1321,13 @@ export default function InventoryPage() {
       position: 'sticky',
       [side]: 0,
       zIndex: header ? 40 : 20,
-      backgroundColor: 'white',
+      backgroundColor: header ? 'white' : 'var(--inventory-row, white)',
     };
   };
   const renderTableCell = (item: InventoryItem, key: InventoryTableColumnKey) => {
     switch (key) {
       case 'machine':
-        return <><div className="truncate font-medium text-ink-deep" title={productName(item)}>{productName(item)}</div><div className="mt-1 truncate text-[11px] text-ink-soft" title={item.productType || '未分类'}>{item.productType || '未分类'}</div></>;
+        return <div className="line-clamp-2 font-semibold leading-5 text-ink-deep [overflow-wrap:anywhere]" title={productName(item)}>{productName(item)}</div>;
       case 'productType':
         return <span className="block truncate" title={item.productType || '-'}>{item.productType || '-'}</span>;
       case 'brand':
@@ -1281,9 +1337,7 @@ export default function InventoryPage() {
       case 'year':
         return item.year || '-';
       case 'configuration':
-        return item.productType === '手机'
-          ? <><div className="truncate text-[12px] text-ink" title={item.storage || '-'}>{item.storage || '-'}</div><div className="mt-1 truncate text-[11px] text-ink-soft" title={item.color || '颜色未记录'}>{item.color ? `颜色 ${item.color}` : '颜色未记录'}</div></>
-          : <><div className="truncate text-[12px] text-ink" title={[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ')}>{[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ') || '-'}</div><div className="mt-1 truncate text-[11px] text-ink-soft" title={[formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].filter(Boolean).join(' · ')}>{[formatGPUDisplay(item.gpu), formatScreenDisplay(item.screen), item.touchScreen ? '触屏' : ''].join(' · ') || '配置未补充'}</div></>;
+        return <InventoryConfiguration item={item} />;
       case 'cpu':
         return <span className="block truncate" title={formatCPUDisplay(item.cpu) || '-'}>{formatCPUDisplay(item.cpu) || '-'}</span>;
       case 'ram':
@@ -1299,15 +1353,15 @@ export default function InventoryPage() {
       case 'remarks':
         return <InventoryRemarks remark={item.remark} skuRemark={item.skuRemark} />;
       case 'machineRemark':
-        return <span className="block truncate text-ink-soft" title={item.remark || '-'}>{item.remark?.trim() || '-'}</span>;
+        return <span className="block truncate text-ink-soft" title={item.remark || undefined}>{item.remark?.trim()}</span>;
       case 'skuRemark':
-        return <span className="block truncate text-ink-soft" title={item.skuRemark || '-'}>{item.skuRemark?.trim() || '-'}</span>;
+        return <span className="block truncate text-ink-soft" title={item.skuRemark || undefined}>{item.skuRemark?.trim()}</span>;
       case 'serial':
-        return <><div className="flex min-w-0 items-center gap-1"><span className="truncate font-mono text-[12px] text-ink-deep" title={item.sn}>{item.sn}</span><CopyTextButton value={item.sn} label="SN" /></div>{item.itemNumber && <div className="mt-1 flex min-w-0 items-center gap-1 text-[11px] text-ink-soft"><span className="truncate font-mono" title={item.itemNumber}>编号 {item.itemNumber}</span><CopyTextButton value={item.itemNumber} label="编号" /></div>}</>;
+        return <><InventoryIdentifier value={item.sn} label="SN" />{item.itemNumber && <InventoryIdentifier value={item.itemNumber} label="编号" secondary />}</>;
       case 'sn':
-        return <div className="flex min-w-0 items-center gap-1"><span className="truncate font-mono text-[12px] text-ink-deep" title={item.sn}>{item.sn}</span><CopyTextButton value={item.sn} label="SN" /></div>;
+        return <InventoryIdentifier value={item.sn} label="SN" />;
       case 'itemNumber':
-        return item.itemNumber ? <div className="flex min-w-0 items-center gap-1"><span className="truncate font-mono" title={item.itemNumber}>{item.itemNumber}</span><CopyTextButton value={item.itemNumber} label="编号" /></div> : '-';
+        return item.itemNumber ? <InventoryIdentifier value={item.itemNumber} label="编号" /> : '-';
       case 'source':
         return <><div className="truncate text-[12px] text-ink" title={item.supplierName || '-'}>{item.supplierName || '-'}</div><div className="mt-1 truncate font-mono text-[11px] text-ink-soft" title={item.purchaseNo || '-'}>{item.purchaseNo || '-'}</div></>;
       case 'supplier':
@@ -1315,38 +1369,41 @@ export default function InventoryPage() {
       case 'purchaseNo':
         return <span className="block truncate font-mono" title={item.purchaseNo || '-'}>{item.purchaseNo || '-'}</span>;
       case 'warehouse':
-        return <span className="block truncate" title={item.warehouseName || warehouses.find((warehouse) => warehouse.id === item.warehouseId)?.name || '未分仓'}>{item.warehouseName || warehouses.find((warehouse) => warehouse.id === item.warehouseId)?.name || '未分仓'}</span>;
+        return <span className="block truncate" title={warehouseName(item)}>{warehouseName(item)}</span>;
       case 'purchasePrice':
-        return <span className="font-mono text-[13px] text-ink-deep">{formatMoney(item.purchasePrice)}</span>;
+        return <span className="block text-right font-medium tabular-nums text-ink-deep [overflow-wrap:anywhere]">{formatMoney(item.purchasePrice)}</span>;
       case 'status':
-        return <><span className={statusClass(item.status)} style={itemStatusStyle(item)}><span className="status-dot" />{itemStatusLabel(item)}</span><div className="mt-1.5 truncate text-[11px] text-ink-soft" title={machineDestination(item)}>{machineDestination(item)}</div></>;
+        return <>{statusPill(item)}{showInventoryDestination(item, warehouseVisible) && <div className="mt-0.5 truncate text-xs text-ink-soft" title={destination(item)}>{destination(item)}</div>}</>;
       case 'statusOnly':
-        return <span className={statusClass(item.status)} style={itemStatusStyle(item)}><span className="status-dot" />{itemStatusLabel(item)}</span>;
+        return statusPill(item);
       case 'destination':
-        return <span className="block truncate text-ink-soft" title={machineDestination(item)}>{machineDestination(item)}</span>;
-      case 'inbound':
-        return <><div className="text-[12px] text-ink">{formatDate(item.inboundDate)}</div><div className={`mt-1 truncate text-[11px] ${item.inboundDays > 30 ? 'text-danger' : item.inboundDays > 7 ? 'text-warning' : 'text-ink-soft'}`}>{['in_stock', 'custom'].includes(item.status) ? '在库' : '入库距今'} {Math.max(0, Number(item.inboundDays || 0))} 天</div></>;
+        return <span className="block truncate text-ink-soft" title={destination(item)}>{destination(item)}</span>;
       case 'inboundDate':
         return formatDate(item.inboundDate);
-      case 'inboundDays':
-        return <span className={item.inboundDays > 30 ? 'text-danger' : item.inboundDays > 7 ? 'text-warning' : 'text-ink-soft'}>{Math.max(0, Number(item.inboundDays || 0))} 天</span>;
+      case 'inbound':
+      case 'inboundDays': {
+        const age = inventoryAge(item);
+        return <div className="text-xs leading-5 tabular-nums"><div className={age.color}>{age.text}</div>
+          {key === 'inbound' && <div className="text-ink-soft">{formatDate(item.inboundDate)}</div>}
+        </div>;
+      }
     }
   };
 
-  const workspaceNavigation = <div role="tablist" aria-label="库存工作区" className="mb-5 flex w-fit max-w-full gap-1 overflow-x-auto rounded-xl border border-line/70 bg-white/55 p-1">
+  const selectedAge = selected && inventoryAge(selected);
+  const workspaceNavigation = <div role="tablist" aria-label="库存工作区" className="mb-3 flex w-fit max-w-full gap-1 overflow-x-auto rounded-xl border border-line/70 bg-white/55 p-1">
     <button type="button" role="tab" aria-selected={activeWorkspace === 'list'} onClick={() => selectWorkspace('list')} className={'inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-sm transition ' + (activeWorkspace === 'list' ? 'bg-white text-primary shadow-sm' : 'text-ink-soft hover:bg-white/70')}><PackageOpen className="h-4 w-4" />库存清单</button>
     <button type="button" role="tab" aria-selected={activeWorkspace === 'transfers'} onClick={() => selectWorkspace('transfers')} className={'inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-sm transition ' + (activeWorkspace === 'transfers' ? 'bg-white text-primary shadow-sm' : 'text-ink-soft hover:bg-white/70')}><ArrowRightLeft className="h-4 w-4" />库存调拨</button>
   </div>;
 
   return (
-    <div className="max-w-[1400px] mx-auto page-transition-enter">
+    <div className="max-w-[1400px] mx-auto page-transition-enter inventory-page-shell">
       {printPortal}
-      <header className="flex flex-wrap items-end justify-between gap-4 mb-6">
-        <div>
-          <h1 className="text-xl font-bold tracking-wide text-ink-deep">在库清单</h1>
-        </div>
-        <div className="flex flex-wrap items-center justify-end gap-3 text-[13px] text-ink-soft">
-          <span title="当前用户可查看仓库内全部未删除的机器档案，包含在库、已售、租赁、售后暂存及其他历史状态">机器档案总数 <b className="font-mono text-[15px] text-ink-deep">{stats.total}</b></span>
+      <header className="inventory-page-overview">
+        <h1 className="shrink-0 text-xl font-bold tracking-wide text-ink-deep">在库清单</h1>
+        <div className="inventory-page-overview-stats text-[11px] text-ink-soft">
+          <span className="font-medium text-ink-deep" title="统计所选仓库或全部授权仓库，不受搜索和状态筛选影响">仓库概览</span>
+          <span title="统计范围内全部未删除的机器档案，包含在库、已售、租赁、售后暂存及其他历史状态">机器档案总数 <b className="font-mono text-[15px] text-ink-deep">{stats.total}</b></span>
           <span title="只统计仓内普通在库和自定义状态机器；外部寄卖单独计数">当前在库 <b className="font-mono text-[15px] text-success">{stats.inStock}</b></span>
           {(stats.external || 0) > 0 && <span>外部机器 <b className="font-mono text-[15px] text-primary">{stats.external}</b></span>}
           <span>已售 <b className="font-mono text-[15px] text-primary">{stats.sold}</b></span>
@@ -1360,14 +1417,14 @@ export default function InventoryPage() {
       {!isViewer && workspaceNavigation}
 
       <WorkspaceSection active={activeWorkspace === 'list'}>
-      <section className="glass p-4 mb-4">
+      <section className="glass inventory-controls relative z-10 mb-3 p-3">
         {focusedInventoryId && (
           <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-ink-soft">
             <span>正在查看租赁单关联的机器档案</span>
             <button type="button" className="btn-ghost inline-flex items-center gap-1" onClick={clearInventoryFocus}><X className="h-3.5 w-3.5" />清除档案定位</button>
           </div>
         )}
-        <div role="group" aria-label="库存搜索" className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 xl:max-w-3xl">
+        <div role="group" aria-label="库存搜索" className="inventory-search grid min-w-0 gap-2.5">
             <form onSubmit={submitMachineSearch} className="min-w-0">
               <label htmlFor="inventory-machine-search" className="mb-1.5 block text-[11px] font-medium text-ink-soft">SN / 编号</label>
               <MachineSearchInput<InventoryItem>
@@ -1397,16 +1454,15 @@ export default function InventoryPage() {
             </form>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-3">
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={toggleFilters} aria-expanded={filtersOpen} aria-controls="inventory-combined-filters" className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium transition-colors ${filtersOpen || activeFilterCount > 0 ? 'border-primary/40 bg-primary/10 text-primary' : 'border-primary/25 bg-white text-primary hover:bg-primary/5'}`}><SlidersHorizontal className="h-4 w-4" />组合筛选{activeFilterCount > 0 && <span className="rounded-full bg-primary px-1.5 py-0.5 text-[10px] text-white">已启用 {activeFilterCount}</span>}{hasUnappliedFilters && <span className="rounded-full bg-warning/10 px-1.5 py-0.5 text-[10px] text-warning">未应用</span>}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${filtersOpen ? 'rotate-180' : ''}`} /></button>
-            <span className="text-[11px] text-ink-soft">仓库、品牌、日期等条件</span>
           </div>
           <InventoryListActions
             isAdmin={isAdmin}
             isViewer={isViewer}
             viewMode={viewMode}
-            onViewModeChange={setViewMode}
+            onViewModeChange={selectView}
             tablePreferencesHydrated={tablePreferencesHydrated}
             onRegisterStatus={() => setStatusDialog({ mode: 'register' })}
             onManageStatus={() => setStatusDialog({ mode: 'manage' })}
@@ -1417,32 +1473,34 @@ export default function InventoryPage() {
           />
         </div>
 
-        <div className="mt-3 flex min-w-0 w-full items-center gap-1.5 border-t border-line/60 pt-3">
-            <span className="shrink-0 text-[11px] font-medium text-ink-soft">状态</span>
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto" role="group" aria-label="库存状态筛选">
+        <div className="inventory-status-bar mt-2 flex min-w-0 w-full items-center gap-1.5 border-t border-line/60 pt-2" role="group" aria-label="库存状态筛选">
+            <span className="inventory-status-label shrink-0 text-[11px] font-medium text-ink-soft">状态</span>
+            <div className="inventory-basic-statuses flex shrink-0 items-center gap-1.5">
               {[
                 ['', '全部'],
                 ['current_stock', '在库'],
                 ['sold', '已售'],
                 ['renting', '租赁中'],
-                ...pinnedStatusDefinitions.map(item => [`custom:${item.id}`, item.name]),
               ].map(([value, label]) => (
                 <button key={value || 'all'} type="button" aria-pressed={status === value} onClick={() => selectStatus(value)} className={`shrink-0 px-3 py-1.5 rounded-full text-[12px] transition-colors ${status === value ? 'bg-primary text-white shadow-sm' : 'text-ink-soft hover:bg-white/70'}`}>{label}</button>
               ))}
             </div>
-            {otherStatusDefinitions.length > 0 && <div ref={statusMenuRef} className="relative shrink-0">
-              <button ref={statusMenuTriggerRef} type="button" aria-haspopup="dialog" aria-expanded={statusMenuOpen} aria-controls="inventory-other-statuses" onClick={toggleStatusMenu} className={`inline-flex max-w-[180px] items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] transition-colors ${selectedCustomStatus && !pinnedStatusIds.includes(selectedCustomStatus.id) ? 'border-primary/25 bg-primary/10 text-primary' : 'border-line/70 text-ink-soft hover:bg-white/70'}`}>
-                <span className="truncate">{selectedCustomStatus && !pinnedStatusIds.includes(selectedCustomStatus.id) ? selectedCustomStatus.name : `其他状态${otherStatusDefinitions.length > 1 ? ` ${otherStatusDefinitions.length}` : ''}`}</span><ChevronDown className="h-3.5 w-3.5 shrink-0" />
-              </button>
-              {statusMenuOpen && <div id="inventory-other-statuses" role="dialog" aria-label="选择库存状态" className={`absolute right-0 z-40 w-[min(300px,calc(100vw-2rem))] max-h-[min(70dvh,22rem)] overflow-y-auto rounded-xl border border-line bg-white shadow-xl ${statusMenuOpenUp ? 'bottom-full mb-2' : 'top-full mt-2'}`}>
+            <div ref={customStatusBarRef} className="flex min-w-0 flex-1 items-center gap-1.5">
+              {pinnedStatusDefinitions.map(item => (
+                <button key={item.id} type="button" title={item.name} aria-pressed={status === `custom:${item.id}`} onClick={() => selectStatus(`custom:${item.id}`)} className={`max-w-[144px] truncate rounded-full px-3 py-1.5 text-xs transition-colors ${status === `custom:${item.id}` ? 'bg-primary text-white shadow-sm' : 'text-ink-soft hover:bg-white/70'}`}>{item.name}</button>
+              ))}
+              {otherStatusDefinitions.length > 0 && <button ref={statusMenuTriggerRef} type="button" aria-haspopup="dialog" aria-expanded={statusMenuOpen} aria-controls="inventory-other-statuses" onClick={toggleStatusMenu} title={selectedOtherStatus?.name || '其他状态'} className={`inventory-status-trigger ml-auto inline-flex max-w-[min(100%,136px)] items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] transition-colors ${selectedOtherStatus ? 'border-primary/25 bg-primary/10 text-primary' : 'border-line/70 text-ink-soft hover:bg-white/70'}`}>
+                <span className="truncate">{selectedOtherStatus?.name || `其他状态${otherStatusDefinitions.length > 1 ? ` ${otherStatusDefinitions.length}` : ''}`}</span><ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              </button>}
+              {statusMenuOpen && statusMenuAvailable && createPortal(<div ref={statusMenuRef} id="inventory-other-statuses" role="dialog" aria-label="选择库存状态" tabIndex={-1} className="fixed z-[12000] flex flex-col overflow-y-auto overscroll-contain rounded-xl border border-line bg-white shadow-xl">
                 <div className="border-b border-line/70 p-2.5"><div className="relative"><Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-soft" aria-hidden="true" /><input ref={statusMenuSearchRef} value={statusMenuSearch} onChange={event => setStatusMenuSearch(event.target.value)} placeholder="查找状态" aria-label="搜索库存状态" className="field h-9 pl-8 text-xs" /></div></div>
-                <div role="group" aria-label="其他库存状态" className="max-h-64 overflow-y-auto p-1.5">
+                <div role="group" aria-label="其他库存状态" className="min-h-12 overflow-y-auto overscroll-contain p-1.5">
                   {filteredOtherStatusDefinitions.map(item => <button key={item.id} type="button" title={item.name} aria-pressed={status === `custom:${item.id}`} onClick={() => { selectStatus(`custom:${item.id}`); statusMenuTriggerRef.current?.focus({ preventScroll: true }); }} className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${status === `custom:${item.id}` ? 'bg-primary/10 text-primary' : 'text-ink-deep hover:bg-primary/5'}`}><span className="flex min-w-0 items-center gap-2"><span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: item.color }} /><span className="truncate">{item.name}</span>{!(item.isActive === true || item.isActive === 1) && <span className="shrink-0 text-[10px] text-ink-soft">已停用</span>}</span><span className="flex shrink-0 items-center gap-1 tabular-nums text-ink-soft">{status === `custom:${item.id}` && <Check className="h-3.5 w-3.5 text-primary" />}{Number(item.machineCount || 0)}</span></button>)}
                   {filteredOtherStatusDefinitions.length === 0 && <p className="px-2.5 py-5 text-center text-xs text-ink-soft">没有匹配的库存状态</p>}
                 </div>
                 {isAdmin && <button type="button" onClick={() => { setStatusMenuOpen(false); statusMenuTriggerRef.current?.focus({ preventScroll: true }); setStatusDialog({ mode: 'manage' }); }} className="flex w-full items-center gap-2 border-t border-line/70 px-3 py-2.5 text-left text-xs text-primary transition hover:bg-primary/5"><Pin className="h-3.5 w-3.5" />管理状态栏显示</button>}
-              </div>}
-            </div>}
+              </div>, document.body)}
+            </div>
           </div>
 
       </section>
@@ -1480,14 +1538,21 @@ export default function InventoryPage() {
         </div>
       )}
 
-      {!isViewer && checkedItems.length > 0 && (
-        <section className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/15 bg-primary/5 px-4 py-3">
-          <div className="flex items-center gap-2 text-[12px] text-ink-deep"><CheckSquare className="h-4 w-4 text-primary" />已选 <b>{checkedItems.length}</b> 台机器</div>
-          <div className="flex flex-wrap items-center gap-2">{isAdmin && checkedItems.length === 1 && checkedItems[0].status === 'in_stock' && <button type="button" onClick={() => setAssetChangeMachine(checkedItems[0])} className="btn-ghost inline-flex items-center gap-1.5"><MemoryStick className="h-4 w-4" />资产变更</button>}{isAdmin && <button type="button" onClick={() => setStatusDialog({ mode: 'register', machines: checkedItems })} title="在机器状态登记窗口中统一登记" className="btn-ghost inline-flex items-center gap-1.5"><Wrench className="h-4 w-4" />登记所选机器状态</button>}<button type="button" onClick={transferSelectedMachines} className="btn-ghost inline-flex items-center gap-1.5"><ArrowRightLeft className="h-4 w-4" />调拨所选</button><button type="button" onClick={openPrintSelected} className="btn-ghost inline-flex items-center gap-1.5"><Printer className="h-4 w-4" />打印所选标签</button><button type="button" onClick={() => openInventoryExport('selected')} className="btn-ghost inline-flex items-center gap-1.5"><FileDown className="h-4 w-4" />导出所选</button><button type="button" onClick={() => { setCheckedIds(new Set()); setCheckedMachines(new Map()); }} className="text-[12px] text-ink-soft hover:text-ink-deep">清除选择</button></div>
-        </section>
-      )}
-
-      <section className="glass overflow-hidden">
+      <section ref={resultsRef} className="glass overflow-hidden">
+        <div className="flex h-12 min-w-0 items-center gap-3 whitespace-nowrap border-b border-line/60 px-3 text-xs text-ink-soft">
+          <span role="status" className="shrink-0">当前匹配 <b className="tabular-nums text-ink-deep">{total}</b> 台</span>
+          {!isViewer && checkedItems.length > 0 && <>
+            <span className="inline-flex shrink-0 items-center gap-1 text-primary"><CheckSquare className="hidden h-4 w-4 sm:block" />已选 <b>{checkedItems.length}</b> 台</span>
+            <div role="group" aria-label="所选机器操作" className="inventory-batch flex h-full min-w-0 flex-1 items-center overflow-x-auto">
+              {isAdmin && checkedItems.length === 1 && checkedItems[0].status === 'in_stock' && <button type="button" onClick={() => setAssetChangeMachine(checkedItems[0])}><MemoryStick />资产变更</button>}
+              {isAdmin && <button type="button" onClick={() => setStatusDialog({ mode: 'register', machines: checkedItems })} title="登记所选机器状态"><Wrench />登记状态</button>}
+              <button type="button" onClick={transferSelectedMachines}><ArrowRightLeft />调拨所选</button>
+              <button type="button" onClick={openPrintSelected}><Printer />打印所选标签</button>
+              <button type="button" onClick={() => openInventoryExport('selected')}><FileDown />导出所选</button>
+            </div>
+            <button type="button" onClick={() => { setCheckedIds(new Set()); setCheckedMachines(new Map()); }} className="shrink-0 py-2 hover:text-ink-deep">清除选择</button>
+          </>}
+        </div>
         {loading && items.length === 0 ? (
           <div className="p-12 text-center text-[13px] text-ink-soft">加载中...</div>
         ) : items.length === 0 ? (
@@ -1497,18 +1562,18 @@ export default function InventoryPage() {
           </div>
         ) : viewMode === 'table' ? (
           <div className="overflow-x-auto" role="region" aria-label="库存表格，可左右滚动" tabIndex={0}>
-            <table className="data-table" style={{ width: `${tableMinWidth}px`, tableLayout: 'fixed' }}>
+            <table className="data-table inventory-results text-[13px]" data-density={displayedTablePreferences.density} style={{ width: `${tableMinWidth}px`, tableLayout: 'fixed' }}>
               <colgroup>
                 {!isViewer && <col style={{ width: `${selectionColumnWidth}px` }} />}
                 {visibleTableColumns.map((column) => <col key={column.key} style={{ width: `${column.width}px` }} />)}
                 <col style={{ width: `${actionColumnWidth}px` }} />
               </colgroup>
               <thead><tr>
-                {!isViewer && <th className="inventory-fixed-column" style={{ width: selectionColumnWidth, padding: headerPadding, letterSpacing: 0, ...fixedColumnStyle('left', true) }}><input type="checkbox" checked={allPageChecked} onChange={togglePageChecked} aria-label="选择当前页全部机器" /></th>}
+                {!isViewer && <th className="inventory-fixed-column" style={{ width: selectionColumnWidth, padding: headerPadding, textAlign: 'center', ...fixedColumnStyle('left', true) }}><input type="checkbox" checked={allPageChecked} onChange={togglePageChecked} aria-label="选择当前页全部机器" /></th>}
                 {visibleTableColumns.map((column) => {
-                  const label = INVENTORY_TABLE_COLUMN_DEFINITIONS.find((definition) => definition.key === column.key)?.label || column.key;
+                  const label = tableHeadings[column.key] ?? INVENTORY_TABLE_COLUMN_DEFINITIONS.find((definition) => definition.key === column.key)?.label ?? column.key;
                   return <th key={column.key} className={`group relative ${tableColumnFreezingEnabled && frozenOffsets[column.key] ? 'inventory-configurable-frozen' : ''}`} style={{ width: column.width, padding: headerPadding, letterSpacing: 0, ...stickyColumnStyle(column.key, true) }}>
-                    <span className="block truncate pr-2" title={label}>{label}</span>
+                    <span className={`block truncate pr-2 ${column.key === 'purchasePrice' ? 'text-right' : ''}`} title={label}>{label}</span>
                     <span
                       role="separator"
                       aria-label={`调整${label}列宽`}
@@ -1529,38 +1594,40 @@ export default function InventoryPage() {
                     ><span className="h-5 w-0.5 rounded-full bg-line-strong transition-colors group-hover:bg-primary group-focus-visible:bg-primary" /></span>
                   </th>;
                 })}
-                <th className="inventory-fixed-column text-right" style={{ width: actionColumnWidth, padding: headerPadding, letterSpacing: 0, ...fixedColumnStyle('right', true) }}>操作</th>
+                <th className="inventory-fixed-column" style={{ width: actionColumnWidth, padding: headerPadding, textAlign: 'center', letterSpacing: 0, ...fixedColumnStyle('right', true) }}>详情</th>
               </tr></thead>
               <tbody>
                 {items.map((item) => (
-                  <tr key={item.id} onClick={() => openDetails(item)} className="cursor-pointer">
-                    {!isViewer && <td className="inventory-fixed-column" onClick={(event) => event.stopPropagation()} style={{ width: selectionColumnWidth, padding: cellPadding, ...fixedColumnStyle('left') }}><input type="checkbox" checked={checkedIds.has(item.id)} onChange={() => toggleChecked(item.id)} aria-label={`选择 ${item.sn}`} /></td>}
+                  <tr key={item.id} aria-selected={!isViewer && checkedIds.has(item.id)} onClick={() => openDetails(item)} className="cursor-pointer">
+                    {!isViewer && <td className="inventory-fixed-column text-center" onClick={(event) => event.stopPropagation()} style={{ width: selectionColumnWidth, padding: 0, ...fixedColumnStyle('left') }}><label className="flex h-11 cursor-pointer items-center justify-center"><input type="checkbox" checked={checkedIds.has(item.id)} onChange={() => toggleChecked(item.id)} aria-label={`选择 ${item.sn}`} /></label></td>}
                     {visibleTableColumns.map((column) => <td key={column.key} className={tableColumnFreezingEnabled && frozenOffsets[column.key] ? 'inventory-configurable-frozen' : undefined} style={{ width: column.width, padding: cellPadding, ...stickyColumnStyle(column.key) }}>{renderTableCell(item, column.key)}</td>)}
-                    <td className="inventory-fixed-column text-right" style={{ width: actionColumnWidth, padding: cellPadding, ...fixedColumnStyle('right') }}><button type="button" onClick={(event) => { event.stopPropagation(); openDetails(item); }} title="查看机器详情" aria-label={`查看 ${item.sn} 详情`} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] text-primary hover:bg-primary/10 rounded-lg transition-colors"><Eye className="w-3.5 h-3.5" />详情</button></td>
+                    <td className="inventory-fixed-column text-center" style={{ width: actionColumnWidth, padding: 0, ...fixedColumnStyle('right') }}><button type="button" onClick={(event) => { event.stopPropagation(); openDetails(item); }} title="查看机器详情" aria-label={`查看 ${item.sn} 详情`} className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-primary transition-colors hover:bg-primary/10"><Eye className="h-4 w-4" /></button></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+          <div className="inventory-cards grid gap-3 p-3">
             {items.map((item) => (
-              <article key={item.id} className="rounded-xl border border-line/70 bg-white/60 p-4 transition-shadow hover:shadow-md">
+              <article key={item.id} className={`min-w-0 rounded-xl border p-4 transition-shadow hover:shadow-md ${!isViewer && checkedIds.has(item.id) ? 'border-primary/40 bg-primary/5' : 'border-line/70 bg-white/60'}`}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <h3 className="truncate text-[15px] font-semibold text-ink-deep">{productName(item)}</h3>
+                    <h3 className="line-clamp-2 text-[15px] font-semibold text-ink-deep [overflow-wrap:anywhere]" title={productName(item)}>{productName(item)}</h3>
                     <p className="mt-1 text-[11px] text-ink-soft">{item.productType || '未分类'}</p>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">{!isViewer && <input type="checkbox" checked={checkedIds.has(item.id)} onChange={() => toggleChecked(item.id)} aria-label={`选择 ${item.sn}`} />}<span className={statusClass(item.status)} style={itemStatusStyle(item)}><span className="status-dot" />{itemStatusLabel(item)}</span></div>
+                  <div className="flex max-w-[50%] shrink-0 items-center gap-2">{!isViewer && <input className="shrink-0" type="checkbox" checked={checkedIds.has(item.id)} onChange={() => toggleChecked(item.id)} aria-label={`选择 ${item.sn}`} />}{statusPill(item)}</div>
                 </div>
-                <p className="mt-3 text-xs text-ink-soft">{machineDestination(item)}</p><div className="mt-4 space-y-2 text-[12px]">
-                  <div className="flex items-center justify-between gap-3"><span className="text-ink-soft">配置</span><span className="truncate text-right text-ink-deep">{[formatCPUDisplay(item.cpu), item.ram, item.storage].filter(Boolean).join(' · ') || '-'}</span></div>
-                  <div className="flex items-start justify-between gap-3"><span className="shrink-0 text-ink-soft">备注</span><div className="min-w-0 text-right"><InventoryRemarks remark={item.remark} skuRemark={item.skuRemark} /></div></div>
-                  <div className="flex items-center justify-between gap-3"><span className="text-ink-soft">SN / IMEI</span><div className="flex min-w-0 items-center gap-1"><span className="truncate font-mono text-right text-ink-deep">{item.sn}</span><CopyTextButton value={item.sn} label="SN" /></div></div>
-                  {item.itemNumber && <div className="flex items-center justify-between gap-3"><span className="text-ink-soft">编号</span><div className="flex min-w-0 items-center gap-1"><span className="truncate font-mono text-right text-ink-deep">{item.itemNumber}</span><CopyTextButton value={item.itemNumber} label="编号" /></div></div>}
-                  <div className="flex items-center justify-between gap-3"><span className="text-ink-soft">供应商</span><span className="truncate text-right text-ink-deep">{item.supplierName || '-'}</span></div>
+                <div className="mt-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-3"><span className="shrink-0 text-ink-soft">SN / IMEI</span><InventoryIdentifier value={item.sn} label="SN" /></div>
+                  {item.itemNumber && <div className="flex items-center justify-between gap-3"><span className="shrink-0 text-ink-soft">编号</span><InventoryIdentifier value={item.itemNumber} label="编号" /></div>}
+                  <div className="flex items-start justify-between gap-3 text-right"><span className="shrink-0 leading-5 text-ink-soft">配置</span><InventoryConfiguration item={item} /></div>
+                  <div className="flex items-center justify-between gap-3"><span className="shrink-0 text-ink-soft">归属仓</span><span className="truncate text-ink-deep" title={warehouseName(item)}>{warehouseName(item)}</span></div>
+                  {showInventoryDestination(item, true) && <div className="flex justify-between gap-3"><span className="shrink-0 text-ink-soft">去向</span><span className="text-right text-ink-deep [overflow-wrap:anywhere]">{destination(item)}</span></div>}
+                  <div className="flex items-center justify-between gap-3"><span className="shrink-0 text-ink-soft">供应商</span><span className="truncate text-right text-ink-deep">{item.supplierName || '-'}</span></div>
                   <div className="flex items-center justify-between gap-3"><span className="text-ink-soft">采购价</span><span className="font-mono font-semibold text-ink-deep">{formatMoney(item.purchasePrice)}</span></div>
-                  <div className="flex items-center justify-between gap-3"><span className="text-ink-soft">入库日期</span><span className="text-ink-deep">{formatDate(item.inboundDate)}</span></div>
+                  <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-ink-soft">入库日期</span><div className="text-right">{renderTableCell(item, 'inbound')}</div></div>
+                  {(item.remark?.trim() || item.skuRemark?.trim()) && <div className="flex items-start justify-between gap-3"><span className="shrink-0 text-ink-soft">备注</span><div className="min-w-0 text-right"><InventoryRemarks remark={item.remark} skuRemark={item.skuRemark} /></div></div>}
                 </div>
                 <div className="mt-4 flex items-center justify-end border-t border-line/60 pt-3"><button type="button" onClick={() => openDetails(item)} className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] text-primary transition-colors hover:bg-primary/10"><Eye className="h-3.5 w-3.5" />详情</button></div>
               </article>
@@ -1576,21 +1643,27 @@ export default function InventoryPage() {
         )}
       </section>
 
-      {selected && active && (
+      {selected && selectedAge && active && (
         <div className="fixed inset-x-0 bottom-0 top-[100px] z-50 flex justify-end" role="dialog" aria-modal="true" aria-label="库存详情">
           <button type="button" onClick={closeDetails} className="absolute inset-0 bg-ink-deep/20 backdrop-blur-[2px]" aria-label="关闭详情" />
           <aside className="drawer-panel relative z-10 flex h-full w-full max-w-[480px] flex-col bg-paper/95 backdrop-blur-xl shadow-2xl">
-            <header className="flex items-start justify-between border-b border-line px-5 py-4"><div><div className="flex items-center gap-2"><h2 className="text-base font-semibold text-ink-deep">库存详情</h2><span className={statusClass(selected.status)} style={itemStatusStyle(selected)}>{itemStatusLabel(selected)}</span></div><div className="mt-1 flex items-center gap-1"><p className="font-mono text-[12px] text-ink-soft">{selected.sn}</p><CopyTextButton value={selected.sn} label="SN" /></div></div><button type="button" onClick={closeDetails} title="关闭" aria-label="关闭" className="p-2 text-ink-soft hover:bg-white/70 rounded-lg"><X className="w-4 h-4" /></button></header>
+            <header className="flex items-start justify-between border-b border-line px-5 py-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-ink-deep">库存详情</h2>{statusPill(selected)}</div>
+                <div className="mt-1 flex items-center gap-1"><p className="break-all font-mono text-xs text-ink-soft">{selected.sn}</p><CopyTextButton value={selected.sn} label="SN" /></div>
+              </div>
+              <button type="button" onClick={closeDetails} title="关闭" aria-label="关闭" className="shrink-0 rounded-lg p-2 text-ink-soft hover:bg-white/70"><X className="h-4 w-4" /></button>
+            </header>
 
             <div className="flex-1 overflow-y-auto p-5">
               {selected.itemNumber && <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-line/70 bg-white/60 px-3 py-2 text-xs"><dl><DetailField label="编号" value={selected.itemNumber} /></dl><CopyTextButton value={selected.itemNumber} label="编号" /></div>}
-              <div className="mb-5 rounded-xl border border-line/70 bg-white/45 p-4"><div className="mb-3 flex items-center gap-2 text-[13px] font-medium text-ink-deep"><Pencil className="w-4 h-4 text-primary" />{productName(selected)}</div><dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-[12px]"><DetailField label="所在仓库" value={selected.warehouseName || warehouses.find(w => w.id === selected.warehouseId)?.name} /><DetailField label="产品类型" value={selected.productType} /><DetailField label="品牌型号" value={productName(selected)} /><DetailField label="采购价格" value={formatMoney(selected.purchasePrice)} />{selected.productType === '手机' ? <><DetailField label="存储容量" value={selected.storage} /><DetailField label="颜色" value={selected.color} /></> : <><DetailField label="CPU" value={formatCPUDisplay(selected.cpu)} /><DetailField label="内存" value={selected.ram} /><DetailField label="显卡" value={formatGPUDisplay(selected.gpu)} /><DetailField label="硬盘" value={selected.storage} /><DetailField label="屏幕" value={formatScreenDisplay(selected.screen)} /><DetailField label="触屏" value={selected.touchScreen === null ? '未填写' : selected.touchScreen ? '是' : '否'} /></>}<DetailField label="供应商" value={selected.supplierName} /><DetailField label="采购单号" value={selected.purchaseNo} /><DetailField label="入库日期" value={formatDate(selected.inboundDate)} /><DetailField label={selected.status === 'in_stock' || selected.status === 'custom' ? '在库天数' : '入库距今'} value={`${Math.max(0, Number(selected.inboundDays || 0))} 天`} />{selected.soldDate && <DetailField label="售出日期" value={formatDate(selected.soldDate)} />}{selected.sellingPrice !== null && <DetailField label="销售价格" value={formatMoney(selected.sellingPrice)} />}</dl></div>
-              <section className="mb-5 rounded-xl border border-primary/15 bg-primary/5 p-4"><p className="text-xs text-ink-soft">当前去向</p><p className="mt-2 text-sm text-ink-deep">{machineDestination(selected)}</p>{selected.exchangeReservationId && isAdmin && <Link href={`/after-sales?recordId=${encodeURIComponent(selected.exchangeReservationId)}`} className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary">查看换货预留单 {selected.exchangeReservationNo}</Link>}{selected.afterSaleId && isAdmin && <Link href={`/after-sales?recordId=${encodeURIComponent(selected.afterSaleId)}`} className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary">查看关联售后单 {selected.afterSaleNo}</Link>}{isAdmin && <Link href={`/sales/records?search=${encodeURIComponent(selected.sn)}`} className="mt-3 flex text-xs font-medium text-primary">查询本机销售历史</Link>}</section>{selected.statusRecord && <section className="mb-5 rounded-xl border border-line/70 bg-white/60 p-4"><h3 className="mb-3 text-sm font-medium">当前状态登记</h3><dl className="grid grid-cols-2 gap-3 text-xs"><DetailField label="原因" value={selected.statusRecord.reason} /><DetailField label="实际位置" value={`${selected.statusRecord.locationType === 'external' ? '外部 · ' : ''}${selected.statusRecord.location || '未填写'}`} /><DetailField label="位置类别" value={selected.statusRecord.locationType === 'external' ? '外部平台 / 寄卖' : '公司内部'} /><DetailField label="负责人" value={selected.statusRecord.responsiblePerson} /><DetailField label="预计归还" value={formatDate(selected.statusRecord.expectedReturnDate)} /><DetailField label="登记时间" value={formatDisplayDateTime(selected.statusRecord.createdAt || selected.statusRecord.startedAt)} /><DetailField label="可参与业务" value={inventoryBusinessCapabilityText(selected)} /></dl>{selected.statusRecord.remark && <p className="mt-3 whitespace-pre-wrap text-xs text-ink-soft">{selected.statusRecord.remark}</p>}</section>}
+              <div className="mb-5 rounded-xl border border-line/70 bg-white/45 p-4"><div className="mb-3 flex items-center gap-2 text-[13px] font-medium text-ink-deep [overflow-wrap:anywhere]"><Pencil className="h-4 w-4 shrink-0 text-primary" />{productName(selected)}</div><dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-[12px]"><DetailField label="归属仓" value={warehouseName(selected)} /><DetailField label="产品类型" value={selected.productType} /><DetailField label="品牌型号" value={productName(selected)} /><DetailField label="采购价格" value={formatMoney(selected.purchasePrice)} />{selected.productType === '手机' ? <><DetailField label="存储容量" value={selected.storage} /><DetailField label="颜色" value={selected.color} /></> : <><DetailField label="CPU" value={formatCPUDisplay(selected.cpu)} /><DetailField label="内存" value={selected.ram} /><DetailField label="显卡" value={formatGPUDisplay(selected.gpu)} /><DetailField label="硬盘" value={selected.storage} /><DetailField label="屏幕" value={formatScreenDisplay(selected.screen)} /><DetailField label="触屏" value={selected.touchScreen === null ? '未填写' : selected.touchScreen ? '是' : '否'} /></>}<DetailField label="供应商" value={selected.supplierName} /><DetailField label="采购单号" value={selected.purchaseNo} /><DetailField label="入库日期" value={formatDate(selected.inboundDate)} /><DetailField label={selectedAge.label} value={selectedAge.value} />{selected.soldDate && <DetailField label="售出日期" value={formatDate(selected.soldDate)} />}{selected.sellingPrice !== null && <DetailField label="销售价格" value={formatMoney(selected.sellingPrice)} />}</dl></div>
+              <section className="mb-5 rounded-xl border border-primary/15 bg-primary/5 p-4"><p className="text-xs text-ink-soft">当前去向</p><p className="mt-2 text-sm text-ink-deep [overflow-wrap:anywhere]">{destination(selected)}</p>{selected.exchangeReservationId && isAdmin && <Link href={`/after-sales?recordId=${encodeURIComponent(selected.exchangeReservationId)}`} className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary">查看换货预留单 {selected.exchangeReservationNo}</Link>}{selected.afterSaleId && isAdmin && <Link href={`/after-sales?recordId=${encodeURIComponent(selected.afterSaleId)}`} className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-primary">查看关联售后单 {selected.afterSaleNo}</Link>}{isAdmin && <Link href={`/sales/records?search=${encodeURIComponent(selected.sn)}`} className="mt-3 flex text-xs font-medium text-primary">查询本机销售历史</Link>}</section>{selected.statusRecord && <section className="mb-5 rounded-xl border border-line/70 bg-white/60 p-4"><h3 className="mb-3 text-sm font-medium">当前状态登记</h3><dl className="grid grid-cols-2 gap-3 text-xs"><DetailField label="原因" value={selected.statusRecord.reason} /><DetailField label="实际位置" value={`${selected.statusRecord.locationType === 'external' ? '外部 · ' : ''}${selected.statusRecord.location || '未填写'}`} /><DetailField label="位置类别" value={selected.statusRecord.locationType === 'external' ? '外部平台 / 寄卖' : '公司内部'} /><DetailField label="负责人" value={selected.statusRecord.responsiblePerson} /><DetailField label="预计归还" value={formatDate(selected.statusRecord.expectedReturnDate)} /><DetailField label="登记时间" value={formatDisplayDateTime(selected.statusRecord.createdAt || selected.statusRecord.startedAt)} /><DetailField label="可参与业务" value={inventoryBusinessCapabilityText(selected)} /></dl>{selected.statusRecord.remark && <p className="mt-3 whitespace-pre-wrap text-xs text-ink-soft">{selected.statusRecord.remark}</p>}</section>}
               <div className="mb-4 flex flex-wrap gap-2">{canEditInventory && <button type="button" className="btn-ghost inline-flex items-center gap-1.5" onClick={openMachineEditor}><Pencil className="h-4 w-4" />编辑机器资料</button>}{isAdmin && (selected.status === 'in_stock' || selected.status === 'custom') && <>{selected.status === 'in_stock' && <button type="button" className="btn-ghost inline-flex items-center gap-1.5" onClick={() => setAssetChangeMachine(selected)}><MemoryStick className="h-4 w-4" />资产变更</button>}<button type="button" className="btn-ghost inline-flex items-center gap-1.5" onClick={() => setStatusDialog({ mode: selected.status === 'custom' ? 'restore' : 'register', machine: selected })}><Wrench className="h-4 w-4" />{selected.status === 'custom' ? '处理当前状态 / 恢复业务' : '登记机器状态'}</button>{isSystemAccount && selected.status === 'in_stock' && <button type="button" className="inline-flex items-center gap-1.5 rounded-lg border border-danger/20 px-3 py-2 text-xs text-danger transition hover:bg-danger/5" onClick={() => setPurgeMachine(selected)}><Trash2 className="h-4 w-4" />永久删除</button>}</>}</div>
               <label htmlFor="inventory-remark" className="mb-2 block text-[13px] font-medium text-ink-deep">备注</label><textarea id="inventory-remark" value={remark} onChange={(event) => setRemark(event.target.value)} rows={5} placeholder="添加库存备注" disabled={!canEditInventory} className="field resize-y" />
               {remarkError && <p role="alert" className="mt-2 text-[12px] text-danger">{remarkError}</p>}
               {!canEditInventory && <p className="mt-2 text-[11px] text-ink-soft">此账号仅可查看机器资料。</p>}
-              {selected.skuRemark && <div className="mt-4 rounded-lg bg-primary/5 px-3 py-2 text-[12px] text-ink-soft">SKU 补充信息：{selected.skuRemark}</div>}
+              {selected.skuRemark && <div className="mt-4 whitespace-pre-wrap rounded-lg bg-primary/5 px-3 py-2 text-[12px] text-ink-soft [overflow-wrap:anywhere]">SKU 补充信息：{selected.skuRemark}</div>}
               <section className="mt-5 rounded-xl border border-line/70 bg-white/45 p-4"><div className="mb-3 flex items-center gap-2 text-[13px] font-medium text-ink-deep"><History className="h-4 w-4 text-primary" />机器资料修改记录</div>{machineEditHistoryLoading ? <p className="text-xs text-ink-soft">加载中...</p> : machineEditHistoryError ? <p role="alert" className="text-xs text-danger">{machineEditHistoryError}</p> : machineEditHistory.length === 0 ? <p className="text-xs text-ink-soft">暂无资料修改记录</p> : <div className="space-y-3">{machineEditHistory.map(entry => <article key={entry.id} className="border-t border-line/60 pt-3 first:border-0 first:pt-0"><p className="text-[11px] text-ink-soft">{formatDisplayDateTime(entry.createdAt)} · {entry.actorName || '未知操作人'}</p><ul className="mt-2 space-y-1">{inventoryEditFields.filter(([field]) => String(entry.beforeData?.[field] ?? '') !== String(entry.afterData?.[field] ?? '')).map(([field, label]) => <li key={field} className="break-words text-[11px] leading-5 text-ink-deep"><span className="text-ink-soft">{label}：</span>{String(entry.beforeData?.[field] ?? '空')}<span className="px-1 text-primary">→</span>{String(entry.afterData?.[field] ?? '空')}</li>)}</ul></article>)}</div>}</section>
               <InventoryMovementTimeline key={`${selected.id}:${movementRevision}`} inventoryId={selected.id} />
             </div>
@@ -1640,22 +1713,7 @@ export default function InventoryPage() {
 }
 
 function DetailField({ label, value }: { label: string; value: string | null | undefined }) {
-  return <div className="min-w-0"><dt className="text-ink-soft">{label}</dt><dd className="mt-0.5 truncate text-ink-deep">{value || '-'}</dd></div>;
-}
-
-function InventoryRemarks({ remark, skuRemark }: { remark: string | null; skuRemark: string | null }) {
-  const machineRemark = remark?.trim();
-  const skuNote = skuRemark?.trim();
-  if (!machineRemark && !skuNote) return <span className="text-[11px] text-ink-soft">-</span>;
-
-  const fullRemark = [machineRemark && `机器备注：${machineRemark}`, skuNote && `SKU备注：${skuNote}`]
-    .filter(Boolean)
-    .join('\n');
-
-  return <div title={fullRemark} className="min-w-0 overflow-hidden text-[11px] leading-5 text-ink-soft">
-    {machineRemark && <p className="truncate"><span className="font-medium text-ink-deep">机器备注：</span>{machineRemark}</p>}
-    {skuNote && <p className="truncate"><span className="font-medium text-ink-deep">SKU备注：</span>{skuNote}</p>}
-  </div>;
+  return <div className="min-w-0"><dt className="text-ink-soft">{label}</dt><dd className="mt-0.5 text-ink-deep [overflow-wrap:anywhere]">{value || '-'}</dd></div>;
 }
 
 function InventoryAssetChangeDialog({ machine, onClose, onSaved }: {
@@ -1743,7 +1801,7 @@ function machineDestination(item: InventoryItem) {
   if (item.status === 'renting') return '租赁出库 · 待归还';
   if (item.status === 'returning') return `供应商退货办理中 · ${item.supplierName || '原供应商'}`;
   if (item.status === 'returned') return `已退回 · ${item.supplierName || '原供应商'}`;
-  if (item.status === 'custom') return `${item.statusRecord?.locationType === 'external' ? '外部 · ' : ''}${item.statusRecord?.location || '已登记自定义状态'}`;
+  if (item.status === 'custom') return `${item.locationType === 'external' || item.statusRecord?.locationType === 'external' ? '外部 · ' : ''}${item.statusRecord?.location || '已登记自定义状态'}`;
   return item.warehouseName || '原归属仓库';
 }
 

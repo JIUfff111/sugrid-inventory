@@ -43,6 +43,7 @@ function run() {
         storage TEXT,
         gpu TEXT,
         screen TEXT,
+        color TEXT,
         supplierName TEXT,
         saleOrderNo TEXT,
         remark TEXT,
@@ -82,6 +83,12 @@ function run() {
     assert.deepEqual(find('configSearch=CG-001'), ['machine-1'], 'description search matches purchase number');
     assert.deepEqual(find('search=SN-001&searchMode=machine&configSearch=ThinkPad'), ['machine-1'], 'identity and description searches compose');
     assert.deepEqual(find('search=SN-001&searchMode=machine&configSearch=NVIDIA'), [], 'identity and description searches narrow results');
+    db.prepare(`INSERT INTO inventory (id, sn, productType, brand, model, storage, color, status) VALUES
+      ('phone-1', '001234567890123', '手机', 'Apple', 'iPhone 15', '256GB', '蓝色', 'in_stock'),
+      ('phone-2', '001234567890124', '手机', 'Apple', 'iPhone 15', '256GB', '黑色', 'sold')`).run();
+    assert.deepEqual(find('configSearch=蓝色&brand=Apple&storage=256GB&status=in_stock'), ['phone-1']);
+    assert.deepEqual(find('configSearch=蓝色&status=sold'), []);
+    assert.deepEqual(find('search=001234567890124&searchMode=machine&configSearch=iPhone&color=黑色'), ['phone-2']);
     assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
     assert.equal(db.pragma('foreign_key_check').length, 0);
     console.log('PASS inventory search split: identity search is SN/item number only; description search covers brand, model, configuration, remarks and order references');

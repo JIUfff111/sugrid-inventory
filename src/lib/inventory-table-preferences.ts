@@ -50,7 +50,9 @@ export const INVENTORY_TABLE_OLDER_LEGACY_PREFERENCE_KEY = 'inventory-table-pref
 export const INVENTORY_TABLE_COLUMN_MIN_WIDTH = 75;
 export const INVENTORY_TABLE_COLUMN_MAX_WIDTH = 600;
 export const INVENTORY_TABLE_MAX_FROZEN_COLUMNS = 4;
-const LEGACY_REMARKS_DEFAULT_WIDTH = 190;
+const PREVIOUS_WIDTHS: Partial<Record<InventoryTableColumnKey, number>> = {
+  machine: 180, configuration: 210, remarks: 130, serial: 170, warehouse: 140, status: 160, inbound: 160,
+};
 
 export const INVENTORY_TABLE_COLUMN_DEFINITIONS: ReadonlyArray<{
   key: InventoryTableColumnKey;
@@ -58,33 +60,33 @@ export const INVENTORY_TABLE_COLUMN_DEFINITIONS: ReadonlyArray<{
   defaultWidth: number;
   defaultVisible?: boolean;
 }> = [
-  { key: 'machine', label: '机器信息（汇总）', defaultWidth: 180 },
+  { key: 'machine', label: '机器信息（汇总）', defaultWidth: 186 },
   { key: 'productType', label: '产品类型', defaultWidth: 120, defaultVisible: false },
   { key: 'brand', label: '品牌', defaultWidth: 110, defaultVisible: false },
   { key: 'model', label: '型号', defaultWidth: 160, defaultVisible: false },
   { key: 'year', label: '年份', defaultWidth: 85, defaultVisible: false },
-  { key: 'configuration', label: '配置（汇总）', defaultWidth: 210 },
+  { key: 'configuration', label: '配置（汇总）', defaultWidth: 188 },
   { key: 'cpu', label: 'CPU', defaultWidth: 150, defaultVisible: false },
   { key: 'ram', label: '内存', defaultWidth: 100, defaultVisible: false },
   { key: 'storage', label: '硬盘', defaultWidth: 110, defaultVisible: false },
   { key: 'gpu', label: '显卡', defaultWidth: 150, defaultVisible: false },
   { key: 'screen', label: '屏幕', defaultWidth: 120, defaultVisible: false },
   { key: 'touchScreen', label: '触屏', defaultWidth: 90, defaultVisible: false },
-  { key: 'remarks', label: '备注（汇总）', defaultWidth: 130 },
+  { key: 'remarks', label: '备注（汇总）', defaultWidth: 80 },
   { key: 'machineRemark', label: '机器备注', defaultWidth: 190, defaultVisible: false },
   { key: 'skuRemark', label: 'SKU 备注', defaultWidth: 190, defaultVisible: false },
-  { key: 'serial', label: 'SN / 编号（汇总）', defaultWidth: 170 },
+  { key: 'serial', label: 'SN / 编号（汇总）', defaultWidth: 174 },
   { key: 'sn', label: 'SN / IMEI', defaultWidth: 165, defaultVisible: false },
   { key: 'itemNumber', label: '编号', defaultWidth: 120, defaultVisible: false },
   { key: 'source', label: '采购来源（汇总）', defaultWidth: 210, defaultVisible: false },
   { key: 'supplier', label: '供应商', defaultWidth: 150, defaultVisible: false },
   { key: 'purchaseNo', label: '采购单号', defaultWidth: 150, defaultVisible: false },
-  { key: 'warehouse', label: '仓库', defaultWidth: 140 },
+  { key: 'warehouse', label: '仓库', defaultWidth: 98 },
   { key: 'purchasePrice', label: '采购价', defaultWidth: 110 },
-  { key: 'status', label: '状态与去向（汇总）', defaultWidth: 160 },
+  { key: 'status', label: '状态与去向（汇总）', defaultWidth: 144 },
   { key: 'statusOnly', label: '状态', defaultWidth: 125, defaultVisible: false },
   { key: 'destination', label: '当前去向', defaultWidth: 170, defaultVisible: false },
-  { key: 'inbound', label: '入库日期 / 库龄（汇总）', defaultWidth: 160 },
+  { key: 'inbound', label: '入库日期 / 库龄（汇总）', defaultWidth: 120 },
   { key: 'inboundDate', label: '入库日期', defaultWidth: 130, defaultVisible: false },
   { key: 'inboundDays', label: '库龄', defaultWidth: 100, defaultVisible: false },
 ];
@@ -120,10 +122,20 @@ export function clampInventoryTableColumnWidth(value: unknown, fallback: number)
   return Math.min(INVENTORY_TABLE_COLUMN_MAX_WIDTH, Math.max(INVENTORY_TABLE_COLUMN_MIN_WIDTH, Math.round(width)));
 }
 
+// 表格按查找机器的顺序排列，导出和历史偏好仍使用原字段顺序。
+const DEFAULT_GROUP_ORDER: InventoryTableColumnKey[] = [
+  'machine', 'serial', 'configuration', 'warehouse', 'status', 'purchasePrice', 'inbound', 'remarks', 'source',
+];
+const defaultColumnOrder = DEFAULT_GROUP_ORDER.flatMap((key) => [
+  key, ...(INVENTORY_TABLE_COLUMN_GROUPS.find((group) => group.summary === key)?.details ?? []),
+]);
+const orderedDefinitions = [...INVENTORY_TABLE_COLUMN_DEFINITIONS].sort((a, b) =>
+  defaultColumnOrder.indexOf(a.key) - defaultColumnOrder.indexOf(b.key));
+
 export function createDefaultInventoryTablePreferences(): InventoryTablePreferences {
   return {
     density: 'normal',
-    columns: INVENTORY_TABLE_COLUMN_DEFINITIONS.map(({ key, defaultWidth, defaultVisible }) => ({
+    columns: orderedDefinitions.map(({ key, defaultWidth, defaultVisible }) => ({
       key,
       visible: defaultVisible !== false,
       width: defaultWidth,
@@ -177,52 +189,33 @@ export function normalizeInventoryTablePreferences(value: unknown): InventoryTab
   };
 }
 
-export function migrateLegacyInventoryTablePreferences(value: unknown) {
-  const preferences = normalizeInventoryTablePreferences(value);
-  const matchesLegacyDefault = preferences.density === 'normal'
-    && preferences.columns.length === INVENTORY_TABLE_COLUMN_DEFINITIONS.length
-    && preferences.columns.every((column, index) => {
-      const definition = INVENTORY_TABLE_COLUMN_DEFINITIONS[index];
-      const wasVisibleByDefault = column.key === 'source'
-        ? true
-        : column.key === 'warehouse'
-          ? false
-          : definition.defaultVisible !== false;
-      const wasDefaultWidth = column.key === 'remarks'
-        ? column.width === LEGACY_REMARKS_DEFAULT_WIDTH
-        : column.width === definition.defaultWidth;
-      return column.key === definition.key
-        && column.visible === wasVisibleByDefault
-        && wasDefaultWidth
-        && column.freeze === 'none';
-    });
-
-  return matchesLegacyDefault ? createDefaultInventoryTablePreferences() : migrateStoredInventoryTablePreferences(preferences);
+// 先匹配完整原始记录，再做容错归一化，避免把用户调过的列误判成默认值。
+function matchesPreviousLayout(value: unknown, version: 1 | 2 | 3) {
+  const candidate = value as Partial<InventoryTablePreferences> | null;
+  const columns = candidate?.columns;
+  if (candidate?.density !== 'normal' || !Array.isArray(columns) || columns.length !== INVENTORY_TABLE_COLUMN_DEFINITIONS.length) return false;
+  return INVENTORY_TABLE_COLUMN_DEFINITIONS.every(({ key, defaultVisible, defaultWidth }, index) => {
+    const column = columns[index];
+    if (column?.key !== key) return false;
+    let visible = defaultVisible !== false;
+    if (version === 1 && (key === 'source' || key === 'warehouse')) visible = key === 'source';
+    const width = version < 3 && key === 'remarks' ? 190 : PREVIOUS_WIDTHS[key] ?? defaultWidth;
+    // v3 曾发布过不冻结和左侧冻结机型两个默认版本。
+    const validFreeze = column.freeze === 'none' || (version === 3 && key === 'machine' && column.freeze === 'left');
+    return validFreeze && column.visible === visible && column.width === width;
+  });
 }
 
-export function migrateCurrentInventoryTablePreferences(value: unknown) {
-  const preferences = migrateStoredInventoryTablePreferences(value);
-  const defaults = createDefaultInventoryTablePreferences();
-  const matchesPreviousDefault = preferences.density === defaults.density
-    && preferences.columns.length === defaults.columns.length
-    && preferences.columns.every((column, index) => {
-      const currentDefault = defaults.columns[index];
-      return column.key === currentDefault.key
-        && column.visible === currentDefault.visible
-        && column.width === currentDefault.width
-        && column.freeze === 'none';
-    });
-
-  return matchesPreviousDefault ? defaults : preferences;
+export function migrateLegacyInventoryTablePreferences(value: unknown) {
+  return matchesPreviousLayout(value, 1) ? createDefaultInventoryTablePreferences() : normalizeInventoryTablePreferences(value);
 }
 
 export function migrateStoredInventoryTablePreferences(value: unknown) {
-  const preferences = normalizeInventoryTablePreferences(value);
-  const remarks = preferences.columns.find((column) => column.key === 'remarks');
-  if (remarks?.width === LEGACY_REMARKS_DEFAULT_WIDTH) {
-    remarks.width = INVENTORY_TABLE_COLUMN_DEFINITIONS.find((column) => column.key === 'remarks')!.defaultWidth;
-  }
-  return preferences;
+  return matchesPreviousLayout(value, 2) ? createDefaultInventoryTablePreferences() : normalizeInventoryTablePreferences(value);
+}
+
+export function migrateCurrentInventoryTablePreferences(value: unknown) {
+  return matchesPreviousLayout(value, 3) ? createDefaultInventoryTablePreferences() : normalizeInventoryTablePreferences(value);
 }
 
 export function setInventoryTableColumnVisibility(
@@ -255,6 +248,13 @@ export function setInventoryTableColumnWidth(
     ...preferences,
     columns: preferences.columns.map((item) => item.key === key ? { ...item, width: nextWidth } : item),
   };
+}
+
+export function canFreezeInventoryTableColumns(columns: InventoryTableColumnPreference[], availableWidth: number) {
+  const frozenWidth = columns.reduce((width, column) =>
+    column.visible && column.freeze !== 'none' ? width + column.width : width, 0);
+  // 为中间横向滚动的内容保留约一个常规数据列的宽度。
+  return availableWidth >= frozenWidth + 160;
 }
 
 export function getInventoryTableFrozenOffsets(

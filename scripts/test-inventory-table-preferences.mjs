@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createDefaultInventoryTablePreferences,
+  canFreezeInventoryTableColumns,
   getInventoryTableFrozenOffsets,
   legacyInventoryTablePreferenceStorageKey,
   olderLegacyInventoryTablePreferenceStorageKey,
@@ -15,6 +16,21 @@ import {
   setInventoryTableColumnVisibility,
 } from '../src/lib/inventory-table-preferences.ts';
 
+const previousWidths = { machine: 180, configuration: 210, remarks: 130, serial: 170, warehouse: 140, status: 160, inbound: 160 };
+function previousPreferences(version) {
+  return {
+    density: 'normal',
+    columns: INVENTORY_TABLE_COLUMN_DEFINITIONS.map((definition) => ({
+      key: definition.key,
+      visible: version === 1 && ['source', 'warehouse'].includes(definition.key)
+        ? definition.key === 'source'
+        : definition.defaultVisible !== false,
+      width: definition.key === 'remarks' && version < 3 ? 190 : previousWidths[definition.key] ?? definition.defaultWidth,
+      freeze: version === 3 && definition.key === 'machine' ? 'left' : 'none',
+    })),
+  };
+}
+
 test('defaults show the main inventory columns with neutral density and independent settings', () => {
   const defaults = createDefaultInventoryTablePreferences();
   assert.equal(defaults.density, 'normal');
@@ -24,9 +40,12 @@ test('defaults show the main inventory columns with neutral density and independ
   assert.equal(defaults.columns.find((column) => column.key === 'supplier').visible, false);
   assert.equal(defaults.columns.find((column) => column.key === 'purchaseNo').visible, false);
   assert.equal(defaults.columns.find((column) => column.key === 'warehouse').visible, true);
-  assert.equal(defaults.columns.find((column) => column.key === 'remarks').width, 130);
+  assert.equal(defaults.columns.find((column) => column.key === 'remarks').width, 80);
   assert.equal(defaults.columns.find((column) => column.key === 'machine').freeze, 'left');
   assert.ok(defaults.columns.filter((column) => column.key !== 'machine').every((column) => column.freeze === 'none'));
+  assert.deepEqual(defaults.columns.filter((column) => column.visible).map((column) => column.key),
+    ['machine', 'serial', 'configuration', 'warehouse', 'status', 'purchasePrice', 'inbound', 'remarks']);
+  assert.equal(defaults.columns.filter((column) => column.visible).reduce((width, column) => width + column.width, 44 + 44), 1188);
   assert.equal(getInventoryTableFrozenOffsets(defaults.columns, { selectionWidth: 44 }).machine.left, 44);
   defaults.columns[0].width = 400;
   assert.notEqual(createDefaultInventoryTablePreferences().columns[0].width, 400);
@@ -88,10 +107,10 @@ test('frozen offsets include selection and action columns and adapt for viewers'
   const withSelection = getInventoryTableFrozenOffsets(preferences.columns, { selectionWidth: 44, actionsWidth: 96 });
   const forViewer = getInventoryTableFrozenOffsets(preferences.columns, { selectionWidth: 0, actionsWidth: 96 });
   assert.equal(withSelection.machine.left, 44);
-  assert.equal(withSelection.configuration.left, 224);
+  assert.equal(withSelection.configuration.left, 230);
   assert.equal(withSelection.inbound.right, 96);
   assert.equal(forViewer.machine.left, 0);
-  assert.equal(forViewer.configuration.left, 180);
+  assert.equal(forViewer.configuration.left, 186);
 });
 
 test('resizing one column clamps its width and moves following frozen columns', () => {
@@ -102,8 +121,8 @@ test('resizing one column clamps its width and moves following frozen columns', 
   });
   const resized = setInventoryTableColumnWidth(withSecondFrozen, 'machine', 235);
   assert.equal(resized.columns.find((column) => column.key === 'machine').width, 235);
-  assert.equal(withSecondFrozen.columns.find((column) => column.key === 'machine').width, 180);
-  assert.equal(resized.columns.find((column) => column.key === 'configuration').width, 210);
+  assert.equal(withSecondFrozen.columns.find((column) => column.key === 'machine').width, 186);
+  assert.equal(resized.columns.find((column) => column.key === 'configuration').width, 188);
   assert.equal(getInventoryTableFrozenOffsets(resized.columns, { selectionWidth: 44 }).configuration.left, 279);
   assert.equal(setInventoryTableColumnWidth(resized, 'machine', 20).columns.find((column) => column.key === 'machine').width, 75);
   assert.equal(setInventoryTableColumnWidth(resized, 'machine', 999).columns.find((column) => column.key === 'machine').width, 600);
@@ -118,55 +137,68 @@ test('settings are isolated by account in local storage', () => {
   assert.match(olderLegacyInventoryTablePreferenceStorageKey('admin-1'), /^inventory-table-preferences:v1:/);
 });
 
-test('migration narrows the old default remarks width and preserves customized table preferences', () => {
-  const oldPreferences = createDefaultInventoryTablePreferences();
-  oldPreferences.columns.find((column) => column.key === 'remarks').width = 190;
+test('customized historical widths, visibility, order and density are preserved', () => {
+  const oldPreferences = previousPreferences(2);
   oldPreferences.columns.find((column) => column.key === 'brand').visible = true;
   oldPreferences.columns.find((column) => column.key === 'machine').visible = false;
   oldPreferences.columns.find((column) => column.key === 'model').width = 230;
 
   const migrated = migrateStoredInventoryTablePreferences(oldPreferences);
-  assert.equal(migrated.columns.find((column) => column.key === 'remarks').width, 130);
+  assert.equal(migrated.columns.find((column) => column.key === 'remarks').width, 190);
   assert.equal(migrated.columns.find((column) => column.key === 'brand').visible, true);
   assert.equal(migrated.columns.find((column) => column.key === 'machine').visible, false);
   assert.equal(migrated.columns.find((column) => column.key === 'model').width, 230);
+  assert.equal(migrated.columns[0].key, oldPreferences.columns[0].key);
+  assert.equal(migrated.columns.some((column) => column.freeze === 'left'), false);
 
   const customRemarks = structuredClone(oldPreferences);
   customRemarks.columns.find((column) => column.key === 'remarks').width = 245;
   assert.equal(migrateStoredInventoryTablePreferences(customRemarks).columns.find((column) => column.key === 'remarks').width, 245);
 });
 
-test('migration applies the new defaults to untouched legacy settings and preserves custom layouts', () => {
-  const legacyDefault = createDefaultInventoryTablePreferences();
-  legacyDefault.columns.forEach((column) => { column.freeze = 'none'; });
-  legacyDefault.columns.find((column) => column.key === 'remarks').width = 190;
-  legacyDefault.columns.find((column) => column.key === 'source').visible = true;
-  legacyDefault.columns.find((column) => column.key === 'warehouse').visible = false;
+test('complete untouched v1 and v2 defaults upgrade while customized versions remain intact', () => {
+  const legacyDefault = previousPreferences(1);
+  const migratedV1 = migrateLegacyInventoryTablePreferences(legacyDefault);
+  assert.equal(migratedV1.columns.find((column) => column.key === 'source').visible, false);
+  assert.equal(migratedV1.columns.find((column) => column.key === 'warehouse').visible, true);
+  assert.equal(migratedV1.columns.find((column) => column.key === 'remarks').width, 80);
 
-  const migratedDefault = migrateLegacyInventoryTablePreferences(legacyDefault);
-  assert.equal(migratedDefault.columns.find((column) => column.key === 'source').visible, false);
-  assert.equal(migratedDefault.columns.find((column) => column.key === 'warehouse').visible, true);
-  assert.equal(migratedDefault.columns.find((column) => column.key === 'remarks').width, 130);
+  const migratedV2 = migrateStoredInventoryTablePreferences(previousPreferences(2));
+  assert.deepEqual(migratedV2, migratedV1);
 
   const customized = structuredClone(legacyDefault);
   customized.density = 'compact';
   customized.columns.find((column) => column.key === 'brand').visible = true;
   customized.columns.find((column) => column.key === 'remarks').width = 145;
   const migratedCustom = migrateLegacyInventoryTablePreferences(customized);
-  assert.deepEqual(migratedCustom, normalizeInventoryTablePreferences(customized));
+  assert.equal(migratedCustom.density, 'compact');
+  assert.equal(migratedCustom.columns.find((column) => column.key === 'brand').visible, true);
+  assert.equal(migratedCustom.columns.find((column) => column.key === 'remarks').width, 145);
+  assert.equal(migratedCustom.columns[0].key, 'machine');
 });
 
-test('migration updates untouched saved defaults while preserving customized layouts', () => {
-  const previousDefault = createDefaultInventoryTablePreferences();
-  previousDefault.columns.find((column) => column.key === 'machine').freeze = 'none';
+test('complete untouched v3 defaults upgrade while customized layouts retain their preferences', () => {
+  const previousDefault = previousPreferences(3);
   const migratedDefault = migrateCurrentInventoryTablePreferences(previousDefault);
   assert.equal(migratedDefault.columns.find((column) => column.key === 'machine').freeze, 'left');
+
+  const previousUnfrozen = structuredClone(previousDefault);
+  previousUnfrozen.columns.find((column) => column.key === 'machine').freeze = 'none';
+  assert.equal(migrateCurrentInventoryTablePreferences(previousUnfrozen).columns.find((column) => column.key === 'machine').freeze, 'left');
 
   const customized = structuredClone(previousDefault);
   customized.columns.find((column) => column.key === 'brand').visible = true;
   customized.columns.find((column) => column.key === 'machine').visible = false;
   const migratedCustom = migrateCurrentInventoryTablePreferences(customized);
-  assert.equal(migratedCustom.columns.find((column) => column.key === 'machine').freeze, 'none');
+  assert.equal(migratedCustom.columns.find((column) => column.key === 'machine').freeze, 'left');
   assert.equal(migratedCustom.columns.find((column) => column.key === 'brand').visible, true);
   assert.equal(migratedCustom.columns.find((column) => column.key === 'machine').visible, false);
+});
+
+test('freezing remains enabled only when the frozen columns leave room for scrolling content', () => {
+  const columns = createDefaultInventoryTablePreferences().columns;
+  assert.equal(canFreezeInventoryTableColumns(columns, 346), true);
+  assert.equal(canFreezeInventoryTableColumns(columns, 345), false);
+  columns.find((column) => column.key === 'serial').freeze = 'left';
+  assert.equal(canFreezeInventoryTableColumns(columns, 346), false);
 });
