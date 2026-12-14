@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   createDefaultInventoryTablePreferences,
   canFreezeInventoryTableColumns,
+  getInventoryTableDisplayColumns,
   getInventoryTableFrozenOffsets,
   legacyInventoryTablePreferenceStorageKey,
   olderLegacyInventoryTablePreferenceStorageKey,
@@ -201,4 +202,70 @@ test('freezing remains enabled only when the frozen columns leave room for scrol
   assert.equal(canFreezeInventoryTableColumns(columns, 345), false);
   columns.find((column) => column.key === 'serial').freeze = 'left';
   assert.equal(canFreezeInventoryTableColumns(columns, 346), false);
+});
+
+test('saved compact widths fill the 1396px results area without changing the stored layout', () => {
+  const { columns } = createDefaultInventoryTablePreferences();
+  const savedWidths = [128, 213, 159, 104, 75, 75, 88, 160];
+  columns.filter(column => column.visible).forEach((column, index) => { column.width = savedWidths[index]; });
+  const saved = structuredClone(columns);
+  const baseWidths = [128, 213, 159, 104, 110, 110, 88, 160];
+  for (const containerWidth of [804, 1000, 1192, 1280]) {
+    const display = getInventoryTableDisplayColumns(columns, containerWidth - 88);
+    assert.deepEqual(display.map(column => column.baseWidth), baseWidths);
+    assert.ok(display.find(column => column.key === 'status').width >= 110);
+    assert.ok(display.find(column => column.key === 'purchasePrice').width >= 110);
+    assert.equal(display.reduce((sum, column) => sum + column.width, 88), Math.max(1160, containerWidth));
+  }
+
+  const wide = getInventoryTableDisplayColumns(columns, 1396 - 88);
+  assert.equal(wide.reduce((sum, column) => sum + column.width, 88), 1396);
+  assert.deepEqual(wide.map(column => column.baseWidth), baseWidths);
+  assert.ok(wide.find(column => column.key === 'machine').width >= 186);
+  assert.ok(wide.find(column => column.key === 'configuration').width >= 210);
+  assert.ok(wide.find(column => column.key === 'status').width >= 125);
+  assert.ok(wide.find(column => column.key === 'purchasePrice').width >= 110);
+  assert.deepEqual(columns, saved);
+});
+
+test('default and viewer layouts fill the available area after hiding and reordering columns', () => {
+  const { columns } = createDefaultInventoryTablePreferences();
+  for (const selectionWidth of [44, 0]) {
+    const fixedWidth = selectionWidth + 44;
+    const available = 1396 - fixedWidth;
+    const visible = getInventoryTableDisplayColumns(columns, available);
+    assert.equal(visible.reduce((sum, column) => sum + column.width, fixedWidth), 1396);
+    const reordered = columns.toReversed().map(column => column.key === 'machine' ? { ...column, visible: false } : column);
+    const display = getInventoryTableDisplayColumns(reordered, available);
+    assert.deepEqual(display.map(column => column.key), ['remarks', 'inbound', 'purchasePrice', 'status', 'warehouse', 'configuration', 'serial']);
+    assert.equal(display.reduce((sum, column) => sum + column.width, fixedWidth), 1396);
+  }
+});
+
+test('a single visible column can fill the table beyond the maximum preference width', () => {
+  const { columns } = createDefaultInventoryTablePreferences();
+  const display = getInventoryTableDisplayColumns(columns.slice(0, 1), 1308);
+  assert.equal(display.length, 1);
+  assert.equal(display[0].width, 1308);
+  assert.equal(display[0].baseWidth, 186);
+});
+
+test('manual resizing changes only the preferred width and all frozen offsets use rendered widths', () => {
+  const preferences = createDefaultInventoryTablePreferences();
+  const columns = preferences.columns.filter(column => ['machine', 'serial', 'status', 'purchasePrice'].includes(column.key));
+  columns[1].freeze = 'left';
+  columns[2].freeze = 'right';
+  columns[3].freeze = 'right';
+  const original = getInventoryTableDisplayColumns(columns, 1308);
+  const adjusted = setInventoryTableColumnWidth({ ...preferences, columns }, 'machine', original[0].baseWidth + 10);
+  assert.deepEqual(adjusted.columns.map(column => column.width), [196, 174, 144, 110]);
+  const display = getInventoryTableDisplayColumns(adjusted.columns, 1308);
+  assert.ok(display[0].width > original[0].width);
+  const offsets = getInventoryTableFrozenOffsets(display, { selectionWidth: 44, actionsWidth: 44 });
+  assert.equal(offsets.serial.left, 44 + display[0].width);
+  assert.equal(offsets.status.right, 44 + display[3].width);
+  assert.equal(canFreezeInventoryTableColumns(display, 1308), false);
+  const pair = getInventoryTableDisplayColumns(columns.slice(0, 2), 1308);
+  assert.ok(pair[0].width > 600);
+  assert.equal(getInventoryTableFrozenOffsets(pair).serial.left, pair[0].width);
 });

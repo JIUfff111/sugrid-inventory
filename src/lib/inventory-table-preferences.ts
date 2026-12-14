@@ -250,6 +250,39 @@ export function setInventoryTableColumnWidth(
   };
 }
 
+// 根据内容长度分配空余空间，固定的选择、详情列不参与分配。
+const columnGrowthWeights: Partial<Record<InventoryTableColumnKey, number>> = {
+  machine: 7, model: 7, configuration: 8, status: 4, statusOnly: 4, destination: 4,
+  purchasePrice: 2, inbound: 2,
+};
+
+// 历史设置可能把状态和采购价缩到 75px，先为表头和常用金额留出空间。
+export function getInventoryTableDisplayMinWidth(key: InventoryTableColumnKey) {
+  return key === 'status' || key === 'purchasePrice' ? 110 : INVENTORY_TABLE_COLUMN_MIN_WIDTH;
+}
+
+export function getInventoryTableDisplayColumns(columns: InventoryTableColumnPreference[], availableWidth: number) {
+  const visible = columns.filter((column) => column.visible).map((column) => {
+    const baseWidth = Math.max(column.width, getInventoryTableDisplayMinWidth(column.key));
+    return { ...column, baseWidth, width: baseWidth };
+  });
+  const baseWidth = visible.reduce((sum, column) => sum + column.baseWidth, 0);
+  const extraWidth = Math.round(availableWidth) - baseWidth;
+  if (extraWidth <= 0) return visible;
+
+  // 累计取整保证各列之和恰好等于表宽。拖动与键盘调宽使用扩展前的基础宽度。
+  const totalWeight = visible.reduce((sum, column) => sum + (columnGrowthWeights[column.key] ?? 1), 0);
+  let weight = 0;
+  let allocated = 0;
+  for (const column of visible) {
+    weight += columnGrowthWeights[column.key] ?? 1;
+    const target = Math.round(extraWidth * weight / totalWeight);
+    column.width += target - allocated;
+    allocated = target;
+  }
+  return visible;
+}
+
 export function canFreezeInventoryTableColumns(columns: InventoryTableColumnPreference[], availableWidth: number) {
   const frozenWidth = columns.reduce((width, column) =>
     column.visible && column.freeze !== 'none' ? width + column.width : width, 0);
@@ -267,14 +300,14 @@ export function getInventoryTableFrozenOffsets(
   for (const column of visible) {
     if (column.freeze !== 'left') continue;
     offsets[column.key] = { ...offsets[column.key], left };
-    left += clampInventoryTableColumnWidth(column.width, 160);
+    left += column.width;
   }
 
   let right = options.actionsWidth || 0;
   for (const column of [...visible].reverse()) {
     if (column.freeze !== 'right') continue;
     offsets[column.key] = { ...offsets[column.key], right };
-    right += clampInventoryTableColumnWidth(column.width, 160);
+    right += column.width;
   }
   return offsets;
 }

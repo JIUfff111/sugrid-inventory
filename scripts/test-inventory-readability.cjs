@@ -126,6 +126,17 @@ test('inventory result presentation keeps selection controls in a fixed-height t
   assert.match(page, /data-density=\{displayedTablePreferences\.density\}/);
 });
 
+test('inventory table uses displayed widths for layout and base widths for manual resizing', () => {
+  const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
+  assert.match(page, /getInventoryTableDisplayColumns\(displayedTablePreferences\.columns, availableColumnWidth\)/);
+  assert.match(page, /getInventoryTableFrozenOffsets\(visibleTableColumns,/);
+  assert.match(page, /tableMinWidth = visibleTableColumns\.reduce/);
+  assert.match(page, /<div className="overflow-x-auto" role="region" aria-label="库存表格，可左右滚动"/);
+  assert.match(page, /beginColumnResize\(event, column\.key, column\.baseWidth\)/);
+  assert.match(page, /adjustColumnWidthWithKeyboard\(event, column\.key, column\.baseWidth\)/);
+  assert.match(page, /const price = formatMoney\(item\.purchasePrice\);\s*return <span className="block truncate text-right [^"]+" title=\{price\}>\{price\}<\/span>/);
+});
+
 test('inventory status overflow menu is viewport-anchored and does not resize its page container', () => {
   const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
   assert.match(page, /createPortal\(<div ref=\{statusMenuRef\}[^>]+className="fixed z-\[12000\]/);

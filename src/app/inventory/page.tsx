@@ -38,12 +38,13 @@ import {
   createDefaultInventoryTablePreferences,
   canFreezeInventoryTableColumns,
   clampInventoryTableColumnWidth,
+  getInventoryTableDisplayColumns,
+  getInventoryTableDisplayMinWidth,
   getInventoryTableFrozenOffsets,
   legacyInventoryTablePreferenceStorageKey,
   olderLegacyInventoryTablePreferenceStorageKey,
   INVENTORY_TABLE_COLUMN_DEFINITIONS,
   INVENTORY_TABLE_COLUMN_MAX_WIDTH,
-  INVENTORY_TABLE_COLUMN_MIN_WIDTH,
   inventoryTablePreferenceStorageKey,
   migrateCurrentInventoryTablePreferences,
   migrateLegacyInventoryTablePreferences,
@@ -1263,32 +1264,33 @@ export default function InventoryPage() {
       : clampInventoryTableColumnWidth(session.startWidth + event.clientX - session.startX, session.startWidth);
     columnResizeSession.current = null;
     setColumnResizePreview(null);
-    saveTableColumnWidth(session.key, width);
+    const nextWidth = Math.max(width, getInventoryTableDisplayMinWidth(session.key));
+    if (nextWidth !== session.startWidth) saveTableColumnWidth(session.key, nextWidth);
   };
 
   const adjustColumnWidthWithKeyboard = (event: KeyboardEvent<HTMLSpanElement>, key: InventoryTableColumnKey, width: number) => {
     let nextWidth = width;
     if (event.key === 'ArrowLeft') nextWidth -= event.shiftKey ? 25 : 10;
     else if (event.key === 'ArrowRight') nextWidth += event.shiftKey ? 25 : 10;
-    else if (event.key === 'Home') nextWidth = INVENTORY_TABLE_COLUMN_MIN_WIDTH;
+    else if (event.key === 'Home') nextWidth = getInventoryTableDisplayMinWidth(key);
     else if (event.key === 'End') nextWidth = INVENTORY_TABLE_COLUMN_MAX_WIDTH;
     else return;
     event.preventDefault();
     event.stopPropagation();
-    saveTableColumnWidth(key, nextWidth);
+    nextWidth = Math.max(nextWidth, getInventoryTableDisplayMinWidth(key));
+    if (nextWidth !== width) saveTableColumnWidth(key, nextWidth);
   };
 
   const displayedTablePreferences = columnResizePreview
     ? setInventoryTableColumnWidth(tablePreferences, columnResizePreview.key, columnResizePreview.width)
     : tablePreferences;
-  const visibleTableColumns = displayedTablePreferences.columns.filter((column) => column.visible);
-  const warehouseVisible = visibleTableColumns.some((column) => column.key === 'warehouse');
   const selectionColumnWidth = isViewer ? 0 : 44;
   const actionColumnWidth = 44;
-  const tableColumnFreezingEnabled = !narrowResults && canFreezeInventoryTableColumns(
-    visibleTableColumns, resultsWidth - selectionColumnWidth - actionColumnWidth,
-  );
-  const frozenOffsets = getInventoryTableFrozenOffsets(displayedTablePreferences.columns, {
+  const availableColumnWidth = resultsWidth - selectionColumnWidth - actionColumnWidth;
+  const visibleTableColumns = getInventoryTableDisplayColumns(displayedTablePreferences.columns, availableColumnWidth);
+  const warehouseVisible = visibleTableColumns.some((column) => column.key === 'warehouse');
+  const tableColumnFreezingEnabled = !narrowResults && canFreezeInventoryTableColumns(visibleTableColumns, availableColumnWidth);
+  const frozenOffsets = getInventoryTableFrozenOffsets(visibleTableColumns, {
     selectionWidth: selectionColumnWidth,
     actionsWidth: actionColumnWidth,
   });
@@ -1370,8 +1372,10 @@ export default function InventoryPage() {
         return <span className="block truncate font-mono" title={item.purchaseNo || '-'}>{item.purchaseNo || '-'}</span>;
       case 'warehouse':
         return <span className="block truncate" title={warehouseName(item)}>{warehouseName(item)}</span>;
-      case 'purchasePrice':
-        return <span className="block text-right font-medium tabular-nums text-ink-deep [overflow-wrap:anywhere]">{formatMoney(item.purchasePrice)}</span>;
+      case 'purchasePrice': {
+        const price = formatMoney(item.purchasePrice);
+        return <span className="block truncate text-right font-medium tabular-nums text-ink-deep" title={price}>{price}</span>;
+      }
       case 'status':
         return <>{statusPill(item)}{showInventoryDestination(item, warehouseVisible) && <div className="mt-0.5 truncate text-xs text-ink-soft" title={destination(item)}>{destination(item)}</div>}</>;
       case 'statusOnly':
@@ -1578,18 +1582,18 @@ export default function InventoryPage() {
                       role="separator"
                       aria-label={`调整${label}列宽`}
                       aria-orientation="vertical"
-                      aria-valuemin={INVENTORY_TABLE_COLUMN_MIN_WIDTH}
+                      aria-valuemin={getInventoryTableDisplayMinWidth(column.key)}
                       aria-valuemax={INVENTORY_TABLE_COLUMN_MAX_WIDTH}
-                      aria-valuenow={column.width}
+                      aria-valuenow={column.baseWidth}
                       tabIndex={tablePreferencesHydrated ? 0 : -1}
                       aria-disabled={!tablePreferencesHydrated}
                       title="拖动调整列宽；方向键微调"
-                      onPointerDown={(event) => beginColumnResize(event, column.key, column.width)}
+                      onPointerDown={(event) => beginColumnResize(event, column.key, column.baseWidth)}
                       onPointerMove={moveColumnResize}
                       onPointerUp={(event) => finishColumnResize(event)}
                       onPointerCancel={(event) => finishColumnResize(event, true)}
                       onLostPointerCapture={(event) => finishColumnResize(event, true)}
-                      onKeyDown={(event) => adjustColumnWidthWithKeyboard(event, column.key, column.width)}
+                      onKeyDown={(event) => adjustColumnWidthWithKeyboard(event, column.key, column.baseWidth)}
                       className={`absolute inset-y-0 right-0 z-50 flex w-3 touch-none select-none items-center justify-center outline-none focus-visible:bg-primary/10 ${tablePreferencesHydrated ? 'cursor-col-resize' : 'pointer-events-none'}`}
                     ><span className="h-5 w-0.5 rounded-full bg-line-strong transition-colors group-hover:bg-primary group-focus-visible:bg-primary" /></span>
                   </th>;
