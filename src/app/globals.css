@@ -291,6 +291,10 @@ body {
 .data-table tbody tr:hover td {
   background: color-mix(in srgb, var(--color-primary) 4%, transparent);
 }
+/* Filtering to a short list must not push the controls across a container breakpoint. */
+[data-workspace-id="inventory"]:has(> .inventory-page-shell[data-inventory-view="list"]) {
+  scrollbar-gutter: stable;
+}
 .inventory-page-overview {
   display: flex;
   flex-wrap: wrap;

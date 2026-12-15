@@ -1365,7 +1365,7 @@ export default function InventoryPage() {
   </div>;
 
   return (
-    <div className="max-w-[1400px] mx-auto page-transition-enter inventory-page-shell">
+    <div className="max-w-[1400px] mx-auto page-transition-enter inventory-page-shell" data-inventory-view={activeWorkspace}>
       {printPortal}
       <header className="inventory-page-overview">
         <h1 className="sr-only">库存清单</h1>

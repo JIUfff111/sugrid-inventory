@@ -330,6 +330,15 @@ test('inventory table uses displayed widths for layout and base widths for manua
   assert.match(page, /const price = formatMoney\(item\.purchasePrice\);\s*return <span className="block truncate text-right [^"]+" title=\{price\}>\{price\}<\/span>/);
 });
 
+test('inventory list reserves its workspace scrollbar when filtering down to a short result', () => {
+  const layout = fs.readFileSync(path.join(root, 'src/app/ClientLayout.tsx'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
+  const styles = fs.readFileSync(path.join(root, 'src/app/globals.css'), 'utf8');
+  assert.match(layout, /<section data-workspace-id=\{tab\.id\}[^>]*overflow-y-auto/);
+  assert.match(page, /<div className="[^"]*inventory-page-shell"\s+data-inventory-view=\{activeWorkspace\}/);
+  assert.match(styles, /\[data-workspace-id="inventory"\]:has\(> \.inventory-page-shell\[data-inventory-view="list"\]\)\s*\{\s*scrollbar-gutter:\s*stable;/);
+});
+
 test('inventory status overflow menu is viewport-anchored and does not resize its page container', () => {
   const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
   assert.match(page, /createPortal\(<div ref=\{statusMenuRef\}[^>]+className="fixed z-\[12000\]/);
