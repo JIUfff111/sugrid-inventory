@@ -26,7 +26,7 @@ import {
 } from './InventoryFields';
 import { destinationLabels } from '@/lib/inventory-destinations';
 import {
-  buildInventoryQueryParams, readInventoryListQuery, inventoryAnalysisHref, inventoryNavigationTarget, BUSINESS_OPTIONS, EMPTY_FILTERS,
+  buildInventoryQueryParams, readInventoryListQuery, openInventoryAnalysis, inventoryNavigationTarget, BUSINESS_OPTIONS, EMPTY_FILTERS,
   PRIMARY_DESTINATIONS, OTHER_DESTINATIONS, type InventoryFilters,
 } from './inventoryListQuery';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
@@ -421,8 +421,8 @@ export default function InventoryPage() {
   }, [isViewer, router, searchParams]);
 
   useLayoutEffect(() => {
-    if (active && activeWorkspace === 'list') setInventoryQuery(currentListQuery);
-  }, [active, activeWorkspace, currentListQuery, setInventoryQuery]);
+    if (active && activeWorkspace === 'list' && !searchParams.has('view')) setInventoryQuery(currentListQuery);
+  }, [active, activeWorkspace, currentListQuery, searchParams, setInventoryQuery]);
 
   // Read the latest local filters only on navigation, never on a local filter edit.
   const applyNavigation = useEffectEvent((params: URLSearchParams) => {
@@ -1369,10 +1369,8 @@ export default function InventoryPage() {
         <h1 className="sr-only">库存清单</h1>
         {isViewer ? <span className="text-xl font-bold tracking-wide text-ink-deep">库存清单</span> : workspaceNavigation}
         {!isViewer && activeWorkspace === 'list' && (
-          <button type="button" onClick={() => {
-            const scrollTop = resultsRef.current?.closest('[data-workspace-id="inventory"]')?.scrollTop || 0;
-            router.push(inventoryAnalysisHref(currentListQuery, scrollTop), { scroll: false });
-          }} className="btn-ghost inline-flex items-center gap-1.5 text-xs"><BarChart3 className="h-4 w-4" />库存分析</button>
+          <button type="button" onClick={() => openInventoryAnalysis(router, currentListQuery)}
+            className="btn-ghost inline-flex items-center gap-1.5 text-xs"><BarChart3 className="h-4 w-4" />库存分析</button>
         )}
       </header>
 

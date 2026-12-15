@@ -60,6 +60,39 @@ test('the searchable menu preserves personal pin order, stocked inactive statuse
 });
 
 const query = load('src/app/inventory/inventoryListQuery.ts');
+test('navigation uses the latest applied list, but an explicit new URL supersedes a different entry', () => {
+  const source = '/inventory?status=renting&scrollTop=11';
+  const applied = new URLSearchParams('status=external&business=sales&page=2&pageSize=50&customStatusId=A&customStatusId=B');
+  applied.set('search', '01+A&B');
+  applied.set('configSearch', '16GB 银色');
+  for (const key of Object.keys(query.EMPTY_FILTERS)) applied.set(key, `组合 ${key}`);
+  const state = query.readInventoryListQuery(applied);
+  const latest = { source, query: query.buildInventoryQueryParams(state).toString() };
+  const target = query.inventoryNavigationScope(source, latest);
+  assert.equal(target.analysisQuery, latest.query);
+  const analysis = new URL(query.inventoryAnalysisHref(target.analysisQuery, 417), 'http://workspace.local');
+  const scope = query.inventoryAnalysisScope(analysis.searchParams);
+  assert.equal(scope.query, query.buildInventoryQueryParams(state, false).toString());
+  const moved = new URLSearchParams(scope.listQuery);
+  moved.set('page', '3');
+  moved.set('pageSize', '100');
+  moved.set('scrollTop', '205');
+  assert.equal(query.inventoryAnalysisScope(moved).query, scope.query, 'moving in the list keeps the same report');
+  assert.equal(query.inventoryAnalysisScope(moved).listQuery, moved.toString());
+  assert.deepEqual(query.readInventoryListQuery(new URLSearchParams(scope.listQuery)), state);
+  assert.equal(query.inventoryNavigationScope(analysis.href, latest).tabQuery, scope.listQuery);
+  const fromAnalysis = query.inventoryNavigationScope(analysis.href, { source, query: 'status=sold' });
+  assert.equal(fromAnalysis.analysisQuery, scope.listQuery);
+  assert.equal(fromAnalysis.listQuery, `${latest.query}&scrollTop=417`);
+  assert.equal(fromAnalysis.tabQuery, 'status=sold');
+  assert.equal(query.inventoryNavigationScope(source, null).analysisQuery, 'page=1&pageSize=20&status=renting&scrollTop=11');
+  assert.equal(query.inventoryNavigationScope('/inventory?status=sold', latest).analysisQuery, 'page=1&pageSize=20&status=sold');
+  assert.equal(query.inventoryNavigationScope('/inventory?inventoryId=M1', latest).analysisQuery, 'page=1&pageSize=20&inventoryId=M1&status=all');
+  assert.equal(query.inventoryNavigationScope('/sales/records?search=unrelated', latest).analysisQuery, '');
+  assert.equal(query.inventoryNavigationScope('/inventory/analysis', latest).listQuery, 'status=current_stock');
+  assert.equal(query.inventoryNavigationScope('/inventory/analysis', latest).tabQuery, latest.query);
+});
+
 test('the dashboard resumes an open rental list, and analysis returns all applied filters and position', () => {
   assert.equal(query.inventoryListHref(''), '/inventory?status=current_stock');
   const input = new URLSearchParams('status=renting&page=2&pageSize=50&warehouseId=W&sn=01&sn=02&customStatusId=A&customStatusId=B&business=paused&brand=甲&configSearch=E490');

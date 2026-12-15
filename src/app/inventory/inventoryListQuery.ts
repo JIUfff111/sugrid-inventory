@@ -88,11 +88,59 @@ export function inventoryListHref(query: string) {
   return `/inventory?${query || 'status=current_stock'}`;
 }
 
-export function inventoryAnalysisHref(query: string, scrollTop?: number) {
-  if (!query) return '/inventory/analysis';
+function withListPosition(query: string, scrollTop?: number) {
   const params = new URLSearchParams(query);
   if (scrollTop !== undefined) params.set('scrollTop', String(Math.max(0, Math.round(scrollTop))));
-  return `/inventory/analysis?${params}`;
+  return params.toString();
+}
+
+export function inventoryAnalysisHref(query: string, scrollTop?: number) {
+  return query ? `/inventory/analysis?${withListPosition(query, scrollTop)}` : '/inventory/analysis';
+}
+
+export function inventoryAnalysisScope(searchParams: URLSearchParams) {
+  const params = new URLSearchParams(searchParams);
+  if (!params.has('status')) params.set('status', readInventoryListQuery(params).status);
+  const listQuery = params.toString();
+  // List position belongs to the return link, not the report or its drill-down state.
+  params.delete('page');
+  params.delete('pageSize');
+  params.delete('scrollTop');
+  return { listQuery, query: params.toString() };
+}
+
+export function inventoryNavigationScope(href: string, applied: { source: string; query: string } | null) {
+  const { pathname, searchParams } = new URL(href, 'http://workspace.local');
+  if (pathname === '/inventory/analysis') {
+    const { listQuery } = inventoryAnalysisScope(searchParams);
+    // A separately opened report must not replace an unrelated list tab's filters.
+    const tabQuery = applied && inventoryNavigationTarget(new URLSearchParams(listQuery), applied.query)
+      ? applied.query : listQuery;
+    return { listQuery, tabQuery, analysisQuery: listQuery, fromList: false };
+  }
+  if (pathname === '/inventory' && !searchParams.has('view')) {
+    // Local edits can be newer than the URL, but only for the same list entry.
+    let listQuery = applied?.query || '';
+    if (applied?.source !== href) {
+      const params = buildInventoryQueryParams(readInventoryListQuery(searchParams));
+      const top = searchParams.get('scrollTop');
+      if (top !== null) params.set('scrollTop', top);
+      listQuery = params.toString();
+    }
+    return { listQuery, tabQuery: listQuery, analysisQuery: listQuery, fromList: true };
+  }
+  const listQuery = applied?.query || '';
+  return { listQuery, tabQuery: listQuery, analysisQuery: '', fromList: false };
+}
+
+export function openInventoryAnalysis(router: { push: (href: string, options: { scroll: boolean }) => void }, query: string) {
+  const list = document.querySelector('[data-workspace-id="inventory"][data-workspace-active="true"]');
+  const snapshot = withListPosition(query, list?.scrollTop);
+  if (list) {
+    // Browser Back and the explicit return link must restore the same applied list.
+    window.history.replaceState(null, '', inventoryListHref(snapshot));
+  }
+  router.push(inventoryAnalysisHref(snapshot), { scroll: false });
 }
 
 // A repeated machine link can have the same URL but a different applied destination.

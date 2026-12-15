@@ -7,6 +7,7 @@ export interface Tab {
   id: string;
   label: string;
   href: string;
+  onNavigate?: (event: { preventDefault: () => void }) => void;
   pinned?: boolean;
 }
 
@@ -41,7 +42,7 @@ export function TabBar({ tabs = [], activeTabId, onTabClose, dirtyIds, className
                   : "text-ink-medium hover:bg-white/40 hover:text-ink-deep"
               }`}
             >
-              <Link href={tab.href} role="tab" aria-selected={isActive} className="flex items-center gap-1.5 py-[7px] pl-3.5 no-underline outline-none focus-visible:ring-2 focus-visible:ring-primary/30 rounded-full">
+              <Link href={tab.href} onNavigate={tab.onNavigate} role="tab" aria-selected={isActive} className="flex items-center gap-1.5 py-[7px] pl-3.5 no-underline outline-none focus-visible:ring-2 focus-visible:ring-primary/30 rounded-full">
                 <span>{tab.label}</span>
                 {dirtyIds?.has(tab.id) && <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-label="有未保存内容" />}
               </Link>

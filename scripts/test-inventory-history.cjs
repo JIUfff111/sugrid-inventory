@@ -24,6 +24,7 @@ function load(relative, deps = {}) {
 }
 
 const beijingToday = Math.floor((Date.now() + 8 * 3600000) / 86400000);
+const navigation = load('src/app/inventory/inventoryListQuery.ts');
 const date = offset => new Date((beijingToday + offset) * 86400000).toISOString().slice(0, 10);
 const paused = { sales: false, rentals: false, transfers: false, supplierReturns: false };
 const repair = {
@@ -228,6 +229,23 @@ async function approvedSample({ db, add, rent, list, analysis, apply, undo, stat
   for (const field of ['byBrand', 'byModel', 'bySupplier']) assert(all[field].length > 30, `${field} must include all groups`);
   const stock = await compare('status=current_stock', 51, 46847.50);
   assert.equal(stock.details.filter(attentionFilters.stale.matches).length, 51);
+  for (const [input, count, cost] of [
+    ['page=2&pageSize=20', 51, 46847.50],
+    ['status=renting', 2, 13323],
+    ['status=external&customStatusId=consignment&customStatusId=repair&business=paused', 1, 1550],
+    ['status=sold', 1, 1000],
+    ['status=all&warehouseId=warehouse_main&brand=ThinkPad&model=E490&configSearch=E490&search=QA-SN-e-', 13, 10250],
+  ]) {
+    const { analysisQuery } = navigation.inventoryNavigationScope(`/inventory?${input}`, null);
+    const link = new URL(navigation.inventoryAnalysisHref(analysisQuery, 271), 'http://workspace.local');
+    const scope = navigation.inventoryAnalysisScope(link.searchParams);
+    const report = await analysis(scope.query);
+    const page = await list(scope.listQuery);
+    assert.deepEqual([report.details.length, report.summary.totalCost, page.total, page.matchedCost], [count, cost, count, cost], input);
+    assert.equal(page.items.length, Math.min(count, 20));
+    assert(page.items.every(item => report.details.some(detail => detail.id === item.id)));
+    if (count === 51) assert.deepEqual(page.items, (await list(input + '&status=current_stock')).items);
+  }
   const rentals = await compare('status=renting', 2, 13323);
   assert.equal(rentals.summary.averageCost, 6661.50);
   assert.deepEqual(rentals.details.map(row => row.dueDate).sort(), [date(-3), date(-1)]);

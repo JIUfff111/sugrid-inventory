@@ -11,7 +11,7 @@ import {
   attentionFilters, groupId, groupLabels, summarizeCosts,
   type AnalysisData, type AnalysisItem, type Dimension,
 } from '@/lib/inventory-analysis';
-import { BUSINESS_OPTIONS, readInventoryListQuery } from '../inventoryListQuery';
+import { BUSINESS_OPTIONS, inventoryAnalysisScope, inventoryListHref, readInventoryListQuery } from '../inventoryListQuery';
 
 const filterLabels: Record<string, string> = {
   brand: '品牌', model: '型号', inboundFrom: '入库自', inboundTo: '入库至', productType: '类型',
@@ -59,12 +59,8 @@ function exportDetails(items: AnalysisItem[]) {
 
 export default function InventoryAnalysisPage() {
   const { searchParams } = useWorkspace();
-  const params = new URLSearchParams(searchParams);
-  if (!params.has('status')) params.set('status', readInventoryListQuery(params).status);
-  const returnHref = `/inventory?${params}`;
-  params.delete('scrollTop');
-  const query = params.toString();
-  return <AnalysisWorkspace key={query} query={query} returnHref={returnHref} />;
+  const { listQuery, query } = inventoryAnalysisScope(searchParams);
+  return <AnalysisWorkspace key={query} query={query} returnHref={inventoryListHref(listQuery)} />;
 }
 
 function AnalysisWorkspace({ query, returnHref }: { query: string; returnHref: string }) {
@@ -79,7 +75,7 @@ function AnalysisWorkspace({ query, returnHref }: { query: string; returnHref: s
   const [detailPage, setDetailPage] = useState(1);
   const [drill, setDrill] = useState<Drill | null>(null);
   const header = useRef<HTMLHeadingElement>(null);
-  const returnPosition = useRef<{ top: number; origin: string } | null>(null);
+  const returnPosition = useRef<{ top: number; origin: string; entering: boolean } | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -121,7 +117,7 @@ function AnalysisWorkspace({ query, returnHref }: { query: string; returnHref: s
 
   function showDetails(next: Drill, origin: string) {
     const container = header.current?.closest('[data-workspace-id="inventory-analysis"]');
-    returnPosition.current = { top: container?.scrollTop || 0, origin };
+    returnPosition.current = { top: container?.scrollTop || 0, origin, entering: true };
     setDetailPage(1);
     setDrill(next);
   }
@@ -131,6 +127,8 @@ function AnalysisWorkspace({ query, returnHref }: { query: string; returnHref: s
     const restore = returnPosition.current;
     if (!container || !restore) return;
     if (drill) {
+      if (!restore.entering) return;
+      restore.entering = false;
       container.scrollTop = 0;
       header.current?.focus({ preventScroll: true });
     } else {
