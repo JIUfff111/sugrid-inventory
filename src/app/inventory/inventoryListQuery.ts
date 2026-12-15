@@ -19,8 +19,13 @@ export const EMPTY_FILTERS = {
 
 export type InventoryFilters = typeof EMPTY_FILTERS;
 
-export const PRIMARY_DESTINATIONS = ['all', 'current_stock', 'renting', 'external', 'sold'];
-export const OTHER_DESTINATIONS = ['in_transit', 'after_sale', 'returning', 'returned', 'unverified'];
+export const PRIMARY_DESTINATIONS = ['all', 'current_stock', 'renting', 'sold'];
+export const OTHER_DESTINATIONS = ['external', 'in_transit', 'after_sale', 'returning', 'returned', 'unverified'];
+
+export function visibleOtherDestinations(places: Record<string, number>, selected: string) {
+  return OTHER_DESTINATIONS.filter(key => places[key] > 0 || key === selected);
+}
+
 export const BUSINESS_OPTIONS = [
   { value: '', label: '全部业务资格' },
   { value: 'sales', label: '可销售' },

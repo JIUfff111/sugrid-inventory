@@ -60,6 +60,24 @@ test('the searchable menu preserves personal pin order, stocked inactive statuse
 });
 
 const query = load('src/app/inventory/inventoryListQuery.ts');
+test('inventory keeps four fixed destinations and offers external storage only under other destinations', () => {
+  assert.deepEqual(query.PRIMARY_DESTINATIONS, ['all', 'current_stock', 'renting', 'sold']);
+  assert.deepEqual(query.OTHER_DESTINATIONS, ['external', 'in_transit', 'after_sale', 'returning', 'returned', 'unverified']);
+  const places = { current_stock: 51, renting: 2, external: 1, sold: 1, after_sale: 0 };
+  assert.deepEqual(query.visibleOtherDestinations(places, 'current_stock'), ['external']);
+  assert.deepEqual(query.visibleOtherDestinations({ ...places, in_transit: 2, unverified: 1 }, 'external'),
+    ['external', 'in_transit', 'unverified']);
+});
+
+test('a zero-count destination stays visible for an old link until the user switches away', () => {
+  const { status } = query.readInventoryListQuery(new URLSearchParams('status=external'));
+  assert.equal(status, 'external');
+  assert.deepEqual(query.visibleOtherDestinations({}, status), ['external']);
+  assert.deepEqual(query.visibleOtherDestinations({ external: 0, returned: 2 }, status), ['external', 'returned']);
+  assert.deepEqual(query.visibleOtherDestinations({ external: 0 }, 'sold'), []);
+  assert.deepEqual(query.visibleOtherDestinations({ external: 1 }, 'after_sale'), ['external', 'after_sale']);
+});
+
 test('navigation uses the latest applied list, but an explicit new URL supersedes a different entry', () => {
   const source = '/inventory?status=renting&scrollTop=11';
   const applied = new URLSearchParams('status=external&business=sales&page=2&pageSize=50&customStatusId=A&customStatusId=B');

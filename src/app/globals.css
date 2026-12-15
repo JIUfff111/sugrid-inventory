@@ -318,6 +318,12 @@ body {
 .inventory-cards {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
 }
+.inventory-other-destinations .field { min-height: 2.25rem; font-weight: 500; }
+.inventory-other-destinations[data-selected="false"] .field { color: var(--color-ink); }
+.inventory-other-destinations[data-selected="true"] .field {
+  border-color: color-mix(in srgb, var(--color-primary) 40%, transparent);
+  background: color-mix(in srgb, var(--color-primary) 10%, white);
+}
 @container (max-width: 680px) {
   .inventory-status-bar { gap: 3px; }
   .inventory-status-bar > button,
@@ -326,8 +332,12 @@ body {
   .inventory-controls [aria-label="库存列表操作"] { gap: 4px; margin-left: auto; }
 }
 @container (max-width: 520px) {
-  .inventory-status-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 94px), 1fr)); }
+  .inventory-status-bar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .inventory-status-bar > button { flex-wrap: wrap; gap: 3px; }
+  .inventory-other-destinations { grid-column: span 2; width: auto; }
+}
+@container (max-width: 260px) {
+  .inventory-status-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 639px) {
   .inventory-page-overview [role="tablist"] button { padding: 6px 8px; }

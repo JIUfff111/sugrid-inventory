@@ -27,7 +27,7 @@ import {
 import { destinationLabels } from '@/lib/inventory-destinations';
 import {
   buildInventoryQueryParams, readInventoryListQuery, openInventoryAnalysis, inventoryNavigationTarget, BUSINESS_OPTIONS, EMPTY_FILTERS,
-  PRIMARY_DESTINATIONS, OTHER_DESTINATIONS, type InventoryFilters,
+  PRIMARY_DESTINATIONS, visibleOtherDestinations, type InventoryFilters,
 } from './inventoryListQuery';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
 import { formatProductName } from '@/lib/product-name';
@@ -389,7 +389,8 @@ export default function InventoryPage() {
   };
   const currentListQuery = buildInventoryQueryParams(listQuery).toString();
   const currentExportQuery = buildInventoryQueryParams(listQuery, false).toString();
-  const moreDestinations = OTHER_DESTINATIONS.filter(key => stats.places[key] > 0 || status === key);
+  const otherDestinations = visibleOtherDestinations(stats.places, status);
+  const selectedOtherDestination = otherDestinations.includes(status) ? status : '';
   const currentExportIds = JSON.stringify([...checkedMachines.keys()]);
   const exportColumnsKey = exportColumns.join(',');
   const statusDefinitions = filterOptions.statusDefinitions || [];
@@ -1384,10 +1385,10 @@ export default function InventoryPage() {
               {destinationLabels[key]} <b className="tabular-nums">{key === 'all' ? stats.total : stats.places[key] || 0}</b>
             </button>
           ))}
-          {moreDestinations.length > 0 && <div className="min-w-0 max-w-full">
-            <CustomSelect compact aria-label="更多去向" placeholder="更多去向" highlighted={moreDestinations.includes(status)}
-              value={moreDestinations.includes(status) ? status : ''} onChange={selectStatus}
-              options={moreDestinations.map(key => ({ value: key, label: `${destinationLabels[key]} ${stats.places[key] || 0}` }))} />
+          {otherDestinations.length > 0 && <div className="inventory-other-destinations w-40 max-w-full shrink-0 tabular-nums" data-selected={Boolean(selectedOtherDestination)}>
+            <CustomSelect compact aria-label="其他去向" placeholder="其他去向" highlighted={Boolean(selectedOtherDestination)}
+              value={selectedOtherDestination} onChange={selectStatus}
+              options={otherDestinations.map(key => ({ value: key, label: `${destinationLabels[key]} ${stats.places[key] || 0}` }))} />
           </div>}
         </div>
         {focusedInventoryId && (
