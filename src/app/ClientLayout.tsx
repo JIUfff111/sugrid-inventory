@@ -78,6 +78,14 @@ function StandaloneWorkbookHost({ user, href }: { user: SessionUser; href: strin
   </main>;
 }
 
+function withInventoryListQuery(tabs: Tab[], query: string) {
+  if (!query) return tabs;
+  const list = tabs.find(tab => tab.id === 'inventory');
+  const href = inventoryListHref(query);
+  if (!list || list.href === href || new URL(list.href, 'http://workspace.local').searchParams.has('view')) return tabs;
+  return tabs.map(tab => tab === list ? { ...tab, href } : tab);
+}
+
 function WorkspaceHost({ user, pathname, href, testMode, children }: { user: SessionUser; pathname: string; href: string; testMode: boolean; children: ReactNode }) {
   const router = useRouter();
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -94,7 +102,9 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
   const hasWorkbookAccess = canAccessWorkbooks(user);
   const activeRoute = workspaceRoutes[pathname];
   const activeId = activeRoute?.id || '';
-  const { listQuery, tabQuery, analysisQuery, fromList } = useMemo(() => inventoryNavigationScope(href, appliedInventory), [href, appliedInventory]);
+  const inventoryTabHref = tabs.find(tab => tab.id === 'inventory')?.href;
+  const { listQuery, tabQuery, analysisQuery, fromList } = useMemo(
+    () => inventoryNavigationScope(href, appliedInventory, inventoryTabHref), [href, appliedInventory, inventoryTabHref]);
   const setQuery = useCallback((query: string) => setAppliedInventory(current =>
     current?.source === href && current.query === query ? current : { source: href, query }), [href]);
   const inventoryNavigation = useMemo(() => ({ query: listQuery, setQuery }), [listQuery, setQuery]);
@@ -105,11 +115,10 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
       openInventoryAnalysis(router, analysisQuery);
     } : undefined,
   };
-  const navigationTabs = tabs.map(tab => {
-    if (tab.id === 'inventory-analysis' && fromList) return { ...tab, ...analysisLink };
-    if (tab.id !== 'inventory' || !tabQuery || new URL(tab.href, 'http://workspace.local').searchParams.has('view')) return tab;
-    return { ...tab, href: inventoryListHref(tabQuery) };
-  });
+  // Save local list edits alongside the tab, keeping the report's own URL independent.
+  const savedTabs = useMemo(() => withInventoryListQuery(tabs, tabQuery), [tabs, tabQuery]);
+  const reportListQuery = pathname === '/inventory/analysis' && appliedInventory ? tabQuery : '';
+  const navigationTabs = savedTabs.map(tab => tab.id === 'inventory-analysis' && fromList ? { ...tab, ...analysisLink } : tab);
   const onDirtyChange = useCallback((id: string, source: string, dirty: boolean) => setDirtyTabs(current => {
     if (!!current[id]?.[source] === dirty) return current;
     return { ...current, [id]: { ...current[id], [source]: dirty } };
@@ -127,6 +136,9 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
         if (typeof item?.href !== 'string') return [];
         const target = new URL(item.href, window.location.origin);
         const route = workspaceRoutes[target.pathname];
+        const warehouseId = target.searchParams.get('warehouseId');
+        if (route?.id === 'inventory' && !target.searchParams.has('view') && warehouseId && user.role === 'warehouse_manager'
+          && !user.warehouses.some(warehouse => warehouse.id === warehouseId && warehouse.status === 'active')) return [];
         return target.origin === window.location.origin && route && canVisit(user.role, target.pathname, user.canViewInventory ?? true, hasWorkbookAccess)
           ? [{ id: route.id, label: route.label, href: `${target.pathname}${target.search}`, pinned: route.id === 'home' }] : [];
       }).filter((tab: Tab, index: number, all: Tab[]) => all.findIndex(t => t.id === tab.id) === index) : [];
@@ -134,25 +146,28 @@ function WorkspaceHost({ user, pathname, href, testMode, children }: { user: Ses
     const homeTab: Tab[] = user.role === 'admin' ? [{ id: 'home', label: '首页', href: '/', pinned: true }] : [];
     setTabs([...homeTab, ...restored.filter(tab => tab.id !== 'home')]);
     setHydrated(true);
-  }, [storageKey, user.role, user.canViewInventory, hasWorkbookAccess]);
+  }, [storageKey, user.role, user.canViewInventory, user.warehouses, hasWorkbookAccess]);
 
   useEffect(() => {
     if (!hydrated || !activeRoute || !canVisit(user.role, pathname, user.canViewInventory ?? true, hasWorkbookAccess)) return;
     if (closingId.current === activeRoute.id && closingHref.current === href) return;
     closingId.current = null;
     closingHref.current = null;
-    setTabs(current => {
+    setTabs(previous => {
+      // replaceState and the report navigation may render together. Keep the captured
+      // list position available after the user goes on to another workspace.
+      const current = withInventoryListQuery(previous, reportListQuery);
       const next: Tab = { id: activeRoute.id, label: activeRoute.label, href, pinned: activeRoute.id === 'home' };
       const existing = current.find(tab => tab.id === next.id);
       if (!existing) return [...current, next];
       return existing.href === href && existing.pinned === next.pinned ? current : current.map(tab => tab.id === next.id ? next : tab);
     });
     setVisited(current => current.has(activeRoute.id) ? current : new Set([...current, activeRoute.id]));
-  }, [activeRoute, href, hydrated, pathname, user.role, user.canViewInventory, hasWorkbookAccess]);
+  }, [activeRoute, href, hydrated, pathname, reportListQuery, user.role, user.canViewInventory, hasWorkbookAccess]);
 
   useEffect(() => {
-    if (hydrated) { try { sessionStorage.setItem(storageKey, JSON.stringify(tabs)); } catch {} }
-  }, [hydrated, storageKey, tabs]);
+    if (hydrated) { try { sessionStorage.setItem(storageKey, JSON.stringify(savedTabs)); } catch {} }
+  }, [hydrated, storageKey, savedTabs]);
   useEffect(() => {
     setTabs(current => current.filter(tab => canVisit(user.role, new URL(tab.href, 'http://workspace.local').pathname, user.canViewInventory ?? true, hasWorkbookAccess)));
   }, [user.role, user.canViewInventory, hasWorkbookAccess]);

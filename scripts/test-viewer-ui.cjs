@@ -81,16 +81,30 @@ assert.match(admin, /href="\/data"/);
 // Exercise the real host and links both before the list mounts and with open tabs.
 let openTabs = [];
 let appliedList = null;
+let hydrated = false;
+let effects = [];
+let hostRefs = [];
+let refIndex = 0;
 const { WorkspaceHost } = load('src/app/ClientLayout.tsx', {
-  react: { ...React, useState(initial) {
-    if (Array.isArray(initial)) return React.useState(openTabs);
-    if (initial === null && appliedList) {
-      const query = appliedList;
-      appliedList = null;
-      return React.useState(query);
-    }
-    return React.useState(initial);
-  } },
+  react: {
+    ...React,
+    useRef(initial) {
+      const index = refIndex++;
+      hostRefs[index] ??= { current: initial };
+      return hostRefs[index];
+    },
+    useEffect(effect) { effects.push(effect); },
+    useState(initial) {
+      if (Array.isArray(initial)) return [openTabs, next => { openTabs = typeof next === 'function' ? next(openTabs) : next; }];
+      if (initial === false) return [hydrated, next => { hydrated = next; }];
+      if (initial === null && appliedList) {
+        const query = appliedList;
+        appliedList = null;
+        return React.useState(query);
+      }
+      return React.useState(initial);
+    },
+  },
   'next/dynamic': { __esModule: true, default: () => () => null },
   'next/navigation': { useRouter: () => router },
   '@/components/TopNav': { __esModule: true, default: TopNav },
@@ -103,16 +117,29 @@ const { WorkspaceHost } = load('src/app/ClientLayout.tsx', {
   './data/workbook-view-position': {},
 }, '\nexport { WorkspaceHost };');
 const inventoryQuery = 'page=3&pageSize=50&sn=01&sn=02&status=renting&customStatusId=A&customStatusId=B&warehouseId=west';
-function inventoryNav(role, href = `/inventory?${inventoryQuery}`) {
+function inventoryNav(role, href = `/inventory?${inventoryQuery}`, account = user(role)) {
+  effects = [];
+  refIndex = 0;
   pathname = new URL(href, 'http://workspace.local').pathname;
-  return renderToStaticMarkup(React.createElement(WorkspaceHost, { user: user(role), pathname, href, testMode: true }));
+  return renderToStaticMarkup(React.createElement(WorkspaceHost, { user: account, pathname, href, testMode: true }));
+}
+function reloadWorkspace(account, href = '/inventory/analysis') {
+  openTabs = [];
+  appliedList = null;
+  hydrated = false;
+  hostRefs = [];
+  inventoryNav(account.role, href, account);
+  effects.forEach(effect => effect());
+  return inventoryNav(account.role, href, account);
 }
 const encodedQuery = inventoryQuery.replaceAll('&', '&amp;');
 assert.ok(inventoryNav('admin').includes(`href="/inventory/analysis?${encodedQuery}"`));
 assert.ok(inventoryNav('warehouse_manager').includes(`href="/inventory/analysis?${encodedQuery}"`));
 let backHref;
-global.window = { history: { replaceState(_state, _title, href) { backHref = href; } } };
+global.window = { location: { origin: 'http://workspace.local' }, history: { replaceState(_state, _title, href) { backHref = href; } } };
 global.document = { querySelector: () => ({ scrollTop: 317 }) };
+const storage = new Map();
+global.sessionStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
 try {
   let prevented = false;
   navigateToAnalysis({ preventDefault() { prevented = true; } });
@@ -134,15 +161,78 @@ try {
   analysisTab.onNavigate({ preventDefault() {} });
   assert.equal(navigation.href, scrolledHref);
   assert.equal(backHref, `/inventory?${inventoryQuery}&scrollTop=464`);
+  storage.set('app_tabs:test:admin', JSON.stringify(openTabs));
+  hydrated = true;
   appliedList = { source, query: inventoryQuery };
   const report = inventoryNav('admin', scrolledHref);
   assert.ok(report.includes(`href="/inventory?${encodedQuery}&amp;scrollTop=464" role="tab"`));
+  effects.forEach(effect => effect());
+  // replaceState and push may commit together. The list URL never rendered in between.
   appliedList = { source, query: inventoryQuery };
+  inventoryNav('admin', '/');
+  effects.forEach(effect => effect());
+  assert.equal(JSON.parse(storage.get('app_tabs:test:admin')).find(tab => tab.id === 'inventory').href, backHref);
+  assert.ok(reloadWorkspace(user('admin')).includes(`href="/inventory?${encodedQuery}&amp;scrollTop=464" role="tab"`));
+
+  // Returning to the list, then opening a separate report from Home, keeps the list snapshot.
+  for (const href of [backHref, '/']) {
+    appliedList = { source: backHref, query: inventoryQuery };
+    inventoryNav('admin', href);
+    effects.forEach(effect => effect());
+  }
+  appliedList = { source: backHref, query: inventoryQuery };
   const independent = inventoryNav('admin', '/inventory/analysis');
-  assert.ok(independent.includes(`href="/inventory?${encodedQuery}" role="tab"`));
+  assert.ok(independent.includes(`href="/inventory?${encodedQuery}&amp;scrollTop=464" role="tab"`));
   assert.ok(independent.includes('href="/inventory?status=current_stock" role="menuitem"'));
+  effects.forEach(effect => effect());
+  inventoryNav('admin', '/inventory/analysis');
+  effects.forEach(effect => effect());
+  const restored = reloadWorkspace(user('admin'));
+  assert.ok(restored.includes(`href="/inventory?${encodedQuery}&amp;scrollTop=464" role="tab"`),
+    'refreshing an independent report must preserve the saved list tab');
+  assert.ok(restored.includes('href="/inventory?status=current_stock" role="menuitem"'));
+  const restoredHome = inventoryNav('admin', '/');
+  assert.ok(restoredHome.includes(`href="/inventory?${encodedQuery}&amp;scrollTop=464" role="menuitem"`));
+  assert.ok(restoredHome.includes('href="/inventory/analysis" role="menuitem"'));
+
+  // Changing a local filter or page and going straight to Home leaves the browser URL stale.
+  const editedQuery = inventoryQuery.replace('renting', 'external').replace('page=3', 'page=2');
+  appliedList = { source: backHref, query: editedQuery };
+  inventoryNav('admin', '/');
+  effects.forEach(effect => effect());
+  const saved = JSON.parse(storage.get('app_tabs:test:admin'));
+  assert.equal(saved.find(tab => tab.id === 'inventory').href, `/inventory?${editedQuery}`);
+  assert.equal(saved.find(tab => tab.id === 'inventory-analysis').href, '/inventory/analysis');
+  assert.ok(reloadWorkspace(user('admin')).includes(`href="/inventory?${editedQuery.replaceAll('&', '&amp;')}" role="tab"`));
+  storage.set('app_tabs:other', JSON.stringify(saved));
+  assert.doesNotMatch(reloadWorkspace({ ...user('admin'), id: 'other' }), /status=external/);
+  storage.set('app_tabs:test:warehouse_manager', JSON.stringify(saved));
+  const restricted = user('warehouse_manager');
+  assert.doesNotMatch(reloadWorkspace(restricted), /warehouseId=west/);
+  restricted.warehouses = [{ id: 'west', status: 'active' }];
+  assert.match(reloadWorkspace(restricted), /warehouseId=west/);
+  assert.doesNotMatch(reloadWorkspace({ ...restricted, canViewInventory: false }), /warehouseId=west/);
+
+  const transferHref = '/inventory?view=transfers&status=sold';
+  reloadWorkspace(user('admin'));
+  appliedList = { source, query: inventoryQuery };
+  inventoryNav('admin', transferHref);
+  effects.forEach(effect => effect());
+  appliedList = { source, query: inventoryQuery };
+  const liveTransfer = inventoryNav('admin', transferHref);
+  assert.ok(liveTransfer.includes(`href="/inventory?${encodedQuery}" role="menuitem"`));
+  assert.ok(liveTransfer.includes('href="/inventory/analysis" role="menuitem"'));
+  assert.ok(liveTransfer.includes('href="/inventory?view=transfers&amp;status=sold" role="tab"'));
+  effects.forEach(effect => effect());
+  const transferTabs = JSON.parse(storage.get('app_tabs:test:admin'));
+  assert.equal(transferTabs.find(tab => tab.id === 'inventory').href, transferHref);
+  const transfer = reloadWorkspace(user('admin'), transferHref);
+  assert.ok(transfer.includes('href="/inventory?view=transfers&amp;status=sold" role="tab"'));
+  assert.ok(transfer.includes('href="/inventory?status=current_stock" role="menuitem"'));
 } finally {
   openTabs = [];
+  hydrated = false;
+  delete global.sessionStorage;
   delete global.document;
   delete global.window;
 }

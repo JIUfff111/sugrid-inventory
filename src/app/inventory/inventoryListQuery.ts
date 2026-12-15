@@ -30,7 +30,9 @@ export const BUSINESS_OPTIONS = [
   { value: 'paused', label: '全部暂停' },
 ];
 
-export function readInventoryListQuery(params: URLSearchParams) {
+export function readInventoryListQuery(searchParams: URLSearchParams) {
+  // On a direct transfer link, the hidden list starts with its own defaults.
+  const params = searchParams.has('view') ? new URLSearchParams() : searchParams;
   const inventoryId = params.get('inventoryId')?.trim() || '';
   const serials = [...new Set(params.getAll('sn').map(sn => sn.trim()).filter(Boolean))];
   const customStatusIds = [...new Set(params.getAll('customStatusId').filter(Boolean))];
@@ -109,28 +111,39 @@ export function inventoryAnalysisScope(searchParams: URLSearchParams) {
   return { listQuery, query: params.toString() };
 }
 
-export function inventoryNavigationScope(href: string, applied: { source: string; query: string } | null) {
+function listEntryQuery(searchParams: URLSearchParams, appliedQuery?: string) {
+  const params = buildInventoryQueryParams(readInventoryListQuery(searchParams));
+  // Local changes to filters or pagination invalidate the previous scroll position.
+  if (appliedQuery && params.toString() !== appliedQuery) return appliedQuery;
+  const top = searchParams.get('scrollTop');
+  if (top !== null && /^\d+$/.test(top)) params.set('scrollTop', top);
+  return params.toString();
+}
+
+export function inventoryNavigationScope(href: string, applied: { source: string; query: string } | null, savedTabHref?: string) {
   const { pathname, searchParams } = new URL(href, 'http://workspace.local');
-  if (pathname === '/inventory/analysis') {
-    const { listQuery } = inventoryAnalysisScope(searchParams);
-    // A separately opened report must not replace an unrelated list tab's filters.
-    const tabQuery = applied && inventoryNavigationTarget(new URLSearchParams(listQuery), applied.query)
-      ? applied.query : listQuery;
-    return { listQuery, tabQuery, analysisQuery: listQuery, fromList: false };
-  }
-  if (pathname === '/inventory' && !searchParams.has('view')) {
-    // Local edits can be newer than the URL, but only for the same list entry.
-    let listQuery = applied?.query || '';
-    if (applied?.source !== href) {
-      const params = buildInventoryQueryParams(readInventoryListQuery(searchParams));
-      const top = searchParams.get('scrollTop');
-      if (top !== null) params.set('scrollTop', top);
-      listQuery = params.toString();
-    }
+  if (pathname === '/inventory') {
+    // Transfers share the tab with the list. Only a live list can supply the menu here.
+    if (searchParams.has('view')) return { listQuery: applied?.query || '', tabQuery: '', analysisQuery: '', fromList: false };
+    // A new list URL takes precedence over edits made on another entry.
+    const listQuery = listEntryQuery(searchParams, applied?.source === href ? applied.query : undefined);
     return { listQuery, tabQuery: listQuery, analysisQuery: listQuery, fromList: true };
   }
-  const listQuery = applied?.query || '';
-  return { listQuery, tabQuery: listQuery, analysisQuery: '', fromList: false };
+
+  // The list may still be unmounted when a different workspace is refreshed.
+  const entry = new URL(savedTabHref ?? applied?.source ?? '/', 'http://workspace.local');
+  let tabQuery = entry.pathname === '/inventory' && !entry.searchParams.has('view')
+    ? listEntryQuery(entry.searchParams, applied?.query) : '';
+  if (pathname === '/inventory/analysis') {
+    const { listQuery } = inventoryAnalysisScope(searchParams);
+    // Only a matching live list can acquire a new position from the report link.
+    if (tabQuery && applied && searchParams.has('scrollTop') && !searchParams.has('view')) {
+      const snapshot = listEntryQuery(searchParams, applied.query);
+      if (snapshot !== applied.query) tabQuery = snapshot;
+    }
+    return { listQuery, tabQuery, analysisQuery: listQuery, fromList: false };
+  }
+  return { listQuery: tabQuery || applied?.query || '', tabQuery, analysisQuery: '', fromList: false };
 }
 
 export function openInventoryAnalysis(router: { push: (href: string, options: { scroll: boolean }) => void }, query: string) {

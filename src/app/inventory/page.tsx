@@ -426,6 +426,7 @@ export default function InventoryPage() {
 
   // Read the latest local filters only on navigation, never on a local filter edit.
   const applyNavigation = useEffectEvent((params: URLSearchParams) => {
+    if (params.has('view')) return;
     const next = inventoryNavigationTarget(params, currentListQuery);
     setRestoreScrollTop(next || params.has('scrollTop') ? Math.max(0, Number(params.get('scrollTop')) || 0) : null);
     if (!next) return;

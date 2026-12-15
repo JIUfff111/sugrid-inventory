@@ -93,6 +93,48 @@ test('navigation uses the latest applied list, but an explicit new URL supersede
   assert.equal(query.inventoryNavigationScope('/inventory/analysis', latest).tabQuery, latest.query);
 });
 
+test('restored inventory tab owns its page and position independently of the report or an explicit return', () => {
+  const saved = 'page=2&pageSize=50&search=E490&searchMode=machine&status=renting&business=rentals&scrollTop=412';
+  const href = `/inventory?${saved}`;
+  const applied = { source: href, query: saved.split('&scrollTop=')[0] };
+  const report = '/inventory/analysis?status=current_stock';
+  const scope = query.inventoryNavigationScope(report, null, href);
+  assert.equal(scope.tabQuery, saved);
+  assert.equal(scope.listQuery, 'status=current_stock');
+  assert.equal(scope.analysisQuery, 'status=current_stock');
+  const explicitReturn = query.inventoryListHref(scope.listQuery);
+  assert.equal(query.inventoryNavigationScope(explicitReturn, applied, href).tabQuery, 'page=1&pageSize=20&status=current_stock');
+  const sameReport = `/inventory/analysis?${applied.query}`;
+  assert.equal(query.inventoryNavigationScope(sameReport, applied, href).tabQuery, saved);
+  assert.equal(query.inventoryNavigationScope(`${sameReport}&scrollTop=0`, null, href).tabQuery, saved);
+  assert.equal(query.inventoryNavigationScope(`${sameReport}&scrollTop=0`, applied, href).tabQuery, `${applied.query}&scrollTop=0`);
+  const nextPage = { source: href, query: applied.query.replace('page=2', 'page=3') };
+  assert.equal(query.inventoryNavigationScope(`${sameReport}&scrollTop=0`, nextPage, href).tabQuery, nextPage.query);
+  assert.equal(query.inventoryNavigationScope('/', nextPage, href).listQuery, nextPage.query);
+  for (const other of ['/inventory?view=transfers&status=sold', '/inventory?view=movements', '/rental?status=sold']) {
+    assert.equal(query.inventoryNavigationScope(report, null, other).tabQuery, '');
+    assert.equal(query.inventoryNavigationScope('/', null, other).listQuery, '');
+  }
+});
+
+test('transfer navigation resumes only a live list and keeps its own workspace URL separate', () => {
+  const applied = { source: '/inventory?status=current_stock', query: 'page=1&pageSize=20&status=renting' };
+  for (const transfer of ['/inventory?view=transfers', '/inventory?view=transfers&status=sold&scrollTop=437&page=3&sn=X']) {
+    const params = new URL(transfer, 'http://workspace.local').searchParams;
+    assert.deepEqual(query.readInventoryListQuery(params), query.readInventoryListQuery(new URLSearchParams()));
+    assert.equal(query.inventoryNavigationTarget(params, applied.query), null);
+    const live = query.inventoryNavigationScope(transfer, applied, transfer);
+    assert.equal(live.listQuery, applied.query);
+    assert.equal(live.fromList, false);
+    assert.equal(live.analysisQuery, '');
+    assert.equal(query.inventoryNavigationScope('/', applied, transfer).listQuery, applied.query);
+    const refreshed = query.inventoryNavigationScope(transfer, null, transfer);
+    assert.equal(query.inventoryListHref(refreshed.listQuery), '/inventory?status=current_stock');
+    assert.equal(refreshed.tabQuery, '');
+    assert.deepEqual(query.inventoryNavigationScope(transfer, null, '/inventory?status=sold'), refreshed);
+  }
+});
+
 test('the dashboard resumes an open rental list, and analysis returns all applied filters and position', () => {
   assert.equal(query.inventoryListHref(''), '/inventory?status=current_stock');
   const input = new URLSearchParams('status=renting&page=2&pageSize=50&warehouseId=W&sn=01&sn=02&customStatusId=A&customStatusId=B&business=paused&brand=甲&configSearch=E490');
