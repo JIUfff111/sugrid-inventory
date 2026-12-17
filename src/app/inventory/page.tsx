@@ -26,7 +26,7 @@ import {
 } from './InventoryFields';
 import { destinationLabels } from '@/lib/inventory-destinations';
 import {
-  buildInventoryQueryParams, readInventoryListQuery, openInventoryAnalysis, inventoryNavigationTarget, BUSINESS_OPTIONS, EMPTY_FILTERS,
+  buildInventoryQueryParams, readInventoryListQuery, openInventoryAnalysis, inventoryNavigationTarget, EMPTY_FILTERS,
   PRIMARY_DESTINATIONS, visibleOtherDestinations, type InventoryFilters,
 } from './inventoryListQuery';
 import { formatDisplayDateTime } from '@/lib/display-date-time';
@@ -1433,12 +1433,8 @@ export default function InventoryPage() {
               className={`inventory-status-trigger inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 text-xs transition-colors ${customStatusIds.length ? 'border-primary/25 bg-primary/10 text-primary' : 'border-line/70 bg-white text-ink hover:bg-primary/5'}`}>
               自定义状态{customStatusIds.length > 0 && <b>{customStatusIds.length}</b>}<ChevronDown className="h-3.5 w-3.5" />
             </button>
-            <div className="w-32 max-w-full">
-              <CustomSelect compact aria-label="业务资格" value={business} options={BUSINESS_OPTIONS} highlighted={Boolean(business)}
-                onChange={value => { setBusiness(value); setPage(1); }} />
-            </div>
             <button type="button" onClick={toggleFilters} aria-expanded={filtersOpen} aria-controls="inventory-combined-filters" className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium transition-colors ${filtersOpen || activeFilterCount > 0 ? 'border-primary/40 bg-primary/10 text-primary' : 'border-primary/25 bg-white text-primary hover:bg-primary/5'}`}><SlidersHorizontal className="h-4 w-4" />组合筛选{activeFilterCount > 0 && <span className="rounded-full bg-primary px-1.5 py-0.5 text-[10px] text-white">已启用 {activeFilterCount}</span>}{hasUnappliedFilters && <span className="rounded-full bg-warning/10 px-1.5 py-0.5 text-[10px] text-warning">未应用</span>}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${filtersOpen ? 'rotate-180' : ''}`} /></button>
-            {hasListFilters && <button type="button" className="min-h-9 text-xs text-primary hover:underline" onClick={clearListFilters} title="保留当前去向，清除搜索、状态、业务资格和组合筛选">清除筛选</button>}
+            {hasListFilters && <button type="button" className="min-h-9 text-xs text-primary hover:underline" onClick={clearListFilters} title="保留当前去向，清除其他筛选条件">清除筛选</button>}
           </div>
           <InventoryListActions
             isAdmin={isAdmin}

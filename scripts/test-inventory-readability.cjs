@@ -309,6 +309,13 @@ test('inventory result presentation keeps selection controls in a fixed-height t
   assert.match(page, /data-density=\{displayedTablePreferences\.density\}/);
 });
 
+test('inventory toolbar does not expose the business qualification menu', () => {
+  const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
+  assert.doesNotMatch(page, /aria-label="业务资格"/);
+  assert.doesNotMatch(page, /BUSINESS_OPTIONS/);
+  assert.match(page, /清除其他筛选条件/);
+});
+
 test('clearing list filters retains the destination while clearing status, business and both searches', () => {
   const page = fs.readFileSync(path.join(root, 'src/app/inventory/page.tsx'), 'utf8');
   const handler = page.match(/const clearListFilters = \(\) => \{([\s\S]*?)\n  \};/)[1];
