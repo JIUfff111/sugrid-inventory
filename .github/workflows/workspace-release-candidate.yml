@@ -257,6 +257,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: workspace-install-${{ matrix.mode }}-${{ inputs.commit_sha }}
-          path: ${{ runner.temp }}/release-030/reports/
+          path: ${{ runner.temp }}/release-030/reports/*.json
           if-no-files-found: warn
           retention-days: 30
