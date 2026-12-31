@@ -1,0 +1,262 @@
+name: workspace-release-candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Approved 40-character commit from the new workspace rebuild/frontend-core branch
+        required: true
+        type: string
+      version:
+        description: Approved formal version X.Y.Z
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: workspace-release-candidate
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    environment: inventory-release
+    outputs:
+      package_sha256: ${{ steps.package.outputs.sha256 }}
+      verify_key: ${{ steps.package.outputs.verify_key }}
+    env:
+      APPROVED_SHA: ${{ inputs.commit_sha }}
+      RELEASE_VERSION: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: workspace
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: JIUfff111/sugrid-personalized-home
+          ref: rebuild/frontend-core
+          fetch-depth: 0
+          path: workspace
+          persist-credentials: false
+      - name: Select the approved workspace commit
+        run: |
+          if ($env:APPROVED_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid approved commit.' }
+          if ($env:RELEASE_VERSION -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid formal version.' }
+          git merge-base --is-ancestor $env:APPROVED_SHA HEAD
+          if ($LASTEXITCODE) { throw 'The approved commit must belong to rebuild/frontend-core.' }
+          git checkout --detach $env:APPROVED_SHA
+          if ($LASTEXITCODE -or (git rev-parse HEAD).Trim() -cne $env:APPROVED_SHA) { throw 'Unexpected workspace revision.' }
+          if ((Get-Content package.json -Raw | ConvertFrom-Json).version -cne $env:RELEASE_VERSION) { throw 'Website version mismatch.' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: workspace/package-lock.json
+      - name: Check and build the exact Windows runtime
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run lint
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Sign the checked runtime using the existing production trust root
+        id: package
+        env:
+          SUGRID_INVENTORY_SIGNING_KEY_PKCS8_B64: ${{ secrets.SUGRID_INVENTORY_SIGNING_KEY_PKCS8_B64 }}
+          SUGRID_INVENTORY_VERIFY_KEY_HEX: ${{ vars.SUGRID_INVENTORY_VERIFY_KEY_HEX }}
+        run: |
+          if ($env:SUGRID_INVENTORY_VERIFY_KEY_HEX -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing production verification key.' }
+          $candidates = @(Get-ChildItem build -Directory -Filter 'windows-*')
+          if ($candidates.Count -ne 1) { throw 'Expected exactly one newly built candidate.' }
+          $candidate = $candidates[0].FullName
+          $digest = (Get-FileHash (Join-Path $candidate 'candidate.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $output = Join-Path $PWD 'build/sugrid-inventory-windows-x64.zip'
+          node scripts/package-windows.cjs $candidate $env:APPROVED_SHA $digest $env:RELEASE_VERSION $output
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash $output -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{ version=$env:RELEASE_VERSION; commit=$env:APPROVED_SHA; sha256=$hash; candidateSha256=$digest; verifyKey=$env:SUGRID_INVENTORY_VERIFY_KEY_HEX } | ConvertTo-Json | Set-Content build/inventory-artifact.json -Encoding utf8
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "verify_key=$env:SUGRID_INVENTORY_VERIFY_KEY_HEX" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-site-${{ inputs.version }}-${{ inputs.commit_sha }}
+          path: |
+            workspace/build/sugrid-inventory-windows-x64.zip
+            workspace/build/inventory-artifact.json
+          if-no-files-found: error
+          retention-days: 30
+
+  manager:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    environment: manager-release
+    outputs:
+      installer_sha256: ${{ steps.installer.outputs.sha256 }}
+      verify_key: ${{ steps.installer.outputs.verify_key }}
+    env:
+      APPROVED_SHA: ${{ inputs.commit_sha }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      SUGRID_INVENTORY_VERIFY_KEY_HEX: ${{ vars.SUGRID_INVENTORY_VERIFY_KEY_HEX }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: workspace/tools/server-manager-desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: JIUfff111/sugrid-personalized-home
+          ref: rebuild/frontend-core
+          fetch-depth: 0
+          path: workspace
+          persist-credentials: false
+      - name: Select the approved workspace commit and versions
+        run: |
+          if ($env:APPROVED_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid approved commit.' }
+          if ($env:RELEASE_VERSION -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid formal version.' }
+          if ($env:SUGRID_INVENTORY_VERIFY_KEY_HEX -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing production verification key.' }
+          git merge-base --is-ancestor $env:APPROVED_SHA HEAD
+          if ($LASTEXITCODE) { throw 'The approved commit must belong to rebuild/frontend-core.' }
+          git checkout --detach $env:APPROVED_SHA
+          if ($LASTEXITCODE -or (git rev-parse HEAD).Trim() -cne $env:APPROVED_SHA) { throw 'Unexpected workspace revision.' }
+          foreach ($file in @('package.json', 'src-tauri/tauri.conf.json')) {
+            if ((Get-Content $file -Raw | ConvertFrom-Json).version -cne $env:RELEASE_VERSION) { throw "Version mismatch in $file" }
+          }
+          if (Select-String -Path src-tauri/tauri.conf.json -Pattern 'resources/inventory') { throw 'The manager must have an independent runtime.' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: workspace/tools/server-manager-desktop/package-lock.json
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup component add rustfmt --toolchain stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check manager and installer contracts
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($check in @('lint', 'typecheck', 'test', 'test:installer')) {
+            npm run $check
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          node scripts/prepare-tauri-resources.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $metadata = cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | ConvertFrom-Json
+          if ($LASTEXITCODE -or ($metadata.packages | Where-Object name -eq 'app').version -cne $env:RELEASE_VERSION) { throw 'Cargo version mismatch.' }
+      - name: Build the production manager installer
+        run: |
+          npm run desktop:build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Record the exact production installer
+        id: installer
+        run: |
+          $source = "src-tauri/target/release/bundle/nsis/SUGRID Server Manager_$env:RELEASE_VERSION" + '_x64-setup.exe'
+          if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw 'The expected NSIS installer is missing.' }
+          New-Item -ItemType Directory -Path release-artifacts | Out-Null
+          $output = 'release-artifacts/SUGRID-Server-Manager-Setup.exe'
+          Copy-Item -LiteralPath $source -Destination $output
+          $hash = (Get-FileHash $output -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{ version=$env:RELEASE_VERSION; commit=$env:APPROVED_SHA; sha256=$hash; verifyKey=$env:SUGRID_INVENTORY_VERIFY_KEY_HEX } | ConvertTo-Json | Set-Content release-artifacts/manager-artifact.json -Encoding utf8
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "verify_key=$env:SUGRID_INVENTORY_VERIFY_KEY_HEX" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-manager-${{ inputs.version }}-${{ inputs.commit_sha }}
+          path: workspace/tools/server-manager-desktop/release-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+  install:
+    needs: [inventory, manager]
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [Fresh, Upgrade]
+    runs-on: windows-2022
+    env:
+      APPROVED_SHA: ${{ inputs.commit_sha }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      PACKAGE_SHA256: ${{ needs.inventory.outputs.package_sha256 }}
+      INSTALLER_SHA256: ${{ needs.manager.outputs.installer_sha256 }}
+      VERIFY_KEY: ${{ needs.inventory.outputs.verify_key }}
+      MANAGER_VERIFY_KEY: ${{ needs.manager.outputs.verify_key }}
+      INSTALL_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: JIUfff111/sugrid-personalized-home
+          ref: ${{ inputs.commit_sha }}
+          path: workspace
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: workspace-site-${{ inputs.version }}-${{ inputs.commit_sha }}
+          path: ${{ runner.temp }}/release-030
+      - uses: actions/download-artifact@v4
+        with:
+          name: workspace-manager-${{ inputs.version }}-${{ inputs.commit_sha }}
+          path: ${{ runner.temp }}/release-030
+      - name: Download the pinned legacy release assets
+        if: matrix.mode == 'Upgrade'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'release-030/legacy'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          gh release download manager-v0.2.1 --repo JIUfff111/sugrid-inventory --pattern SUGRID-Server-Manager-Setup.exe --dir $dir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release download inventory-v0.2.1 --repo JIUfff111/sugrid-inventory --pattern sugrid-inventory-windows-x64.zip --dir $dir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = (Get-FileHash (Join-Path $dir 'SUGRID-Server-Manager-Setup.exe') -Algorithm SHA256).Hash
+          $package = (Get-FileHash (Join-Path $dir 'sugrid-inventory-windows-x64.zip') -Algorithm SHA256).Hash
+          if ($installer -ne 'fd701f7e0a9d0d4f4405409ce7f1fddf908c6a489ec5c59dab5e092f1fc083a9') { throw 'Legacy installer digest mismatch.' }
+          if ($package -ne '70ef1f507d45b8474053f3fc973b74a7187daf02065ac2f54231890fff40a745') { throw 'Legacy website digest mismatch.' }
+      - name: Exercise real Windows installation and recovery
+        shell: pwsh
+        run: |
+          if ($env:VERIFY_KEY -cne $env:MANAGER_VERIFY_KEY) { throw 'Manager and website verification roots differ.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'release-030'
+          $options = @{
+            Mode=$env:INSTALL_MODE
+            InstallerPath=(Join-Path $dir 'SUGRID-Server-Manager-Setup.exe')
+            PackagePath=(Join-Path $dir 'sugrid-inventory-windows-x64.zip')
+            ExpectedVersion=$env:RELEASE_VERSION
+            ExpectedCommit=$env:APPROVED_SHA
+            VerifyKeyHex=$env:VERIFY_KEY
+            InstallerSha256=$env:INSTALLER_SHA256
+            PackageSha256=$env:PACKAGE_SHA256
+          }
+          if ($env:INSTALL_MODE -eq 'Upgrade') {
+            $options.LegacyInstallerPath=Join-Path $dir 'legacy/SUGRID-Server-Manager-Setup.exe'
+            $options.LegacyPackagePath=Join-Path $dir 'legacy/sugrid-inventory-windows-x64.zip'
+          }
+          & ./workspace/scripts/verify-windows-install.ps1 @options
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Preserve sanitized acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-install-${{ matrix.mode }}-${{ inputs.commit_sha }}
+          path: ${{ runner.temp }}/release-030/reports/
+          if-no-files-found: warn
+          retention-days: 30
